@@ -90,6 +90,66 @@ int rvd_ivs_init(rvd_state_t *st)
 	return RSS_OK;
 }
 
+#ifdef IVS_DETECT
+/* "a, b, c" -> up to n floats times scale; returns how many were read */
+static int parse_floats(const char *s, float *out, int n, float scale)
+{
+	int k = 0;
+
+	while (s && *s && k < n) {
+		char *end;
+		float v = strtof(s, &end);
+		if (end == s)
+			break;
+		out[k++] = v * scale;
+		s = end;
+		while (*s == ',' || *s == ' ')
+			s++;
+	}
+	return k;
+}
+
+/* [motion] class_names = person, pet -> st->jzdl_name[0..] (in st->jzdl_names) */
+static void split_names(rvd_state_t *st, const char *s)
+{
+	char *p = st->jzdl_names;
+
+	memset(st->jzdl_name, 0, sizeof(st->jzdl_name));
+	rss_strlcpy(st->jzdl_names, s, sizeof(st->jzdl_names));
+	for (int k = 0; k < RSS_IVS_MAX_CLASSES && *p; k++) {
+		while (*p == ' ')
+			p++;
+		st->jzdl_name[k] = p;
+		p += strcspn(p, ",");
+		char *e = p;
+		while (e > st->jzdl_name[k] && e[-1] == ' ')
+			e--;
+		if (*p)
+			p++;
+		*e = 0;
+	}
+}
+
+/* yolo model keys beyond model/num_classes/conf/nms (all optional) */
+static void jzdl_model_keys(rvd_state_t *st, rss_ivs_jzdl_param_t *jp)
+{
+	rss_config_t *cfg = st->cfg;
+	static const char *akey[3] = {"anchors_8", "anchors_16", "anchors_32"};
+
+	/* per class, percent, in class order; missing or 0 = conf_threshold */
+	parse_floats(rss_config_get_str(cfg, "motion", "class_thresholds", ""), jp->class_threshold,
+		     RSS_IVS_MAX_CLASSES, 0.01f);
+	/* (w, h) x 3 in model input pixels; unset strides keep the YOLOv5 anchors */
+	for (int s = 0; s < 3; s++)
+		if (parse_floats(rss_config_get_str(cfg, "motion", akey[s], ""), jp->anchors[s], 6, 1.0f) != 6)
+			memset(jp->anchors[s], 0, sizeof(jp->anchors[s]));
+	split_names(st, rss_config_get_str(cfg, "motion", "class_names", ""));
+	st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+	if (st->jzdl_interval_ms < 0)
+		st->jzdl_interval_ms = 0;
+}
+#endif
+
 /*
  * Phase B: called after FS enable + encoder start.
  * Creates the algo interface, channel, registers, and starts receiving.
@@ -128,7 +188,7 @@ int rvd_ivs_start(rvd_state_t *st)
 		jp.conf_threshold =
 			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
 		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
-		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+		jzdl_model_keys(st, &jp);
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
