@@ -130,20 +130,71 @@ static void split_names(rvd_state_t *st, const char *s)
 	}
 }
 
+/*
+ * A model's own [motion] keys (thingino-ai docs/model-conf.md): X.conf, or
+ * X.bin.conf, beside [motion] model = X.bin. They are defaults; a key with
+ * a value in raptor.conf's [motion] wins (an empty value counts as unset:
+ * the web UI writes empty fields). Only the model's facts come from it.
+ */
+typedef struct {
+	rss_config_t *cfg;
+	char path[256];
+	int used, overridden;
+} model_conf_t;
+
+static void model_conf_load(model_conf_t *mc, const char *model)
+{
+	size_t len = strlen(model);
+	mc->cfg = NULL;
+	mc->used = mc->overridden = 0;
+	if (len > 4 && strcmp(model + len - 4, ".bin") == 0) {
+		snprintf(mc->path, sizeof(mc->path), "%.*s.conf", (int)(len - 4), model);
+		mc->cfg = rss_config_load(mc->path);
+	}
+	if (!mc->cfg) {
+		snprintf(mc->path, sizeof(mc->path), "%s.conf", model);
+		mc->cfg = rss_config_load(mc->path);
+	}
+}
+
+/* [motion] key: raptor.conf, else the model's conf, else def. NULL probes
+ * store nothing in either config. */
+static const char *model_key(rvd_state_t *st, model_conf_t *mc, const char *key, const char *def)
+{
+	const char *own = rss_config_get_str(st->cfg, "motion", key, NULL);
+	const char *side = mc && mc->cfg ? rss_config_get_str(mc->cfg, "motion", key, NULL) : NULL;
+	if (own && *own) {
+		if (side && *side)
+			mc->overridden++;
+		return own;
+	}
+	if (side && *side) {
+		mc->used++;
+		return side;
+	}
+	return def;
+}
+
+static int model_key_int(rvd_state_t *st, model_conf_t *mc, const char *key, int def)
+{
+	const char *v = model_key(st, mc, key, NULL);
+	return v ? atoi(v) : def;
+}
+
 /* yolo model keys beyond model/num_classes/conf/nms (all optional) */
-static void jzdl_model_keys(rvd_state_t *st, rss_ivs_jzdl_param_t *jp)
+static void jzdl_model_keys(rvd_state_t *st, model_conf_t *mc, rss_ivs_jzdl_param_t *jp)
 {
 	rss_config_t *cfg = st->cfg;
 	static const char *akey[3] = {"anchors_8", "anchors_16", "anchors_32"};
 
 	/* per class, percent, in class order; missing or 0 = conf_threshold */
-	parse_floats(rss_config_get_str(cfg, "motion", "class_thresholds", ""), jp->class_threshold,
+	parse_floats(model_key(st, mc, "class_thresholds", ""), jp->class_threshold,
 		     RSS_IVS_MAX_CLASSES, 0.01f);
 	/* (w, h) x 3 in model input pixels; unset strides keep the YOLOv5 anchors */
 	for (int s = 0; s < 3; s++)
-		if (parse_floats(rss_config_get_str(cfg, "motion", akey[s], ""), jp->anchors[s], 6, 1.0f) != 6)
+		if (parse_floats(model_key(st, mc, akey[s], ""), jp->anchors[s], 6, 1.0f) != 6)
 			memset(jp->anchors[s], 0, sizeof(jp->anchors[s]));
-	split_names(st, rss_config_get_str(cfg, "motion", "class_names", ""));
+	split_names(st, model_key(st, mc, "class_names", ""));
 	st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
 	if (st->jzdl_interval_ms < 0)
 		st->jzdl_interval_ms = 0;
@@ -184,11 +235,22 @@ int rvd_ivs_start(rvd_state_t *st)
 			    sizeof(jp.model_path));
 		jp.width = w;
 		jp.height = h;
-		jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 4);
-		jp.conf_threshold =
-			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
-		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
-		jzdl_model_keys(st, &jp);
+		model_conf_t mc;
+		model_conf_load(&mc, jp.model_path);
+		jp.num_classes = model_key_int(st, &mc, "num_classes", 4);
+		jp.conf_threshold = model_key_int(st, &mc, "conf_threshold", 40) / 100.0f;
+		jp.nms_threshold = model_key_int(st, &mc, "nms_threshold", 50) / 100.0f;
+		jzdl_model_keys(st, &mc, &jp);
+		if (mc.cfg) {
+			/* rvd only stretches the frame to the model input */
+			const char *pre = rss_config_get_str(mc.cfg, "motion", "preprocess", NULL);
+			if (pre && *pre && strcmp(pre, "stretch") != 0)
+				RSS_WARN("%s: preprocess = %s, rvd stretches the frame", mc.path,
+					 pre);
+			RSS_INFO("model conf %s: %d key(s) used, %d overridden by raptor.conf",
+				 mc.path, mc.used, mc.overridden);
+			rss_config_free(mc.cfg);
+		}
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
