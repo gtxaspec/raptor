@@ -70,6 +70,8 @@ static int addr_is_usable(const struct sockaddr *sa)
 {
 	if (sa->sa_family == AF_INET) {
 		uint32_t v4 = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+		if (v4 == INADDR_ANY)
+			return 0;
 		if ((v4 >> 24) == 127) /* 127.0.0.0/8   loopback */
 			return 0;
 		if ((v4 & 0xffff0000u) == 0xa9fe0000u) /* 169.254.0.0/16 link-local */
@@ -86,6 +88,16 @@ static int addr_is_usable(const struct sockaddr *sa)
 	return 0;
 }
 
+static int format_local_ip(const struct sockaddr *sa, char *buf, size_t buflen)
+{
+	if (!addr_is_usable(sa))
+		return -1;
+	const void *addr = sa->sa_family == AF_INET6
+				   ? (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr
+				   : (const void *)&((const struct sockaddr_in *)sa)->sin_addr;
+	return inet_ntop(sa->sa_family, addr, buf, buflen) ? 0 : -1;
+}
+
 /* First usable address of the requested family on a carrier-up, non-loopback
  * interface. IFF_RUNNING rather than IFF_UP: an administratively up interface
  * with no carrier has no reachable address. */
@@ -99,8 +111,6 @@ static int local_ip_from_ifaddrs(int family, char *buf, size_t buflen)
 		return -1;
 
 	for (ifa = list; ifa; ifa = ifa->ifa_next) {
-		const void *src;
-
 		if (!ifa->ifa_addr)
 			continue;
 		if (ifa->ifa_addr->sa_family != family)
@@ -109,13 +119,7 @@ static int local_ip_from_ifaddrs(int family, char *buf, size_t buflen)
 			continue;
 		if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING))
 			continue;
-		if (!addr_is_usable(ifa->ifa_addr))
-			continue;
-
-		src = (family == AF_INET6)
-			      ? (const void *)&((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr
-			      : (const void *)&((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
-		if (!inet_ntop(family, src, buf, buflen))
+		if (format_local_ip(ifa->ifa_addr, buf, buflen) != 0)
 			continue;
 
 		rc = 0;
@@ -126,47 +130,37 @@ static int local_ip_from_ifaddrs(int family, char *buf, size_t buflen)
 	return rc;
 }
 
-/* ── Utility: auto-detect local IP address ── */
+static int local_ip_from_route(const struct sockaddr *destination, socklen_t destination_len,
+			       char *buf, size_t buflen)
+{
+	int fd = socket(destination->sa_family, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return -1;
 
+	struct sockaddr_storage local = {0};
+	socklen_t len = sizeof(local);
+	int rc = -1;
+	if (connect(fd, destination, destination_len) == 0 &&
+	    getsockname(fd, (struct sockaddr *)&local, &len) == 0 &&
+	    local.ss_family == destination->sa_family)
+		rc = format_local_ip((const struct sockaddr *)&local, buf, buflen);
+	close(fd);
+	return rc;
+}
+
+/* ── Utility: auto-detect local IP address ── */
 int rwd_get_local_ip(char *buf, size_t buflen)
 {
-	/* Try IPv6 first (connect to Google DNS to discover local address) */
-	int fd = socket(AF_INET6, SOCK_DGRAM, 0);
-	if (fd >= 0) {
-		struct sockaddr_in6 addr6 = {
-			.sin6_family = AF_INET6,
-			.sin6_port = htons(53),
-		};
-		inet_pton(AF_INET6, "2001:4860:4860::8888", &addr6.sin6_addr);
-		if (connect(fd, (struct sockaddr *)&addr6, sizeof(addr6)) == 0) {
-			struct sockaddr_in6 local;
-			socklen_t len = sizeof(local);
-			getsockname(fd, (struct sockaddr *)&local, &len);
-			close(fd);
-			inet_ntop(AF_INET6, &local.sin6_addr, buf, buflen);
-			return 0;
-		}
-		close(fd);
-	}
+	/* Route probes can succeed even when the kernel selects a link-local source. */
+	struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_port = htons(53)};
+	inet_pton(AF_INET6, "2001:4860:4860::8888", &addr6.sin6_addr);
+	if (local_ip_from_route((const struct sockaddr *)&addr6, sizeof(addr6), buf, buflen) == 0)
+		return 0;
 
-	/* Fallback: IPv4 */
-	fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd >= 0) {
-		struct sockaddr_in addr = {
-			.sin_family = AF_INET,
-			.sin_port = htons(53),
-		};
-		inet_pton(AF_INET, "8.8.8.8", &addr.sin_addr);
-		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-			struct sockaddr_in local;
-			socklen_t len = sizeof(local);
-			getsockname(fd, (struct sockaddr *)&local, &len);
-			close(fd);
-			inet_ntop(AF_INET, &local.sin_addr, buf, buflen);
-			return 0;
-		}
-		close(fd);
-	}
+	struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(53)};
+	inet_pton(AF_INET, "8.8.8.8", &addr.sin_addr);
+	if (local_ip_from_route((const struct sockaddr *)&addr, sizeof(addr), buf, buflen) == 0)
+		return 0;
 
 	/*
 	 * Both probes above need a route off the box. A camera serving its own
