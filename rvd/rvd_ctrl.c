@@ -230,8 +230,28 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 					rss_config_set_str(st->cfg, st->streams[chn].cfg_sect, key,
 							   mode_str);
 			}
+			if (ret != 0) {
+				/* Some vendor blobs (T31 libimp, observed) reject every
+				 * runtime rc-mode switch regardless of mode, while the same
+				 * mode applies fine at encoder create. A bare status flip
+				 * reads as a syntax error, so name the failure and the path
+				 * that works. */
+				char err[80], hint[160];
+				snprintf(err, sizeof(err),
+					 "hardware rejected the runtime change (rc=%d)", ret);
+				snprintf(hint, sizeof(hint),
+					 "many platforms only apply rc_mode at encoder start:"
+					 " config set %s rc_mode %s, config save, then restart",
+					 st->streams[chn].cfg_sect, mode_str);
+				cJSON *r = cJSON_CreateObject();
+				cJSON_AddStringToObject(r, "status", "error");
+				cJSON_AddStringToObject(r, "error", err);
+				cJSON_AddStringToObject(r, "hint", hint);
+				cJSON_AddStringToObject(r, "rc_mode", mode_str);
+				return rss_ctrl_resp_json(resp, resp_size, r);
+			}
 			cJSON *r = cJSON_CreateObject();
-			cJSON_AddStringToObject(r, "status", ret == 0 ? "ok" : "error");
+			cJSON_AddStringToObject(r, "status", "ok");
 			cJSON_AddStringToObject(r, "rc_mode", mode_str);
 			return rss_ctrl_resp_json(resp, resp_size, r);
 		} else {

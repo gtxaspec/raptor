@@ -850,6 +850,38 @@ TEST set_rc_mode_persists_string(void)
 	PASS();
 }
 
+/* HAL failure: no mutation (pinned by the runtime-switch story), and the
+ * reply carries the failing rc plus the create-time recipe with the
+ * stream's real config section, not a bare status flip. */
+TEST set_rc_mode_failure_reply_names_recipe(void)
+{
+	setup();
+	rec.return_val = -1;
+	call("{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"capped_vbr\"}");
+	ASSERT_EQ(RSS_RC_CBR, st.streams[0].enc_cfg.rc_mode);
+	ASSERT_EQ(0, (int)rss_config_get_str(st.cfg, "stream0", "rc_mode", "")[0]);
+	ASSERT(strstr(resp, "\"status\":\"error\"") != NULL);
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT(strstr(resp, "runtime change") != NULL);
+	ASSERT(strstr(resp, "config set stream0 rc_mode capped_vbr") != NULL);
+	ASSERT(strstr(resp, "\"rc_mode\":\"capped_vbr\"") != NULL);
+	teardown();
+	PASS();
+}
+
+/* Success reply stays minimal: no error/hint fields on the happy path. */
+TEST set_rc_mode_success_reply_has_no_hint(void)
+{
+	setup();
+	rec.return_val = 0;
+	call("{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"vbr\"}");
+	ASSERT(strstr(resp, "\"status\":\"ok\"") != NULL);
+	ASSERT(strstr(resp, "hint") == NULL);
+	ASSERT(strstr(resp, "\"error\"") == NULL);
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  HW channel mapping: streams[ch].chn passed, not logical index
  * ══════════════════════════════════════════════════════════════════ */
@@ -1465,6 +1497,8 @@ SUITE(ctrl_suite)
 	RUN_TEST(set_qp_bounds_neither_updated_on_failure);
 	RUN_TEST(set_rc_mode_stores_enum_not_string);
 	RUN_TEST(set_rc_mode_persists_string);
+	RUN_TEST(set_rc_mode_failure_reply_names_recipe);
+	RUN_TEST(set_rc_mode_success_reply_has_no_hint);
 
 	/* HW channel mapping */
 	RUN_TEST(set_bitrate_passes_hw_channel);
