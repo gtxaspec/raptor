@@ -181,6 +181,19 @@ static int model_key_int(rvd_state_t *st, model_conf_t *mc, const char *key, int
 	return v ? atoi(v) : def;
 }
 
+/* [motion] preprocess: how the model was trained to see the frame. Unset or
+ * empty = stretch, the fit every backend did before the key existed. */
+static int parse_preprocess(const char *s, rss_ivs_preprocess_t *out)
+{
+	if (!s || !*s || strcmp(s, "stretch") == 0)
+		*out = RSS_IVS_PREPROCESS_STRETCH;
+	else if (strcmp(s, "letterbox") == 0)
+		*out = RSS_IVS_PREPROCESS_LETTERBOX;
+	else
+		return RSS_ERR;
+	return RSS_OK;
+}
+
 /* yolo model keys beyond model/num_classes/conf/nms (all optional) */
 static void jzdl_model_keys(rvd_state_t *st, model_conf_t *mc, rss_ivs_jzdl_param_t *jp)
 {
@@ -241,16 +254,18 @@ int rvd_ivs_start(rvd_state_t *st)
 		jp.conf_threshold = model_key_int(st, &mc, "conf_threshold", 40) / 100.0f;
 		jp.nms_threshold = model_key_int(st, &mc, "nms_threshold", 50) / 100.0f;
 		jzdl_model_keys(st, &mc, &jp);
+		/* the backend refuses a fit it does not do; an unknown name is refused here */
+		const char *pre = model_key(st, &mc, "preprocess", NULL);
+		int pre_ok = parse_preprocess(pre, &jp.preprocess);
+		if (pre_ok != RSS_OK) /* before the free: pre may live in mc.cfg */
+			RSS_ERROR("IVS: [motion] preprocess = %s: not stretch or letterbox", pre);
 		if (mc.cfg) {
-			/* rvd only stretches the frame to the model input */
-			const char *pre = rss_config_get_str(mc.cfg, "motion", "preprocess", NULL);
-			if (pre && *pre && strcmp(pre, "stretch") != 0)
-				RSS_WARN("%s: preprocess = %s, rvd stretches the frame", mc.path,
-					 pre);
 			RSS_INFO("model conf %s: %d key(s) used, %d overridden by raptor.conf",
 				 mc.path, mc.used, mc.overridden);
 			rss_config_free(mc.cfg);
 		}
+		if (pre_ok != RSS_OK)
+			return RSS_ERR;
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
