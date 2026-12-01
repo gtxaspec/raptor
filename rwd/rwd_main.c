@@ -189,6 +189,61 @@ int rwd_get_local_ip(char *buf, size_t buflen)
 	return -1;
 }
 
+/* ── Local address of the accepted signaling connection ── */
+
+/*
+ * An SDP answer must hand the peer an address *it* can reach. Guessing one
+ * from the interface list fails whenever the guess is wrong — multi-homed
+ * boxes pick an address the client never routes to (and the heuristic's
+ * IPv6-first preference makes that likely), and the fallback logic that
+ * detects unreachable-configured #2312 boxes only fires per daemon start,
+ * not per session.
+ *
+ * The accepted connection knows better: the address the client used to
+ * reach us is exactly the address it can route back to. Use it when it is
+ * usable as an SDP address; loopback arrivals (the firmware's whip proxy
+ * forwards to 127.0.0.1) fall back to the interface heuristic.
+ */
+int rwd_conn_local_ip(const struct sockaddr_storage *local_addr, char *buf, size_t buflen)
+{
+	if (!local_addr)
+		return -1;
+
+	const struct sockaddr *sa = (const struct sockaddr *)local_addr;
+	struct sockaddr_in v4;
+
+	/* The signaling listener is dual-stack, so IPv4 peers arrive as
+	 * IPv4-mapped IPv6; unwrap them, else the answer would carry
+	 * "IN IP6 ::ffff:a.b.c.d", which browsers refuse. */
+	if (sa->sa_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(
+						 &((const struct sockaddr_in6 *)sa)->sin6_addr)) {
+		v4.sin_family = AF_INET;
+		v4.sin_port = ((const struct sockaddr_in6 *)sa)->sin6_port;
+		memcpy(&v4.sin_addr.s_addr,
+		       &((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr[12],
+		       sizeof(v4.sin_addr.s_addr));
+		sa = (struct sockaddr *)&v4;
+	}
+
+	if (sa->sa_family == AF_INET) {
+		uint32_t v4b = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+		if ((v4b >> 24) == 127 || (v4b & 0xffff0000u) == 0xa9fe0000u)
+			return -1;
+		return inet_ntop(AF_INET, &((const struct sockaddr_in *)sa)->sin_addr,
+				 buf, buflen)
+			       ? 0
+			       : -1;
+	}
+	if (sa->sa_family == AF_INET6) {
+		const struct in6_addr *a6 = &((const struct sockaddr_in6 *)sa)->sin6_addr;
+		if (IN6_IS_ADDR_LOOPBACK(a6) || IN6_IS_ADDR_LINKLOCAL(a6) ||
+		    IN6_IS_ADDR_V4MAPPED(a6))
+			return -1;
+		return inet_ntop(AF_INET6, a6, buf, buflen) ? 0 : -1;
+	}
+	return -1;
+}
+
 /* ── Utility: generate random ICE credentials ── */
 
 void rwd_generate_ice_credentials(char *ufrag, size_t ufrag_len, char *pwd, size_t pwd_len)
