@@ -1618,6 +1618,23 @@ int rvd_stream_restart_vbs_fallback(rvd_state_t *st, int chn)
 	return do_stream_restart_ex(st, chn, NULL, 0, true);
 }
 
+/*
+ * Recreate a video stream whose encoder channel wedged (enc_poll failing
+ * continuously). The recreate is the proven manual fix — identical HAL
+ * steps to a stream-restart, run without a ctrl command so the frame
+ * loop can self-heal. resp is NULL: nothing is answering a client here.
+ * Returns 0 on success, negative when the rebuild failed (stream down;
+ * the frame loop logs it).
+ */
+int rvd_stream_recover(rvd_state_t *st, int idx)
+{
+	if (idx < 0 || idx >= st->stream_count)
+		return -1;
+	if (st->streams[idx].is_jpeg)
+		return -1; /* JPEG channels idle-poll by design; never recovered */
+	return do_stream_restart_ex(st, idx, NULL, 0, false);
+}
+
 /* Returns 0 if valid, or positive response length (error already written) */
 /* ── save bayer helpers ── */
 

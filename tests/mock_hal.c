@@ -167,6 +167,9 @@ static void *mock_null_ptr(void *ctx, ...)
 
 /* ── Encoder: per-channel operations ── */
 
+/* Wedge-injection state + helpers (defined before mock_enc_poll below) */
+static void wf_channel_created(int chn);
+
 /*
  * RSS_MOCK_ENC_CREATE_FAIL=<chn>[:<max_pixels>]  channel <chn> can't be
  * created (-ENOMEM, as the IMP encoder answers when rmem runs out), or only
@@ -193,6 +196,7 @@ static int mock_enc_create_channel(void *ctx, int chn, const rss_video_config_t 
 	if (mock_enc_create_fails(chn, cfg))
 		return -ENOMEM;
 
+	wf_channel_created(chn);
 	mock_channel_t *ch = &hal->channels[chn];
 	ch->cfg = *cfg;
 	ch->frame_seq = 0;
@@ -221,15 +225,74 @@ static int mock_enc_inject_stream_shm(void *ctx, int chn, void *shm_addr, uint32
 	return RSS_OK;
 }
 
+/* RSS_MOCK_ENC_POLL_FAIL=<chn>:<window>:<count> — one-shot wedge: after
+ * <window> successful polls of <chn>, the next <count> polls fail with
+ * -EIO (immediate, no timeout sleep). Models the T41 live-fps wedge: the
+ * channel stops delivering frames and only stops when rvd recreates it —
+ * mock_enc_create_channel clears the wedge, so recovery (or any
+ * stream-restart) heals the channel exactly like the real hardware.
+ * Encoder threads call poll concurrently, so the state is atomic; the
+ * parse runs once. Use a large <count> so only a recreate ends it. */
+static _Atomic int wf_init = 0, wf_chn = -1, wf_window = 0, wf_count = 0, wf_seen = 0,
+		   wf_fired = 0, wf_engaged = 0;
+
+static void wf_parse_env(void)
+{
+	int expected = 0;
+	if (!atomic_compare_exchange_strong(&wf_init, &expected, 1))
+		return;
+	const char *v = getenv("RSS_MOCK_ENC_POLL_FAIL");
+	if (v) {
+		int c = -1, w = 0, n = 0;
+		sscanf(v, "%d:%d:%d", &c, &w, &n);
+		atomic_store(&wf_chn, c);
+		atomic_store(&wf_window, w);
+		atomic_store(&wf_count, n);
+	}
+}
+
+static void wf_channel_created(int chn)
+{
+	wf_parse_env();
+	if (chn != atomic_load(&wf_chn))
+		return;
+	/*
+	 * Initial create (wedge not yet engaged): (re)arm the healthy
+	 * window. Re-create after the wedge engaged: the wedge is over —
+	 * a recreated channel is healthy, exactly like the real hardware,
+	 * so recovery ends it permanently.
+	 */
+	if (atomic_load(&wf_engaged)) {
+		atomic_store(&wf_fired, 1);
+	} else {
+		atomic_store(&wf_seen, 0);
+	}
+}
+
 static int mock_enc_poll(void *ctx, int chn, uint32_t timeout_ms)
 {
 	rss_hal_ctx_t *hal = ctx;
 	if (chn < 0 || chn >= MOCK_MAX_CHANNELS)
 		return -EAGAIN;
 
+	wf_parse_env();
 	mock_channel_t *ch = &hal->channels[chn];
 	if (!ch->active)
 		return -EAGAIN;
+	if (chn == atomic_load(&wf_chn) && !atomic_load(&wf_fired)) {
+		int seen = atomic_load(&wf_seen);
+		if (seen < atomic_load(&wf_window)) {
+			atomic_store(&wf_seen, seen + 1);
+		} else {
+			int remaining = atomic_load(&wf_count);
+			if (remaining > 0) {
+				atomic_store(&wf_count, remaining - 1);
+				atomic_store(&wf_engaged, 1);
+				return -EIO;
+			}
+			atomic_store(&wf_fired, 1);
+		}
+	}
 
 	uint32_t sleep_ms = 40;
 	if (sleep_ms > timeout_ms)
