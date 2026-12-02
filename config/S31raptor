@@ -177,16 +177,33 @@ start() {
 	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
 	printf "  %-4s started\n" "rvd"
 
-	# Wait for main ring (up to 5 seconds)
+	# Gate on the main ring: rvd creates it once the ISP pipeline is up.
+	# Cold boots can take tens of seconds (slow flash, sensor probe), and
+	# a fixed 5s abort here used to kill the whole stack: exit 1, consumers
+	# never started, nothing left to recover. Instead wait generously,
+	# then start the consumers anyway -- they retry rss_ring_open until
+	# the ring exists, and the watch loop revives rvd if it died. Skip
+	# the wait early when rvd itself is already gone.
+	: ${RAPTOR_RING_TIMEOUT:=30}
+	case "$RAPTOR_RING_TIMEOUT" in
+		'' | *[!0-9]*) RAPTOR_RING_TIMEOUT=30 ;;
+	esac
 	i=0
-	while [ $i -lt 50 ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
+	n=$((RAPTOR_RING_TIMEOUT * 10))
+	while [ $i -lt $n ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
+		pidof rvd >/dev/null || break
 		usleep 100000
 		i=$((i + 1))
 	done
 
 	if [ ! -e ${SHMDIR}/rss_ring_main ]; then
-		printf "  rvd  FAILED (no ring after 5s)\n"
-		exit 1
+		if pidof rvd >/dev/null; then
+			printf "  rvd  slow (no main ring after %ss; starting consumers anyway)\n" "$RAPTOR_RING_TIMEOUT"
+			logger -t raptor "rvd: no main ring after ${RAPTOR_RING_TIMEOUT}s, starting consumers anyway"
+		else
+			printf "  rvd  died before creating the main ring (consumers will wait for it)\n"
+			logger -t raptor "rvd: died before creating the main ring, starting consumers anyway"
+		fi
 	fi
 
 	start_daemon rad $(daemon_env rad)
