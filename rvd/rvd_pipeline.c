@@ -465,6 +465,7 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 	stream->chn = 0;
 	stream->sensor_idx = 0;
 	rss_strlcpy(stream->cfg_sect, "stream0", sizeof(stream->cfg_sect));
+	rss_strlcpy(stream->ring_type, "main", sizeof(stream->ring_type));
 	st->sensor_base_fps_num = stream->enc_cfg.fps_num;
 	st->sensor_base_fps_den = stream->enc_cfg.fps_den;
 
@@ -478,6 +479,7 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 		sub->chn = 1;
 		sub->sensor_idx = 0;
 		rss_strlcpy(sub->cfg_sect, "stream1", sizeof(sub->cfg_sect));
+		rss_strlcpy(sub->ring_type, "sub", sizeof(sub->ring_type));
 		st->stream_count = 2;
 	}
 
