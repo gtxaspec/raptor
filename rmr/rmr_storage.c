@@ -30,6 +30,7 @@ struct rmr_storage {
 	int segment_minutes;
 	int segment_seconds;
 	int max_storage_mb;
+	int max_storage_pct;
 	int min_free_mb;
 	/* base_path follows the largest card. The picker thread reads
 	 * /proc/mounts and statvfs()s every card mount, which can block for
@@ -109,6 +110,7 @@ rmr_storage_t *rmr_storage_create(const rmr_storage_config_t *cfg)
 	st->segment_minutes = cfg->segment_minutes > 0 ? cfg->segment_minutes : 5;
 	st->segment_seconds = cfg->segment_seconds;
 	st->max_storage_mb = cfg->max_storage_mb;
+	st->max_storage_pct = cfg->max_storage_pct;
 	st->min_free_mb = cfg->min_free_mb;
 	st->cleanup_delay_ms = cfg->cleanup_delay_ms;
 	st->hour_dirs = cfg->hour_dirs;
@@ -357,7 +359,7 @@ int rmr_storage_pick_root(char *out, int out_size)
 
 bool rmr_storage_loops(const rmr_storage_t *st)
 {
-	return st && (st->max_storage_mb > 0 || st->min_free_mb > 0);
+	return st && (st->max_storage_mb > 0 || st->max_storage_pct > 0 || st->min_free_mb > 0);
 }
 
 const char *rmr_storage_path(const rmr_storage_t *st)
@@ -703,11 +705,21 @@ static bool is_mp4(const char *n)
 	return len >= 4 && strcmp(n + len - 4, ".mp4") == 0;
 }
 
-/* Bytes to free: over max_storage_mb, or short of min_free_mb */
+/* Bytes to free: over the size cap (max_storage_mb, max_storage_pct of
+ * the medium, the smaller), or short of min_free_mb */
 static int64_t storage_need(rmr_storage_t *st, char **days, int day_count)
 {
-	int64_t need = 0;
-	if (st->max_storage_mb > 0) {
+	int64_t need = 0, cap = -1;
+	struct statvfs v;
+	bool have_v = pick_fs(st->base_path, &v) == 0;
+	if (st->max_storage_mb > 0)
+		cap = (int64_t)st->max_storage_mb * 1024 * 1024;
+	if (st->max_storage_pct > 0 && have_v) {
+		int64_t share = (int64_t)v.f_blocks * v.f_frsize / 100 * st->max_storage_pct;
+		if (cap < 0 || share < cap)
+			cap = share;
+	}
+	if (cap >= 0) {
 		int64_t total = 0;
 		for (int i = 0; i < day_count; i++) {
 			if (!is_day_dir(days[i]))
@@ -716,10 +728,9 @@ static int64_t storage_need(rmr_storage_t *st, char **days, int day_count)
 			snprintf(dir_path, sizeof(dir_path), "%s/%s", st->base_path, days[i]);
 			total += dir_mp4_size(dir_path);
 		}
-		need = total - (int64_t)st->max_storage_mb * 1024 * 1024;
+		need = total - cap;
 	}
-	struct statvfs v;
-	if (st->min_free_mb > 0 && statvfs(st->base_path, &v) == 0) {
+	if (st->min_free_mb > 0 && have_v) {
 		int64_t short_by =
 			(int64_t)st->min_free_mb * 1024 * 1024 - (int64_t)v.f_bavail * v.f_frsize;
 		if (short_by > need)
@@ -892,7 +903,7 @@ static void clean_flush_window(clean_t *c)
  * were written. Clips live elsewhere and are not touched. */
 static int enforce_limit_locked(rmr_storage_t *st)
 {
-	if (!st || (st->max_storage_mb <= 0 && st->min_free_mb <= 0))
+	if (!rmr_storage_loops(st))
 		return 0;
 
 	int day_count;

@@ -373,6 +373,7 @@ static void close_clip(rmr_track_t *t)
 		RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
 			  t->clip_bytes);
 		t->clip_fd = -1;
+		rmr_storage_request_cleanup(st->clip_storage);
 	}
 }
 
@@ -1852,12 +1853,16 @@ int main(int argc, char **argv)
 		char clip_path[280] = "";
 		if (root_cfg[0])
 			snprintf(clip_path, sizeof(clip_path), "%s/clips", root_cfg);
+		/* the 100 MB default yields to a share of the card when one is set */
+		int clip_pct = rss_config_get_int(dctx.cfg, "recording", "clip_max_pct", 0);
 		rmr_storage_config_t ccfg = {
 			.base_path = clip_path,
 			.subdir = "/clips",
 			.segment_minutes = (st.clip_length_sec + 59) / 60,
-			.max_storage_mb =
-				rss_config_get_int(dctx.cfg, "recording", "clip_max_mb", 100),
+			.max_storage_mb = rss_config_get_int(dctx.cfg, "recording", "clip_max_mb",
+							     clip_pct > 0 ? 0 : 100),
+			.max_storage_pct = clip_pct,
+			.cleanup_delay_ms = 15000,
 		};
 		if (ccfg.segment_minutes < 1)
 			ccfg.segment_minutes = 1;

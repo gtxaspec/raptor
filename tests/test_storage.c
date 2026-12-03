@@ -502,6 +502,83 @@ static void fake_card_teardown(void)
 	}
 }
 
+/* max_storage_pct caps the folder at a share of its medium (p1 = 64 MB) */
+TEST storage_enforce_pct_of_medium(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_pct = 10};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 3 * mb);
+
+	/* 9 MB against a 6.4 MB cap: the oldest one goes */
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* with both caps set, the smaller one holds */
+TEST storage_enforce_smaller_cap_holds(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 4, .max_storage_pct = 50};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * mb);
+
+	/* 6 MB is under 50% of 64 MB but over 4 MB */
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* the background (paced) cleanup deletes a large file */
+TEST storage_cleanup_paced_deletes_large_file(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir,
+				    .segment_minutes = 1,
+				    .max_storage_mb = 1,
+				    .cleanup_delay_ms = 10};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 40 * 1024 * 1024);
+	rmr_storage_request_cleanup(st);
+	for (int i = 0; i < 300 && file_exists(dir, "2026-11-21", "23-59-00.mp4"); i++)
+		usleep(10000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
 /* (a) a small partition listed first must not win over a larger one */
 TEST storage_pick_root_prefers_largest(void)
 {
@@ -949,6 +1026,9 @@ SUITE(storage_suite)
 	RUN_TEST(storage_cleanup_this_run_in_write_order);
 	RUN_TEST(storage_cleanup_earlier_runs_by_age_not_name);
 	RUN_TEST(storage_enforce_min_free_oldest_first);
+	RUN_TEST(storage_enforce_pct_of_medium);
+	RUN_TEST(storage_enforce_smaller_cap_holds);
+	RUN_TEST(storage_cleanup_paced_deletes_large_file);
 	RUN_TEST(storage_auto_root_without_card);
 	RUN_TEST(storage_pick_root_prefers_largest);
 	RUN_TEST(storage_auto_root_follows_larger_partition);

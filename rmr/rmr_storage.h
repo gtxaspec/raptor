@@ -17,6 +17,8 @@ typedef struct {
 	int segment_minutes;   /* segment duration (default 5) */
 	int segment_seconds;   /* nonzero overrides minutes (debug/test) */
 	int max_storage_mb;    /* 0 = unlimited */
+	int max_storage_pct;   /* cap as a share of the medium, 0 = off; with
+				* max_storage_mb as well, the smaller cap holds */
 	int min_free_mb;       /* keep this much free on the medium, 0 = off */
 	bool hour_dirs;	       /* YYYY-MM-DD/HH/ instead of YYYY-MM-DD/ */
 	int cleanup_delay_ms;  /* background cleanup waits this long after a
