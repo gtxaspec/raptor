@@ -91,6 +91,7 @@ const struct help_entry help_entries[] = {
 	{"rvd", "set-backlight-comp <val>            Backlight compensation (0-10)"},
 	{"rvd", "set-defog <0|1>                     Defog enable"},
 	{"rvd", "set-defog-strength <val>            Defog strength (0-255)"},
+	{"rvd", "set-wdr <0|1>                       Wide dynamic range enable"},
 	{"rvd", "set-wb <mode> [r] [b] [g]           White balance (g: T41 manual only)"},
 	{"rvd", "get-wb                              Show white balance settings"},
 	{"rvd", "get-rgb-coefft                      Show AWB RGB channel offsets"},

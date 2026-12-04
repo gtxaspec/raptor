@@ -254,6 +254,7 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	int highlight = rss_config_get_int(cfg, img, "highlight_depress", 0);
 	int backlight = rss_config_get_int(cfg, img, "backlight_comp", 0);
 	uint8_t defog = (uint8_t)rss_config_get_int(cfg, img, "defog_strength", 128);
+	int wdr = rss_config_get_int(cfg, img, "wdr", -1);
 	int hflip = rss_config_get_int(cfg, img, "hflip", 0);
 	int vflip = rss_config_get_int(cfg, img, "vflip", 0);
 	int antiflicker = rss_config_get_int(cfg, multi ? "sensor0" : "sensor", "antiflicker", 2);
@@ -273,6 +274,9 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	RSS_HAL_CALL(st->ops, isp_set_highlight_depress, st->hal_ctx, highlight);
 	RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
 	RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx, &defog);
+	/* unset leaves the sensor tuning's own WDR setting */
+	if (wdr >= 0)
+		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
 	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
@@ -284,7 +288,7 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 		  brightness, contrast, saturation, sharpness);
 	RSS_DEBUG("  sinter=%d temper=%d hue=%d ae_comp=%d", sinter, temper, hue, ae_comp);
 	RSS_DEBUG("  max_again=%d max_dgain=%d dpc=%d drc=%d", max_again, max_dgain, dpc, drc);
-	RSS_DEBUG("  highlight=%d backlight=%d defog=%d", highlight, backlight, defog);
+	RSS_DEBUG("  highlight=%d backlight=%d defog=%d wdr=%d", highlight, backlight, defog, wdr);
 	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d bypass=%d", hflip, vflip, antiflicker,
 		  ret == RSS_OK);
 }
@@ -448,10 +452,20 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 	st->ivs_enabled = false;
 	atomic_store(&st->ivs_active, false);
 
-	if (model && model[0]) {
+	if (model && model[0])
 		rss_strlcpy(multi_cfg.sensors[0].name, model, sizeof(multi_cfg.sensors[0].name));
-		multi_cfg.sensor_count = 1;
+	/* boot 1 = the sensor's two-exposure HDR mode, fixed for the run. Two
+	 * exposures per frame stop the sensor modes at 30 fps, and the HAL
+	 * commits direct capture and its pools at init, so a faster main
+	 * stream runs linear instead of failing to start. */
+	int boot = rss_config_get_int(st->cfg, "sensor", "boot", 0);
+	int fps0 = rss_config_get_int(st->cfg, "stream0", "fps", 30);
+	if (boot == 1 && fps0 > 30) {
+		RSS_WARN("sensor HDR runs up to 30 fps; stream0 at %d fps runs linear", fps0);
+		boot = 0;
 	}
+	multi_cfg.sensors[0].default_boot = boot;
+	multi_cfg.sensor_count = 1;
 	ret = RSS_HAL_CALL(st->ops, init, st->hal_ctx, &multi_cfg);
 	if (ret != RSS_OK) {
 		RSS_FATAL("HAL init failed: %d", ret);

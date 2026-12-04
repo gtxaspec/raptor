@@ -1165,6 +1165,7 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 	ISP_SET_N("set-hflip", isp_set_hflip)
 	ISP_SET_N("set-vflip", isp_set_vflip)
 	ISP_SET("set-defog", isp_set_defog)
+	ISP_SET("set-wdr", isp_wdr_enable)
 	ISP_SET_N("set-antiflicker", isp_set_antiflicker)
 
 #undef ISP_SET_N
@@ -1268,6 +1269,8 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		RSS_HAL_CALL(st->ops, isp_get_highlight_depress, st->hal_ctx, &hld);
 		RSS_HAL_CALL(st->ops, isp_get_backlight_comp, st->hal_ctx, &blc);
 		RSS_HAL_CALL(st->ops, isp_get_defog_strength, st->hal_ctx, &dfg);
+		int wdr = -1;
+		RSS_HAL_CALL(st->ops, isp_wdr_get_enable, st->hal_ctx, &wdr);
 		rss_wb_config_t wb = {0};
 		RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
 		cJSON *r = cJSON_CreateObject();
@@ -1289,6 +1292,8 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		cJSON_AddNumberToObject(r, "highlight_depress", (double)hld);
 		cJSON_AddNumberToObject(r, "backlight_comp", (double)blc);
 		cJSON_AddNumberToObject(r, "defog_strength", (double)dfg);
+		if (wdr >= 0)
+			cJSON_AddNumberToObject(r, "wdr", (double)wdr);
 		cJSON_AddStringToObject(r, "wb_mode", wb.mode == RSS_WB_MANUAL ? "manual" : "auto");
 		cJSON_AddNumberToObject(r, "wb_r", (double)wb.r_gain);
 		cJSON_AddNumberToObject(r, "wb_b", (double)wb.b_gain);
