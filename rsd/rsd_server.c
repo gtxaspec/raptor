@@ -670,6 +670,26 @@ static void handle_client_data(rsd_server_t *srv, int fd, uint32_t events)
 	client_service(srv, client, !client->deferred);
 }
 
+/* Sensor n (1-2) is expected when it has a [sensorN] name or an enabled
+ * rcd camera fills its slot. */
+static bool sensor_configured(rss_config_t *cfg, int n)
+{
+	char sec[24];
+
+	snprintf(sec, sizeof(sec), "sensor%d", n);
+	if (rss_config_get_str(cfg, sec, "name", "")[0] != '\0')
+		return true;
+	if (!rss_config_get_bool(cfg, "cameras", "enabled", false))
+		return false;
+	for (int i = 1; i <= 4; i++) {
+		snprintf(sec, sizeof(sec), "camera%d", i);
+		if (rss_config_get_bool(cfg, sec, "enabled", false) &&
+		    rss_config_get_int(cfg, sec, "slot", i) == n)
+			return true;
+	}
+	return false;
+}
+
 int rsd_server_init(rsd_server_t *srv)
 {
 	/* Ring names for multi-sensor: sensor 0 = main/sub, sensor N = sN_main/sN_sub */
@@ -982,10 +1002,14 @@ void rsd_server_run(rsd_server_t *srv)
 	pthread_attr_setstacksize(&attr, 128 * 1024);
 
 	for (int s = 0; s < RSD_STREAM_COUNT; s++) {
-		if (srv->video[s].ring) {
-			pthread_create(&video_tid[s], &attr, rsd_video_reader_thread,
-				       &srv->video[s]);
-			video_started[s] = true;
+		/* An external camera's rings appear when rcd gets it up, usually
+		 * after rsd started: their readers poll for the ring instead of
+		 * leaving the stream audio-only for good. */
+		bool late_ring = s >= 2 && s < 6 && sensor_configured(srv->cfg, s / 2);
+		if (srv->video[s].ring || late_ring) {
+			if (pthread_create(&video_tid[s], &attr, rsd_video_reader_thread,
+					   &srv->video[s]) == 0)
+				video_started[s] = true;
 		}
 	}
 	if (srv->has_audio) {
