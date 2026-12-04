@@ -77,12 +77,79 @@ static void advance(rtd_sim_t *s, int64_t now_us)
 	s->lon += d * sin(h) / (M_PER_DEG_LAT * cos(s->lat * M_PI / 180.0));
 }
 
-static int nmea_put(char *buf, size_t len, const char *body)
+/* Append one sentence if it fits whole */
+static void nmea_put(char *buf, size_t len, int *n, const char *body)
 {
 	unsigned sum = 0;
 	for (const char *p = body; *p; p++)
 		sum ^= (unsigned char)*p;
-	return snprintf(buf, len, "$%s*%02X\r\n", body, sum);
+	int w = snprintf(buf + *n, len - (size_t)*n, "$%s*%02X\r\n", body, sum);
+	if (w < 0 || (size_t)w >= len - (size_t)*n) {
+		buf[*n] = '\0';
+		return;
+	}
+	*n += w;
+}
+
+/* A fixed sky: eight GPS and four GLONASS satellites drifting slowly across it.
+ * Numbers come from the clock, not the generator, so the drive stays as it was. */
+#define SKY_GPS	  8
+#define SKY_GLO	  4
+#define SKY_TOTAL (SKY_GPS + SKY_GLO)
+static const uint8_t sky_prn[SKY_TOTAL] = {2, 5, 12, 15, 19, 24, 29, 31, 65, 72, 81, 88};
+static const uint8_t sky_el[SKY_TOTAL] = {62, 48, 35, 71, 22, 15, 54, 9, 40, 58, 27, 12};
+static const uint16_t sky_az[SKY_TOTAL] = {40, 110, 175, 250, 300, 340, 205, 80, 130, 20, 275, 320};
+
+static void sky_sentences(char *buf, size_t len, int *n, double t, int state, int used)
+{
+	char body[128];
+	int snr[SKY_TOTAL]; /* -1: not tracked */
+	for (int i = 0; i < SKY_TOTAL; i++) {
+		int wob = ((int)t * 7 + i * 13) % 5 - 2;
+		if (state == 2)
+			snr[i] = 22 + (int)sky_el[i] * 20 / 90 + (i % 3) * 3 + wob;
+		else if (state == 1 && i < 6)
+			snr[i] = 8 + i * 2 + wob; /* a tunnel or a cold start: weak, few */
+		else
+			snr[i] = -1;
+	}
+
+	static const char talker[2][3] = {"GP", "GL"};
+	for (int g = 0; g < 2; g++) {
+		int first = g ? SKY_GPS : 0, count = g ? SKY_GLO : SKY_GPS;
+		int msgs = (count + 3) / 4;
+		for (int m = 0; m < msgs; m++) {
+			int w = snprintf(body, sizeof(body), "%sGSV,%d,%d,%02d", talker[g], msgs,
+					 m + 1, count);
+			for (int i = first + m * 4; i < first + count && i < first + m * 4 + 4;
+			     i++) {
+				char sn[12] = "";
+				if (snr[i] >= 0)
+					snprintf(sn, sizeof(sn), "%d", snr[i]);
+				w += snprintf(body + w, sizeof(body) - (size_t)w,
+					      ",%02d,%02d,%03d,%s", sky_prn[i], sky_el[i],
+					      (sky_az[i] + (int)(t / 2)) % 360, sn);
+			}
+			nmea_put(buf, len, n, body);
+		}
+	}
+
+	/* One GN sentence per system, with the NMEA 4.10 system id */
+	for (int g = 0; g < 2; g++) {
+		int first = g ? SKY_GPS : 0, count = g ? SKY_GLO : SKY_GPS;
+		int w = snprintf(body, sizeof(body), "GNGSA,A,%d", state == 2 ? 3 : 1);
+		for (int i = first, slots = 0; slots < 12; i++, slots++) {
+			if (state == 2 && i < first + count && i < used)
+				w += snprintf(body + w, sizeof(body) - (size_t)w, ",%02d",
+					      sky_prn[i]);
+			else
+				w += snprintf(body + w, sizeof(body) - (size_t)w, ",");
+		}
+		snprintf(body + w, sizeof(body) - (size_t)w, ",%s,%s,%s,%d",
+			 state == 2 ? "1.6" : "", state == 2 ? "1.0" : "", state == 2 ? "1.2" : "",
+			 g + 1);
+		nmea_put(buf, len, n, body);
+	}
 }
 
 static void coord(char *out, size_t len, double v, int deg_digits, char pos, char neg)
@@ -129,19 +196,20 @@ int rtd_sim_nmea(rtd_sim_t *s, int64_t now_us, int64_t utc_us, char *buf, size_t
 	coord(lon, sizeof(lon), s->lon, 3, 'E', 'W');
 
 	int n = 0;
+	buf[0] = '\0';
 	if (fix)
 		snprintf(body, sizeof(body), "GPGGA,%s,%s,%s,1,%02d,%.2f,%.1f,M,0.0,M,,", hms, lat,
 			 lon, sats, hdop, s->alt_m);
 	else
 		snprintf(body, sizeof(body), "GPGGA,%s,,,,,0,%02d,,,,,,,", hms, sats);
-	n += nmea_put(buf + n, len - (size_t)n, body);
+	nmea_put(buf, len, &n, body);
 	if (fix)
 		snprintf(body, sizeof(body), "GPRMC,%s,A,%s,%s,%.2f,%.1f,%s,,,A", hms, lat, lon,
 			 s->speed_mps * MPS_TO_KN, s->heading, dmy);
 	else
 		snprintf(body, sizeof(body), "GPRMC,%s,V,,,,,,,%s,,,N", hms, dmy);
-	if ((size_t)n < len)
-		n += nmea_put(buf + n, len - (size_t)n, body);
+	nmea_put(buf, len, &n, body);
+	sky_sentences(buf, len, &n, t, fix ? 2 : (sats ? 1 : 0), sats);
 	return n;
 }
 

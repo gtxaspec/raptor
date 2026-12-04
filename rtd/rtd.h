@@ -46,6 +46,67 @@ typedef struct {
 #define RTD_NMEA_OTHER 0
 #define RTD_NMEA_RMC   1
 #define RTD_NMEA_GGA   2
+#define RTD_NMEA_GSV   3
+#define RTD_NMEA_GSA   4
+
+/* ── Satellites in view (GSV) and used in the fix (GSA) ── */
+
+#define RTD_SKY_MAX	   64	     /* satellites reported, all systems together */
+#define RTD_SKY_STALE_US   5000000   /* a set not refreshed for this long is dropped */
+#define RTD_SKY_NA	   INT16_MIN /* elevation, azimuth or SNR not reported */
+#define RTD_SKY_SLOTS	   12	     /* (talker, signal id) GSV sets tracked at once */
+#define RTD_SKY_SLOT_SATS  24	     /* GSV allows 6 sentences of 4 */
+#define RTD_SKY_USED_SLOTS 8
+#define RTD_SKY_USED_MAX   36
+
+enum {
+	RTD_SYS_GPS,
+	RTD_SYS_GLONASS,
+	RTD_SYS_GALILEO,
+	RTD_SYS_BEIDOU,
+	RTD_SYS_QZSS,
+	RTD_SYS_UNKNOWN,
+};
+
+typedef struct {
+	uint8_t sys; /* RTD_SYS_* */
+	uint8_t prn;
+	bool used;	     /* in the fix (GSA) */
+	int16_t el, az, snr; /* degrees, degrees, dB-Hz; RTD_SKY_NA when absent */
+} rtd_sat_t;
+
+typedef struct {
+	uint8_t sys; /* RTD_SYS_UNKNOWN matches any system (GN GSA without a system id) */
+	uint8_t prn;
+} rtd_used_t;
+
+typedef struct {
+	char talker[2];
+	uint8_t sig; /* NMEA 4.10 signal id, 0 when the sentence has none */
+	bool live;
+	uint8_t n, pend_n, pend_next; /* pend_next 0 = no set being assembled */
+	int64_t updated_us, touched_us;
+	rtd_sat_t sat[RTD_SKY_SLOT_SATS];
+	rtd_sat_t pend[RTD_SKY_SLOT_SATS];
+} rtd_sky_slot_t;
+
+typedef struct {
+	char talker[2];
+	uint8_t sysid; /* NMEA 4.10 GSA system id, 0 when absent */
+	bool live;
+	uint8_t n;
+	int64_t updated_us;
+	rtd_used_t used[RTD_SKY_USED_MAX];
+} rtd_used_slot_t;
+
+typedef struct {
+	bool seen_gsv; /* the receiver sends GSV at all */
+	rtd_sky_slot_t gsv[RTD_SKY_SLOTS];
+	rtd_used_slot_t gsa[RTD_SKY_USED_SLOTS];
+	int gsa_fix; /* 1 none, 2 2D, 3 3D; 0 = no GSA yet */
+	double pdop, hdop, vdop;
+	int64_t gsa_us;
+} rtd_sky_t;
 
 typedef struct {
 	bool valid; /* RMC status A */
@@ -57,11 +118,23 @@ typedef struct {
 	double speed_kn, course_deg;
 	int quality, sats;
 	double hdop, alt_m;
+	rtd_sky_t sky;
 } rtd_fix_t;
 
 /* Parse one sentence (with or without the CR/LF) into fix. Fields a
- * sentence does not carry are left alone, so RMC and GGA accumulate. */
+ * sentence does not carry are left alone, so RMC and GGA accumulate.
+ * now_us stamps GSV/GSA sets for the staleness check; any monotonic clock. */
+int rtd_nmea_parse_at(const char *line, rtd_fix_t *fix, int64_t now_us);
 int rtd_nmea_parse(const char *line, rtd_fix_t *fix);
+
+/* The satellites in view at now_us: every live set merged (a satellite on two
+ * signals once, with the better SNR), used flags from GSA, sorted by system
+ * then PRN. Returns the count, at most max; -1 until a GSV has ever been seen. */
+int rtd_sky_get(const rtd_fix_t *fix, int64_t now_us, rtd_sat_t *out, int max);
+const char *rtd_sys_name(int sys);
+/* The latest GSA's dilutions while fresh; returns its fix type (1 none, 2 2D,
+ * 3 3D) or 0 when there is none. */
+int rtd_sky_dops(const rtd_fix_t *fix, int64_t now_us, double *pdop, double *hdop, double *vdop);
 
 /* UTC microseconds from the fix's date and time, or 0 without both. */
 int64_t rtd_fix_utc_us(const rtd_fix_t *fix);

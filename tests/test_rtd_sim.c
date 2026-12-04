@@ -21,7 +21,7 @@ static const rtd_sim_cfg_t cfg = {
 /* Feed epoch t (seconds after start) through the real parser */
 static int epoch(rtd_sim_t *s, int t, rtd_fix_t *fix)
 {
-	char buf[256];
+	char buf[768];
 	rtd_sim_nmea(s, T0 + t * SEC, UTC0 + t * SEC, buf, sizeof(buf));
 	int rmc = 0;
 	for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
@@ -113,7 +113,7 @@ TEST rtd_sim_impacts_only_when_due(void)
 	rtd_sim_init(&s, &cfg, T0);
 	float g[3], worst = 0;
 	int64_t now = T0;
-	char buf[256];
+	char buf[768];
 	for (; now < T0 + 600 * SEC - 20000; now += 20000) {
 		if ((now - T0) % SEC == 0)
 			rtd_sim_nmea(&s, now, UTC0 + (now - T0), buf, sizeof(buf));
@@ -142,12 +142,52 @@ TEST rtd_sim_impacts_only_when_due(void)
 	PASS();
 }
 
+/* The simulated receiver's GSV/GSA go through the real parser into a sky */
+TEST rtd_sim_sky(void)
+{
+	static rtd_fix_t fix;
+	rtd_sim_t s;
+	rtd_sat_t sky[RTD_SKY_MAX];
+	char buf[768];
+	rtd_sim_init(&s, &cfg, T0);
+
+	for (int t = 0; t < 400; t += 1) {
+		int64_t now = T0 + t * SEC;
+		rtd_sim_nmea(&s, now, UTC0 + t * SEC, buf, sizeof(buf));
+		for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n"))
+			ASSERT(rtd_nmea_parse_at(line, &fix, now) != RTD_NMEA_BAD);
+		int n = rtd_sky_get(&fix, now, sky, RTD_SKY_MAX);
+		ASSERT_EQ(12, n);
+		int used = 0, tracked = 0;
+		for (int i = 0; i < n; i++) {
+			used += sky[i].used;
+			tracked += sky[i].snr != RTD_SKY_NA;
+			ASSERT(sky[i].snr == RTD_SKY_NA || (sky[i].snr >= 6 && sky[i].snr <= 50));
+		}
+		if (t == 0) {
+			ASSERT_EQ(0, used); /* cold start: in view, nothing tracked */
+			ASSERT_EQ(0, tracked);
+		}
+		if (t == 100) {
+			ASSERT_EQ(fix.sats, used);
+			ASSERT_EQ(12, tracked);
+		}
+		if (t == 325) { /* inside the tunnel */
+			ASSERT_EQ(0, used);
+			ASSERT_EQ(6, tracked);
+		}
+	}
+	ASSERT_EQ(RTD_SYS_GPS, sky[0].sys);
+	ASSERT_EQ(RTD_SYS_GLONASS, sky[11].sys);
+	PASS();
+}
+
 TEST rtd_sim_is_repeatable(void)
 {
 	rtd_sim_t a, b;
 	rtd_sim_init(&a, &cfg, T0);
 	rtd_sim_init(&b, &cfg, T0);
-	char ba[256], bb[256];
+	char ba[768], bb[768];
 	for (int t = 0; t < 120; t++) {
 		int na = rtd_sim_nmea(&a, T0 + t * SEC, UTC0 + t * SEC, ba, sizeof(ba));
 		int nb = rtd_sim_nmea(&b, T0 + t * SEC, UTC0 + t * SEC, bb, sizeof(bb));
@@ -164,5 +204,6 @@ SUITE(rtd_sim_suite)
 	RUN_TEST(rtd_sim_drives);
 	RUN_TEST(rtd_sim_drops_the_fix_now_and_then);
 	RUN_TEST(rtd_sim_impacts_only_when_due);
+	RUN_TEST(rtd_sim_sky);
 	RUN_TEST(rtd_sim_is_repeatable);
 }

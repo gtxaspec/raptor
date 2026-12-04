@@ -192,7 +192,7 @@ static int gps_open(rtd_state_t *st)
 
 static void gps_line(rtd_state_t *st, const char *line, int64_t now)
 {
-	int r = rtd_nmea_parse(line, &st->fix);
+	int r = rtd_nmea_parse_at(line, &st->fix, now);
 	if (r == RTD_NMEA_BAD)
 		return;
 	st->last_sentence_us = now;
@@ -236,7 +236,7 @@ static void replay_epoch(rtd_state_t *st, int64_t now)
 			wrapped++;
 			continue;
 		}
-		int r = rtd_nmea_parse(line, &st->fix);
+		int r = rtd_nmea_parse_at(line, &st->fix, now);
 		if (r == RTD_NMEA_BAD)
 			continue;
 		st->last_sentence_us = now;
@@ -248,7 +248,7 @@ static void replay_epoch(rtd_state_t *st, int64_t now)
 /* One epoch of the simulated drive, through the same parser as a receiver */
 static void sim_epoch(rtd_state_t *st, int64_t now)
 {
-	char buf[256];
+	char buf[768];
 	rtd_sim_nmea(&st->simst, now, rss_wallclock_us(), buf, sizeof(buf));
 	for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n"))
 		gps_line(st, line, now);
@@ -541,6 +541,40 @@ static int ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size,
 	cJSON_AddNumberToObject(o, "course", r->course_deg);
 	cJSON_AddNumberToObject(o, "sats", r->sats);
 	cJSON_AddNumberToObject(o, "hdop", r->hdop);
+	/* sky is left out until the receiver has sent a GSV, so a unit
+	 * that never does is not told "no satellites in view" */
+	rtd_sat_t sky[RTD_SKY_MAX];
+	int64_t sky_now = rss_timestamp_us();
+	int nsky = rtd_sky_get(&st->fix, sky_now, sky, RTD_SKY_MAX);
+	if (nsky >= 0) {
+		cJSON *a = cJSON_AddArrayToObject(o, "sky");
+		for (int i = 0; i < nsky; i++) {
+			cJSON *e = cJSON_CreateObject();
+			cJSON_AddStringToObject(e, "sys", rtd_sys_name(sky[i].sys));
+			cJSON_AddNumberToObject(e, "prn", sky[i].prn);
+			if (sky[i].el == RTD_SKY_NA)
+				cJSON_AddNullToObject(e, "el");
+			else
+				cJSON_AddNumberToObject(e, "el", sky[i].el);
+			if (sky[i].az == RTD_SKY_NA)
+				cJSON_AddNullToObject(e, "az");
+			else
+				cJSON_AddNumberToObject(e, "az", sky[i].az);
+			if (sky[i].snr == RTD_SKY_NA)
+				cJSON_AddNullToObject(e, "snr");
+			else
+				cJSON_AddNumberToObject(e, "snr", sky[i].snr);
+			cJSON_AddBoolToObject(e, "used", sky[i].used);
+			cJSON_AddItemToArray(a, e);
+		}
+		double pd, hd, vd;
+		int ft = rtd_sky_dops(&st->fix, sky_now, &pd, &hd, &vd);
+		if (ft) {
+			cJSON_AddNumberToObject(o, "fix_type", ft);
+			cJSON_AddNumberToObject(o, "pdop", pd);
+			cJSON_AddNumberToObject(o, "vdop", vd);
+		}
+	}
 	if (r->flags & RTD_F_ACCEL) {
 		cJSON *a = cJSON_AddArrayToObject(o, "accel");
 		for (int i = 0; i < 3; i++)
