@@ -246,10 +246,8 @@ static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
 	}
 	snprintf(path, size, "%s", dst);
 	*locked = true;
-	if (r == 0) {
-		st->locked_files++;
+	if (r == 0)
 		RSS_INFO("locked: %s", dst);
-	}
 	return r == 0;
 }
 
@@ -900,7 +898,6 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "io_pending_kb", rmr_io_pending(st->io) / 1024);
 		cJSON_AddNumberToObject(r, "io_peak_kb", rmr_io_peak(st->io) / 1024);
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
-		cJSON_AddNumberToObject(r, "locked_files", (double)st->locked_files);
 		cJSON *tracks = tracks_json(st);
 		if (!tracks) {
 			cJSON_Delete(r);

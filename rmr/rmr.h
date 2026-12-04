@@ -158,7 +158,6 @@ struct rmr_state {
 		*lock_storage; /* locked recordings: own quota, never looped by the main one */
 	int lock_after_sec;    /* a lock also covers segments opened this long after it */
 	int64_t lock_until_rt_us;
-	uint64_t locked_files;
 	rmr_name_stamp_t segment_name;
 	rmr_name_stamp_t clip_name;
 	bool tz_seen;

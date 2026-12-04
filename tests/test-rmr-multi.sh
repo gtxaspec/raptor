@@ -417,6 +417,34 @@ else
 	fail "no segment pair after the outage"
 fi
 
+echo "--- lock ---"
+rm -rf "$WORK/rec/locked"
+LOCKR=$("$OUT/raptorctl" -j '{"daemon":"rmr","cmd":"lock"}' 2> /dev/null)
+echo "$LOCKR" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("locked",0) >= 2 else 1)' &&
+	pass "lock answers with the files it moved ($LOCKR)" || fail "lock: $LOCKR"
+CUR=$(st_get "d['tracks'][0]['file']")
+case "$CUR" in
+	*/locked/*) pass "the open front segment is now in the locked tree" ;;
+	*) fail "front segment not moved: $CUR" ;;
+esac
+RT=$(find "$WORK/rec/locked" -name '*_R.mp4' | wc -l)
+FT=$(find "$WORK/rec/locked" -name '*.mp4' ! -name '*_R.mp4' | wc -l)
+[ "$FT" -ge 1 ] && [ "$RT" -ge 1 ] && pass "front and rear files are locked ($FT/$RT)" || fail "locked files: front $FT rear $RT"
+"$OUT/raptorctl" -j '{"daemon":"rmr","cmd":"lock"}' > /dev/null 2>&1
+[ "$(find "$WORK/rec/locked" -name '*.mp4' | wc -l)" -eq $((FT + RT)) ] && pass "a second lock moves nothing twice" || fail "second lock changed the tree"
+LP=
+for _ in $(seq 150); do
+	for f in $(closed_pairs "$WORK/rec/locked"); do LP=$f; break; done
+	[ -n "$LP" ] && break
+	sleep 0.2
+done
+if [ -n "$LP" ]; then
+	R=$(verify "$LP")
+	[ "$R" = ok ] && pass "a segment closed after its move still verifies" || fail "locked segment: $R"
+else
+	fail "no locked segment closed: $(find "$WORK/rec/locked" -name '*.mp4' | tr '\n' ' ')"
+fi
+
 kill "$RMR_PID"
 wait "$RMR_PID" 2> /dev/null
 RC=$?
