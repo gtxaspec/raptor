@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -1001,6 +1002,148 @@ TEST storage_cleanup_keeps_open_with_trailing_slash(void)
 	PASS();
 }
 
+static void rm_tree(const char *dir)
+{
+	char cmd[300];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0) {
+	}
+}
+
+/* A lock moves the file into the locked tree under the same date/hour path;
+ * a second lock is a no-op and a vanished file reports ENOENT. */
+TEST storage_lock_file_moves_and_is_idempotent(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	char path[256], moved[256], want[320];
+	int fd = rmr_storage_open_file_at(st, 1796389320LL * 1000000, 0, "R", path, sizeof(path));
+	ASSERT(fd >= 0);
+	ASSERT_EQ(5, write(fd, "video", 5));
+
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, path, moved, sizeof(moved)));
+	snprintf(want, sizeof(want), "%s/2026-12-04/13/13-02-00_R.mp4", lockdir);
+	ASSERT_STR_EQ(want, moved);
+	ASSERT_EQ(-1, access(path, F_OK));
+	ASSERT_EQ(0, access(moved, F_OK));
+	/* the descriptor still writes to the moved file */
+	ASSERT_EQ(3, write(fd, "end", 3));
+	close(fd);
+	struct stat sb;
+	ASSERT_EQ(0, stat(moved, &sb));
+	ASSERT_EQ(8, (int)sb.st_size);
+
+	char again[256];
+	ASSERT_EQ(1, rmr_storage_lock_file(lk, moved, again, sizeof(again)));
+	ASSERT_STR_EQ(moved, again);
+	ASSERT_EQ(-1, rmr_storage_lock_file(lk, path, again, sizeof(again)));
+	ASSERT_EQ(ENOENT, errno);
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* The main tree's loop deletion never reaches the locked tree under it */
+TEST storage_enforce_leaves_locked_tree(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_config_t lcfg = {
+		.base_path = lockdir, .segment_minutes = 1, .max_storage_mb = 50};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	char locked[256], moved[256], a[256], b[256];
+	open_written(st, local_rt_us(10, 0, 0, 22), NULL, 2 << 20, locked, sizeof(locked));
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, locked, moved, sizeof(moved)));
+	open_written(st, local_rt_us(10, 1, 0, 22), NULL, 2 << 20, a, sizeof(a));
+	open_written(st, local_rt_us(10, 2, 0, 22), NULL, 2 << 20, b, sizeof(b));
+
+	rmr_storage_enforce_limit(st);
+	ASSERT(path_exists(moved));
+	ASSERT(!path_exists(a));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* File names are the local time at the offset given, date and hour dirs too */
+TEST storage_open_file_at_names_local_time(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	/* 2026-12-04 13:02:00 UTC, UTC-8: the drive's flip from 13/13-02-00 */
+	char path[256], want[320];
+	int fd = rmr_storage_open_file_at(st, 1796389320LL * 1000000, -8 * 3600, NULL, path,
+					  sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/2026-12-04/05/05-02-00.mp4", dir);
+	ASSERT_STR_EQ(want, path);
+	/* across local midnight: UTC 02:00 on the 5th is the 4th at 18:00 */
+	fd = rmr_storage_open_file_at(st, 1796436000LL * 1000000, -8 * 3600, "R", path,
+				      sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/2026-12-04/18/18-00-00_R.mp4", dir);
+	ASSERT_STR_EQ(want, path);
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* One stamp keeps its zone offset: front and rear of a period are named
+ * alike even when the zone changes between their opens */
+TEST storage_name_stamp_holds_zone(void)
+{
+	char *old = getenv("TZ");
+	char saved[64] = "";
+	if (old)
+		snprintf(saved, sizeof(saved), "%s", old);
+
+	rmr_name_stamp_t s = {0};
+	uint32_t front = 0, rear = 0;
+	setenv("TZ", "UTC0", 1);
+	ASSERT_EQ(0, rmr_tz_offset(1796389320LL * 1000000));
+	rmr_name_stamp_take(&s, &front, 1000, 1796389320LL * 1000000, 5000);
+	ASSERT_EQ(0, s.utc_off_s);
+	setenv("TZ", "PST8", 1);
+	ASSERT_EQ(-8 * 3600, rmr_tz_offset(1796389320LL * 1000000));
+	rmr_name_stamp_take(&s, &rear, 1040, 1796389320LL * 1000000 + 40, 5000);
+	ASSERT_EQ(0, s.utc_off_s);
+	/* the next period takes the zone now in force */
+	rmr_name_stamp_take(&s, &front, 6000, 1796389380LL * 1000000, 9000);
+	ASSERT_EQ(-8 * 3600, s.utc_off_s);
+
+	if (old)
+		setenv("TZ", saved, 1);
+	else
+		unsetenv("TZ");
+	tzset();
+	PASS();
+}
+
 SUITE(storage_suite)
 {
 	RUN_TEST(storage_boundary_from_mid_period);
@@ -1016,6 +1159,10 @@ SUITE(storage_suite)
 	RUN_TEST(storage_open_file_never_truncates);
 	RUN_TEST(storage_name_stamp_pairs_tracks);
 	RUN_TEST(storage_name_stamp_never_reuses_own);
+	RUN_TEST(storage_name_stamp_holds_zone);
+	RUN_TEST(storage_open_file_at_names_local_time);
+	RUN_TEST(storage_lock_file_moves_and_is_idempotent);
+	RUN_TEST(storage_enforce_leaves_locked_tree);
 	RUN_TEST(storage_enforce_deletes_pairs_together);
 	RUN_TEST(storage_enforce_keeps_open_segments);
 	RUN_TEST(storage_cleanup_runs_in_background);

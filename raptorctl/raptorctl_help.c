@@ -167,6 +167,7 @@ const struct help_entry help_entries[] = {
 	 "export-pubkey                       Print the Ed25519 public key (hex) for rverify"},
 	{"rmr", "pause                               Pause continuous recording (clips go on)"},
 	{"rmr", "resume                              Resume continuous recording"},
+	{"rmr", "lock [after-sec]                    Protect the current and previous segments"},
 	{"rmr", "timelapse-status                    Show timelapse state and current file"},
 	{"rmr", "timelapse-enable                    Enable timelapse capture"},
 	{"rmr", "timelapse-disable                   Disable timelapse (closes the file)"},

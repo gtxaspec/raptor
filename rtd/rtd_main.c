@@ -85,6 +85,7 @@ typedef struct {
 	/* Impact handling */
 	float impact_g;
 	bool impact_clip;
+	bool impact_lock; /* an impact also locks the current and previous segments */
 	int impact_clip_sec;
 	int64_t clip_stop_us; /* 0 = no clip held */
 
@@ -394,6 +395,13 @@ static void rmr_clip(bool start)
 		RSS_WARN("impact clip %s: rmr not answering", start ? "start" : "stop");
 }
 
+static void rmr_lock(void)
+{
+	char resp[128];
+	if (rss_ctrl_cmd(RMR_SOCK, "lock", resp, sizeof(resp), 1000) < 0)
+		RSS_WARN("impact lock: rmr not answering");
+}
+
 /* RMC carries the time of the second it starts; it arrives a fraction
  * of a second later, well inside the tolerance. The RTC is written
  * too, so the next boot starts with this time (battery-backed RTC). */
@@ -469,6 +477,9 @@ static void publish(rtd_state_t *st, int64_t now)
 			RSS_INFO("event (manual)");
 		else
 			RSS_INFO("impact: %.2f g", st->peak_dev);
+		/* the button locks by itself, before it asks for the event */
+		if (st->impact_lock && !st->manual_event)
+			rmr_lock();
 		st->manual_event = false;
 		if (st->impact_clip) {
 			if (!st->clip_stop_us)
@@ -612,6 +623,7 @@ int main(int argc, char **argv)
 	const char *replay = rss_config_get_str(st.cfg, "telematics", "gps_replay", "");
 	st.impact_g = strtof(rss_config_get_str(st.cfg, "telematics", "impact_g", "1.5"), NULL);
 	st.impact_clip = rss_config_get_bool(st.cfg, "telematics", "impact_clip", true);
+	st.impact_lock = rss_config_get_bool(st.cfg, "telematics", "impact_lock", true);
 	st.impact_clip_sec = rss_config_get_int(st.cfg, "telematics", "impact_clip_sec", 30);
 	st.osd = rss_config_get_bool(st.cfg, "telematics", "osd", true);
 	st.set_clock = rss_config_get_bool(st.cfg, "telematics", "set_clock", true);

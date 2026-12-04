@@ -169,15 +169,33 @@ void rmr_storage_destroy(rmr_storage_t *st)
 	free(st);
 }
 
+int rmr_tz_offset(int64_t rt_us)
+{
+	/* tzset() so a TZ or /etc/TZ change since the last call is seen even where
+	 * localtime_r alone would keep the zone it parsed first */
+	tzset();
+	time_t t = (time_t)(rt_us / 1000000);
+	struct tm tm;
+	localtime_r(&t, &tm);
+	return (int)tm.tm_gmtoff;
+}
+
 int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, char *path_out,
 			  int path_out_size)
+{
+	return rmr_storage_open_file_at(st, rt_us, rmr_tz_offset(rt_us), suffix, path_out,
+					path_out_size);
+}
+
+int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
+			     char *path_out, int path_out_size)
 {
 	if (!st)
 		return -1;
 
-	time_t t = (time_t)(rt_us / 1000000);
+	time_t t = (time_t)(rt_us / 1000000) + utc_off_s;
 	struct tm tm;
-	localtime_r(&t, &tm);
+	gmtime_r(&t, &tm);
 
 	/* {base}/YYYY-MM-DD/[HH/] */
 	char dir[320];
@@ -240,6 +258,7 @@ int64_t rmr_name_stamp_take(rmr_name_stamp_t *s, uint32_t *used, int64_t now, in
 	}
 	s->gen = s->gen + 1 ? s->gen + 1 : 1;
 	s->rt_us = rt_us;
+	s->utc_off_s = rmr_tz_offset(rt_us);
 	s->until = until;
 	*used = s->gen;
 	return rt_us;
@@ -703,6 +722,53 @@ static bool is_mp4(const char *n)
 {
 	size_t len = strlen(n);
 	return len >= 4 && strcmp(n + len - 4, ".mp4") == 0;
+}
+
+/* Moves a recording into the locked tree, keeping its YYYY-MM-DD[/HH]/name
+ * part. The same filesystem: a rename, so an open file goes on being written. */
+int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *out, int out_size)
+{
+	if (!locked || !path || !out)
+		return -1;
+	size_t blen = strlen(locked->base_path);
+	if (strncmp(path, locked->base_path, blen) == 0 && path[blen] == '/') {
+		snprintf(out, (size_t)out_size, "%s", path);
+		return 1;
+	}
+
+	const char *rel = NULL;
+	for (const char *p = path; *p && !rel; p++) {
+		if (*p != '/')
+			continue;
+		char comp[16];
+		const char *e = strchr(p + 1, '/');
+		size_t n = e ? (size_t)(e - p - 1) : strlen(p + 1);
+		if (n == 10 && n < sizeof(comp)) {
+			memcpy(comp, p + 1, n);
+			comp[n] = '\0';
+			if (is_day_dir(comp))
+				rel = p + 1;
+		}
+	}
+	if (!rel) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	char dst[512];
+	int n = snprintf(dst, sizeof(dst), "%s/%s", locked->base_path, rel);
+	if (n <= 0 || (size_t)n >= sizeof(dst) || n >= out_size) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	char dir[512];
+	snprintf(dir, sizeof(dir), "%s", dst);
+	*strrchr(dir, '/') = '\0';
+	rss_mkdir_p(dir);
+	if (rename(path, dst) < 0)
+		return -1;
+	snprintf(out, (size_t)out_size, "%s", dst);
+	return 0;
 }
 
 /* Bytes to free: over the size cap (max_storage_mb, max_storage_pct of

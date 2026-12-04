@@ -164,6 +164,7 @@ static const struct cmd_def cmd_table[] = {
 	{"set-sensor-fps", NULL, 1, args_val},
 	{"get-sensor-fps", NULL, 0, args_none},
 	{"timelapse-set", NULL, 2, args_key_val},
+	{"lock", NULL, 0, args_val},
 	{"set-h264-trans", NULL, 2, args_ch_val},
 
 	/* Video encoder: multi-arg set commands */

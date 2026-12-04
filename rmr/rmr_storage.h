@@ -65,11 +65,23 @@ int rmr_storage_open_segment(rmr_storage_t *st, char *path_out, int path_out_siz
 int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, char *path_out,
 			  int path_out_size);
 
+/* Seconds east of UTC at rt_us in the zone now in force (TZ, else /etc/TZ
+ * or /etc/localtime, re-read on every call). */
+int rmr_tz_offset(int64_t rt_us);
+
+/* As rmr_storage_open_file, naming the file for the local time at the
+ * given UTC offset instead of the zone in force at this call. */
+int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
+			     char *path_out, int path_out_size);
+
 /* One file name shared by every track that opens a file for the same
  * period, so a front HH-MM-SS.mp4 pairs with its HH-MM-SS_R.mp4. */
 typedef struct {
 	int64_t rt_us; /* wall clock the shared name is formed from */
 	int64_t until; /* shared while now < until, in the caller's clock */
+	int utc_off_s; /* zone offset taken with rt_us: every track's name
+			* of this stamp is the same local time, even if the
+			* zone changes between their opens */
 	uint32_t gen;  /* 0 = none yet */
 } rmr_name_stamp_t;
 
@@ -80,6 +92,11 @@ typedef struct {
  * truncate the file it just closed. */
 int64_t rmr_name_stamp_take(rmr_name_stamp_t *s, uint32_t *used, int64_t now, int64_t rt_us,
 			    int64_t until);
+
+/* Move the recording at path into the tree of the `locked` storage, which
+ * has its own quota. Returns 0 (new path in out), 1 if already there, or -1
+ * (errno; ENOENT when the file is gone). */
+int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *out, int out_size);
 
 /* Close a segment file. */
 void rmr_storage_close_segment(int fd);

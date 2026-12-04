@@ -72,6 +72,9 @@ typedef struct {
 	int segment_fd;
 	uint64_t segment_bytes; /* file offset for GPS records */
 	char segment_path[256];
+	bool segment_locked; /* segment_path is already in the locked tree */
+	char prev_path[256]; /* the segment closed before this one */
+	bool prev_locked;
 	int64_t segment_start_rt_us;	/* wall clock at open (boundary math) */
 	int64_t segment_boundary_rt_us; /* next wall-clock split point */
 	bool segment_idr_requested;	/* one sharpening IDR per boundary */
@@ -151,8 +154,15 @@ struct rmr_state {
 	/* Storage, shared by every track: one quota, one cleanup */
 	rmr_storage_t *storage;
 	rmr_storage_t *clip_storage;
+	rmr_storage_t
+		*lock_storage; /* locked recordings: own quota, never looped by the main one */
+	int lock_after_sec;    /* a lock also covers segments opened this long after it */
+	int64_t lock_until_rt_us;
+	uint64_t locked_files;
 	rmr_name_stamp_t segment_name;
 	rmr_name_stamp_t clip_name;
+	bool tz_seen;
+	int tz_off_s; /* zone offset of the last segment name */
 
 	/* Timelapse (main thread only) */
 	bool tl_enabled; /* [timelapse] enabled, runtime-togglable */

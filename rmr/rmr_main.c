@@ -229,6 +229,65 @@ static void setup_mux_tracks(rmr_mux_t *mux, const rmr_track_t *t)
 	}
 }
 
+/* ── Locking: protect recordings from loop deletion ── */
+
+/* Moves one recording into the locked tree; *locked set when it is there.
+ * An open segment keeps being written through its descriptor. */
+static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
+{
+	if (*locked || !path[0] || !st->lock_storage)
+		return false;
+	char dst[256];
+	int r = rmr_storage_lock_file(st->lock_storage, path, dst, sizeof(dst));
+	if (r < 0) {
+		if (errno != ENOENT)
+			RSS_WARN("lock %s: %m", path);
+		return false;
+	}
+	snprintf(path, size, "%s", dst);
+	*locked = true;
+	if (r == 0) {
+		st->locked_files++;
+		RSS_INFO("locked: %s", dst);
+	}
+	return r == 0;
+}
+
+/* The segment being written and the one before it, on every track */
+static int lock_now(rmr_state_t *st, int after_sec)
+{
+	int n = 0;
+	for (int i = 0; i < st->track_count; i++) {
+		rmr_track_t *t = &st->tracks[i];
+		if (t->mux &&
+		    lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked))
+			n++;
+		if (lock_file(st, t->prev_path, sizeof(t->prev_path), &t->prev_locked))
+			n++;
+	}
+	if (after_sec > 0)
+		st->lock_until_rt_us = rss_wallclock_us() + (int64_t)after_sec * 1000000;
+	if (n)
+		rmr_storage_request_cleanup(st->lock_storage);
+	return n;
+}
+
+/* File names follow the local time of the zone in force when a segment opens. A
+ * zone applied later (DHCP, the web UI) moves the names from the next segment on:
+ * say so, since the date directories and hours jump. */
+static void tz_note(rmr_state_t *st, int off_s)
+{
+	if (st->tz_seen && st->tz_off_s == off_s)
+		return;
+	if (st->tz_seen)
+		RSS_WARN("timezone changed: UTC%+d min -> UTC%+d min, file names follow",
+			 st->tz_off_s / 60, off_s / 60);
+	else
+		RSS_INFO("file names in local time, UTC%+d min", off_s / 60);
+	st->tz_seen = true;
+	st->tz_off_s = off_s;
+}
+
 static int start_segment(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
@@ -237,8 +296,9 @@ static int start_segment(rmr_track_t *t)
 	int64_t name_rt = rmr_name_stamp_take(&st->segment_name, &t->segment_stamp, now_rt, now_rt,
 					      rmr_storage_next_boundary(now_rt, seg_len));
 	int64_t t0 = rss_timestamp_us();
-	int fd = rmr_storage_open_file(st->storage, name_rt, t->tag, t->segment_path,
-				       sizeof(t->segment_path));
+	tz_note(st, st->segment_name.utc_off_s);
+	int fd = rmr_storage_open_file_at(st->storage, name_rt, st->segment_name.utc_off_s, t->tag,
+					  t->segment_path, sizeof(t->segment_path));
 	slow_storage("open", t->segment_path, t0);
 	if (fd < 0)
 		return -1;
@@ -262,8 +322,11 @@ static int start_segment(rmr_track_t *t)
 	t->segment_start_rt_us = now_rt;
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
+	t->segment_locked = false;
 
 	RSS_INFO("recording segment: %s", t->segment_path);
+	if (now_rt <= st->lock_until_rt_us)
+		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
 	return 0;
 }
 
@@ -293,6 +356,9 @@ static void close_segment_inner(rmr_track_t *t)
 	t->segment_fd = -1;
 
 	if (fd >= 0) {
+		snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
+		t->prev_locked = t->segment_locked;
+		t->segment_locked = false;
 		rmr_io_close(st->io, fd);
 		RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
 			  t->segment_path, t->frames_written, t->bytes_written);
@@ -312,8 +378,8 @@ static int open_clip(rmr_track_t *t)
 		st->clip_length_sec > 0 ? now + (int64_t)st->clip_length_sec * 1000000 : INT64_MAX;
 	int64_t name_rt =
 		rmr_name_stamp_take(&st->clip_name, &t->clip_stamp, now, rss_wallclock_us(), until);
-	int fd = rmr_storage_open_file(st->clip_storage, name_rt, t->tag, t->clip_path,
-				       sizeof(t->clip_path));
+	int fd = rmr_storage_open_file_at(st->clip_storage, name_rt, st->clip_name.utc_off_s,
+					  t->tag, t->clip_path, sizeof(t->clip_path));
 	if (fd < 0)
 		return -1;
 
@@ -383,9 +449,10 @@ static void close_clip(rmr_track_t *t)
  * split at the user's midnight, matching the storage date dirs. */
 static int32_t rmr_local_day(void)
 {
-	time_t now = time(NULL);
+	time_t utc = time(NULL);
+	time_t now = utc + rmr_tz_offset((int64_t)utc * 1000000);
 	struct tm tm;
-	localtime_r(&now, &tm);
+	gmtime_r(&now, &tm);
 	return (int32_t)((tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday);
 }
 
@@ -796,6 +863,22 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
 
+	if (strcmp(cmd, "lock") == 0) {
+		if (!st->lock_storage)
+			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "locking is off");
+		int after = st->lock_after_sec;
+		rss_json_get_int(cmd_json, "value", &after);
+		if (after < 0 || after > 3600)
+			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "0..3600 seconds");
+		int n = lock_now(st, after);
+		cJSON *r = cJSON_CreateObject();
+		if (!r)
+			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
+		cJSON_AddNumberToObject(r, "locked", n);
+		cJSON_AddNumberToObject(r, "after_sec", after);
+		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
+	}
+
 	if (strcmp(cmd, "status") == 0) {
 		static const char *mode_names[] = {"continuous", "motion", "both"};
 		cJSON *r = cJSON_CreateObject();
@@ -817,6 +900,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "io_pending_kb", rmr_io_pending(st->io) / 1024);
 		cJSON_AddNumberToObject(r, "io_peak_kb", rmr_io_peak(st->io) / 1024);
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
+		cJSON_AddNumberToObject(r, "locked_files", (double)st->locked_files);
 		cJSON *tracks = tracks_json(st);
 		if (!tracks) {
 			cJSON_Delete(r);
@@ -1871,6 +1955,29 @@ int main(int argc, char **argv)
 			RSS_WARN("clip storage init failed — motion clips disabled");
 	}
 
+	/* Locked recordings (button, impact): their own tree and share of the
+	 * card, so loop deletion of the main tree never reaches them */
+	{
+		char lock_path[280] = "";
+		if (root_cfg[0])
+			snprintf(lock_path, sizeof(lock_path), "%s/locked", root_cfg);
+		int lock_pct = rss_config_get_int(dctx.cfg, "recording", "lock_max_pct", 15);
+		int lock_mb = rss_config_get_int(dctx.cfg, "recording", "lock_max_mb", 0);
+		rmr_storage_config_t lcfg = {
+			.base_path = lock_path,
+			.subdir = "/locked",
+			.segment_minutes = scfg.segment_minutes,
+			.max_storage_mb = lock_mb,
+			.max_storage_pct = lock_mb > 0 ? 0 : lock_pct,
+			.cleanup_delay_ms = 15000,
+			.hour_dirs = scfg.hour_dirs,
+		};
+		st.lock_after_sec = rss_config_get_int(dctx.cfg, "recording", "lock_after_sec", 0);
+		st.lock_storage = rmr_storage_create(&lcfg);
+		if (!st.lock_storage)
+			RSS_WARN("locked storage init failed - locking disabled");
+	}
+
 	/* Timelapse storage: same proven shape as clips — its own
 	 * subdirectory and its own quota, invisible to the main scan. */
 	{
@@ -1917,6 +2024,8 @@ cleanup:
 		rmr_storage_destroy(st.tl_storage);
 	if (st.clip_storage)
 		rmr_storage_destroy(st.clip_storage);
+	if (st.lock_storage)
+		rmr_storage_destroy(st.lock_storage);
 	if (st.storage)
 		rmr_storage_destroy(st.storage);
 	tracks_destroy(&st);
