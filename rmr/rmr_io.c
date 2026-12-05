@@ -7,6 +7,7 @@
 #include <rss_common.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -14,11 +15,15 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define IO_OPS	   1024 /* queued operations (power of 2) */
-#define IO_ERR_FDS 8	/* files tracked for errors at once */
-#define SYNC_Q	   32	/* syncs and closes handed to the sync thread (power of 2) */
+#define IO_OPS	      1024 /* queued operations (power of 2) */
+#define IO_ERR_FDS    8	   /* files tracked for errors at once */
+#define SYNC_Q	      32   /* syncs and closes handed to the sync thread (power of 2) */
 
-enum { OP_WRITE, OP_PWRITE, OP_SYNC, OP_CLOSE };
+#define IO_DIRECT_FDS 8		   /* files in direct mode at once */
+#define DIRECT_ALIGN  4096	   /* offset, length and address of a direct write */
+#define DIRECT_STAGE  (512 * 1024) /* staged before one direct write (multiple of the above) */
+
+enum { OP_WRITE, OP_PWRITE, OP_SYNC, OP_CLOSE, OP_DIRECT };
 
 typedef struct {
 	int fd;
@@ -48,6 +53,21 @@ struct rmr_io {
 		int fd;
 		int err;
 	} errs[IO_ERR_FDS];
+
+	/* Files written with O_DIRECT, owned by the writer thread: bytes
+	 * gather in an aligned stage and go out in whole blocks, so the
+	 * card is fed by DMA and the page cache never holds the recording */
+	struct direct {
+		int fd; /* -1 free */
+		int flags;
+		bool on; /* false: the filesystem refused, plain pwrite */
+		uint8_t *stage;
+		uint64_t off; /* file offset of stage[0] */
+		uint32_t fill;
+		bool clean; /* the staged partial block is already in the file */
+	} dio[IO_DIRECT_FDS];
+	int dio_n;  /* direct-mode files open (atomic: read for status) */
+	bool dirty; /* staged bytes not yet in their file; under the lock */
 
 	/* fdatasync and close-time fsync take 200-500 ms on an SD card: they
 	 * run here, so the writer keeps writing meanwhile. In queue order,
@@ -119,6 +139,148 @@ static int write_all(int fd, struct iovec *iov, int cnt, uint64_t off, bool posi
 	return 0;
 }
 
+static int pwrite_buf(int fd, const void *buf, uint32_t len, uint64_t off)
+{
+	struct iovec iov = {(void *)buf, len};
+	return write_all(fd, &iov, 1, off, true);
+}
+
+static struct direct *dio_find(rmr_io_t *io, int fd)
+{
+	for (int i = 0; i < IO_DIRECT_FDS; i++)
+		if (io->dio[i].fd == fd)
+			return &io->dio[i];
+	return NULL;
+}
+
+static void dio_start(rmr_io_t *io, int fd)
+{
+	if (dio_find(io, fd))
+		return;
+	struct direct *d = dio_find(io, -1);
+	int fl = fcntl(fd, F_GETFL);
+	if (!d || fl < 0 || (fl & O_APPEND) || fcntl(fd, F_SETFL, fl | O_DIRECT) < 0)
+		return;
+	void *stage = NULL;
+	if (posix_memalign(&stage, DIRECT_ALIGN, DIRECT_STAGE) != 0) {
+		fcntl(fd, F_SETFL, fl);
+		return;
+	}
+	*d = (struct direct){.fd = fd, .flags = fl, .on = true, .stage = stage};
+	__atomic_add_fetch(&io->dio_n, 1, __ATOMIC_RELAXED);
+}
+
+static void dio_end(rmr_io_t *io, struct direct *d)
+{
+	free(d->stage);
+	d->stage = NULL;
+	d->fd = -1;
+	__atomic_sub_fetch(&io->dio_n, 1, __ATOMIC_RELAXED);
+}
+
+/* The filesystem takes no direct writes (FAT, some FUSE): go on buffered */
+static void dio_fallback(struct direct *d)
+{
+	fcntl(d->fd, F_SETFL, d->flags);
+	d->on = false;
+}
+
+/* Writes the whole blocks in the stage */
+static int dio_flush_blocks(struct direct *d)
+{
+	uint32_t n = d->fill & ~(uint32_t)(DIRECT_ALIGN - 1);
+	if (!n)
+		return 0;
+	int err = pwrite_buf(d->fd, d->stage, n, d->off);
+	if (err == EINVAL) {
+		dio_fallback(d);
+		err = pwrite_buf(d->fd, d->stage, n, d->off);
+	}
+	if (err)
+		return err;
+	d->off += n;
+	d->fill -= n;
+	memmove(d->stage, d->stage + n, d->fill);
+	return 0;
+}
+
+/* Staged bytes of a file that went buffered */
+static int dio_drain_plain(struct direct *d)
+{
+	int err = d->fill ? pwrite_buf(d->fd, d->stage, d->fill, d->off) : 0;
+	d->off += err ? 0 : d->fill;
+	d->fill = err ? d->fill : 0;
+	return err;
+}
+
+/* Also puts the last partial block in the file, through the page cache.
+ * It stays staged: the next direct write rewrites that block whole. */
+static int dio_flush_all(struct direct *d)
+{
+	int err = dio_flush_blocks(d);
+	if (err)
+		return err;
+	if (!d->on)
+		return dio_drain_plain(d);
+	if (!d->fill || d->clean)
+		return 0;
+	fcntl(d->fd, F_SETFL, d->flags);
+	err = pwrite_buf(d->fd, d->stage, d->fill, d->off);
+	fcntl(d->fd, F_SETFL, d->flags | O_DIRECT);
+	d->clean = !err;
+	return err;
+}
+
+static int dio_append(struct direct *d, const uint8_t *p, uint32_t n)
+{
+	while (n) {
+		if (!d->on) {
+			int err = pwrite_buf(d->fd, p, n, d->off);
+			d->off += err ? 0 : n;
+			return err;
+		}
+		uint32_t c = DIRECT_STAGE - d->fill < n ? DIRECT_STAGE - d->fill : n;
+		d->clean = false;
+		memcpy(d->stage + d->fill, p, c);
+		d->fill += c;
+		p += c;
+		n -= c;
+		if (d->fill == DIRECT_STAGE) {
+			int err = dio_flush_blocks(d);
+			if (!err && !d->on)
+				err = dio_drain_plain(d);
+			if (err)
+				return err;
+		}
+	}
+	return 0;
+}
+
+static int dio_patch(struct direct *d, struct iovec *iov, int cnt, uint64_t off)
+{
+	int err = dio_flush_all(d);
+	if (err)
+		return err;
+	if (d->on)
+		fcntl(d->fd, F_SETFL, d->flags);
+	/* a patch inside the staged block must not be overwritten by it */
+	uint64_t at = off;
+	for (int i = 0; i < cnt; i++) {
+		uint64_t b = iov[i].iov_len;
+		if (d->on && at < d->off + d->fill && at + b > d->off) {
+			uint64_t from = at > d->off ? at : d->off;
+			uint64_t to = at + b < d->off + d->fill ? at + b : d->off + d->fill;
+			memcpy(d->stage + (from - d->off), (uint8_t *)iov[i].iov_base + (from - at),
+			       (size_t)(to - from));
+		}
+		at += b;
+	}
+	err = write_all(d->fd, iov, cnt, off, true);
+	if (d->on)
+		fcntl(d->fd, F_SETFL, d->flags | O_DIRECT);
+	return err;
+}
+
 /* Called with the lock held */
 static void hand_to_sync(rmr_io_t *io, int fd, int kind)
 {
@@ -136,7 +298,18 @@ static void hand_to_sync(rmr_io_t *io, int fd, int kind)
 
 static bool all_idle(const rmr_io_t *io)
 {
-	return io->op_rd == io->op_wr && !io->busy && io->sq_rd == io->sq_wr && !io->sync_busy;
+	return io->op_rd == io->op_wr && !io->busy && io->sq_rd == io->sq_wr && !io->sync_busy &&
+	       !io->dirty;
+}
+
+/* Writer thread, lock held */
+static void dio_recount(rmr_io_t *io)
+{
+	io->dirty = false;
+	for (int i = 0; i < IO_DIRECT_FDS; i++) {
+		const struct direct *d = &io->dio[i];
+		io->dirty |= d->fd >= 0 && d->fill > 0 && !d->clean && !err_get(io, d->fd);
+	}
 }
 
 static void *syncer(void *arg)
@@ -185,14 +358,52 @@ static void *syncer(void *arg)
 	return NULL;
 }
 
+/* Called with the lock held, nothing queued. Staged bytes would otherwise
+ * wait for the next write: a crash would lose them and a reader would not
+ * see them. Returns true when it ran (the queue may have changed). */
+static bool dio_idle_flush(rmr_io_t *io)
+{
+	struct direct *todo[IO_DIRECT_FDS];
+	int n = 0;
+	for (int i = 0; i < IO_DIRECT_FDS; i++) {
+		struct direct *d = &io->dio[i];
+		if (d->fd >= 0 && d->fill > 0 && !d->clean && !err_get(io, d->fd))
+			todo[n++] = d;
+	}
+	if (!n)
+		return false;
+	io->busy = true;
+	pthread_mutex_unlock(&io->lock);
+	int errs[IO_DIRECT_FDS];
+	int fds[IO_DIRECT_FDS];
+	for (int i = 0; i < n; i++) {
+		fds[i] = todo[i]->fd;
+		errs[i] = dio_flush_all(todo[i]);
+	}
+	pthread_mutex_lock(&io->lock);
+	for (int i = 0; i < n; i++)
+		if (errs[i])
+			err_set(io, fds[i], errs[i]);
+	io->busy = false;
+	dio_recount(io);
+	if (all_idle(io))
+		pthread_cond_broadcast(&io->idle);
+	return true;
+}
+
 static void *writer(void *arg)
 {
 	rmr_io_t *io = arg;
 
 	pthread_mutex_lock(&io->lock);
 	for (;;) {
-		while (io->op_rd == io->op_wr && !io->stop)
+		while (io->op_rd == io->op_wr) {
+			if (dio_idle_flush(io))
+				continue;
+			if (io->stop)
+				break;
 			pthread_cond_wait(&io->not_empty, &io->lock);
+		}
 		if (io->op_rd == io->op_wr)
 			break;
 
@@ -204,13 +415,30 @@ static void *writer(void *arg)
 
 		/* The producer never writes past rd, so these bytes are ours */
 		int err = 0;
-		if ((op.kind == OP_WRITE || op.kind == OP_PWRITE) && !failed) {
+		struct direct *d = op.kind == OP_DIRECT ? NULL : dio_find(io, op.fd);
+		if (op.kind == OP_DIRECT) {
+			dio_start(io, op.fd);
+		} else if ((op.kind == OP_WRITE || op.kind == OP_PWRITE) && !failed) {
 			struct iovec iov[2];
 			uint32_t first = io->size - at < op.len ? io->size - at : op.len;
 			iov[0] = (struct iovec){io->buf + at, first};
 			iov[1] = (struct iovec){io->buf, op.len - first};
-			err = write_all(op.fd, iov, op.len > first ? 2 : 1, op.off,
-					op.kind == OP_PWRITE);
+			int cnt = op.len > first ? 2 : 1;
+			if (!d)
+				err = write_all(op.fd, iov, cnt, op.off, op.kind == OP_PWRITE);
+			else if (op.kind == OP_PWRITE)
+				err = dio_patch(d, iov, cnt, op.off);
+			else
+				err = dio_append(d, iov[0].iov_base, (uint32_t)iov[0].iov_len)
+					      ?: (cnt > 1 ? dio_append(d, iov[1].iov_base,
+								       (uint32_t)iov[1].iov_len)
+							  : 0);
+		} else if ((op.kind == OP_SYNC || op.kind == OP_CLOSE) && d) {
+			/* the file must hold everything queued before the sync */
+			if (!failed)
+				err = dio_flush_all(d);
+			if (op.kind == OP_CLOSE)
+				dio_end(io, d);
 		}
 
 		pthread_mutex_lock(&io->lock);
@@ -220,6 +448,7 @@ static void *writer(void *arg)
 		io->busy = false;
 		if (err)
 			err_set(io, op.fd, err);
+		dio_recount(io);
 		io->rd += op.len;
 		io->op_rd++;
 		pthread_cond_broadcast(&io->not_full);
@@ -286,6 +515,8 @@ rmr_io_t *rmr_io_create(uint32_t buffer_bytes)
 		return NULL;
 	}
 	io->size = buffer_bytes;
+	for (int i = 0; i < IO_DIRECT_FDS; i++)
+		io->dio[i].fd = -1;
 	pthread_mutex_init(&io->lock, NULL);
 	pthread_cond_init(&io->not_empty, NULL);
 	pthread_cond_init(&io->not_full, NULL);
@@ -355,6 +586,16 @@ int rmr_io_pwrite(rmr_io_t *io, int fd, const void *buf, uint32_t len, uint64_t 
 	if (len == 0)
 		return 0;
 	return queue(io, fd, OP_PWRITE, buf, len, off);
+}
+
+void rmr_io_set_direct(rmr_io_t *io, int fd)
+{
+	queue(io, fd, OP_DIRECT, NULL, 0, 0);
+}
+
+int rmr_io_direct_files(rmr_io_t *io)
+{
+	return __atomic_load_n(&io->dio_n, __ATOMIC_RELAXED);
 }
 
 void rmr_io_sync(rmr_io_t *io, int fd)

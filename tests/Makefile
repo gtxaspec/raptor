@@ -18,7 +18,7 @@ CFLAGS = -Wall -Wextra -std=$(RAPTOR_STD) -D_GNU_SOURCE -g $(SAN_FLAGS) $(RAPTOR
          -I../rmr -I../rcd -I../rtd -I../ric -I../rwd -I../rsp -I../rvd -I../../raptor-hal/include \
          -I../../raptor-common/include -I../../raptor-common/third_party/monocypher \
          -I../../raptor-ipc/include -I.
-LDFLAGS = $(SAN_FLAGS) -lpthread -lrt -lm -Wl,--wrap=fdatasync,--wrap=fsync
+LDFLAGS = $(SAN_FLAGS) -lpthread -lrt -lm -Wl,--wrap=fdatasync,--wrap=fsync,--wrap=pwritev
 
 TEST_SRCS = main.c test_rtp_info.c test_rsd_net.c test_rsd_conn.c test_rsd_tls_io.c test_rsd_slots.c test_wt_proto.c test_ric_json.c test_nal.c test_prebuf.c test_mux.c test_codec.c test_sdp.c test_ring.c test_rsp.c \
             test_ctrl.c test_sign.c test_storage.c test_timelapse.c test_sendq.c test_idr_recovery.c test_rwd_sendq.c test_rwd_pacer.c test_rwd_rtcp.c test_rad_clock.c test_media_clock.c test_resync.c test_vui.c \

@@ -311,6 +311,8 @@ static int start_segment(rmr_track_t *t)
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
+	if (st->direct_io)
+		rmr_io_set_direct(st->io, fd);
 	t->segment_bytes = 0;
 	if (st->sign_enabled)
 		rmr_sign_stream_begin(&t->sign_seg, &st->sign_key);
@@ -388,6 +390,8 @@ static int open_clip(rmr_track_t *t)
 	}
 
 	t->clip_fd = fd;
+	if (st->direct_io)
+		rmr_io_set_direct(st->io, fd);
 	t->clip_v_ts_base = -1;
 	t->clip_a_dts = 0;
 	t->clip_a_ts_base = -1;
@@ -897,6 +901,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "frames_lost", (double)t0->frames_lost);
 		cJSON_AddNumberToObject(r, "io_pending_kb", rmr_io_pending(st->io) / 1024);
 		cJSON_AddNumberToObject(r, "io_peak_kb", rmr_io_peak(st->io) / 1024);
+		cJSON_AddNumberToObject(r, "io_direct_files", rmr_io_direct_files(st->io));
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
 		cJSON *tracks = tracks_json(st);
 		if (!tracks) {
@@ -1851,6 +1856,7 @@ int main(int argc, char **argv)
 	st.audio_enabled = rss_config_get_bool(dctx.cfg, "recording", "audio", true);
 	st.sei_timecode = rss_config_get_bool(dctx.cfg, "recording", "sei_timecode", true);
 	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 0);
+	st.direct_io = rss_config_get_bool(dctx.cfg, "recording", "direct_io", false);
 	tracks_init(&st);
 	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);
 	if (buffer_kb < 256)

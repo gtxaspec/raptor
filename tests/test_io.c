@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <fcntl.h>
+#include <sys/uio.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +30,19 @@ static size_t slurp(const char *path, uint8_t *buf, size_t cap)
 	return n;
 }
 
-/* Link-time wraps (tests/Makefile): an SD card's slow flushes, on demand */
+/* Link-time wraps (tests/Makefile): an SD card's slow flushes, on demand,
+ * and a filesystem that refuses O_DIRECT writes */
+ssize_t __real_pwritev(int fd, const struct iovec *iov, int cnt, off_t off);
+static bool refuse_direct;
+ssize_t __wrap_pwritev(int fd, const struct iovec *iov, int cnt, off_t off)
+{
+	if (refuse_direct && (fcntl(fd, F_GETFL) & O_DIRECT)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return __real_pwritev(fd, iov, cnt, off);
+}
+
 int __real_fdatasync(int fd);
 int __real_fsync(int fd);
 static int sync_delay_ms;
@@ -125,6 +138,129 @@ static int close_and_count_warnings(int fd, const char *path, bool fail)
 	int n = count_in_file(log, "fsync at close failed");
 	unlink(log);
 	return n;
+}
+
+/* A file in a directory that takes O_DIRECT where it can (tmpfs may not:
+ * the content checks hold either way, io_direct_engaged tells which) */
+static int dio_tmp_fd(char *path, size_t cap)
+{
+	const char *dir = getenv("RMR_TEST_DIR");
+	snprintf(path, cap, "%s/rmr_io_dio_XXXXXX", dir ? dir : "/var/tmp");
+	return mkstemp(path);
+}
+
+static void fill_pattern(uint8_t *p, size_t n, uint32_t seed)
+{
+	for (size_t i = 0; i < n; i++) {
+		seed = seed * 1664525u + 1013904223u;
+		p[i] = (uint8_t)(seed >> 24);
+	}
+}
+
+TEST io_direct_matches_buffered(void)
+{
+	enum { TOTAL = 3 * 1024 * 1024 + 777 };
+	static uint8_t want[TOTAL + 64], got[TOTAL + 64], src[TOTAL];
+	fill_pattern(src, sizeof(src), 7);
+	char path[256];
+	int fd = dio_tmp_fd(path, sizeof(path));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(256 * 1024);
+	ASSERT(io);
+	rmr_io_set_direct(io, fd);
+	/* odd sizes, a few larger than the stage, a patch early on and one
+	 * inside the last partial block, syncs between */
+	size_t pos = 0, k = 0;
+	static const uint32_t sizes[] = {600,	164,	1,  4095,    4096, 4097,
+					 70000, 700000, 33, 1500000, 8191};
+	while (pos < TOTAL) {
+		uint32_t n = sizes[k++ % (sizeof(sizes) / sizeof(sizes[0]))];
+		if (n > TOTAL - pos)
+			n = (uint32_t)(TOTAL - pos);
+		ASSERT_EQ(0, rmr_io_write(io, fd, src + pos, n));
+		pos += n;
+		if (k == 5) {
+			ASSERT_EQ(0, rmr_io_pwrite(io, fd, "PATCH", 5, 100));
+			memcpy(src + 100, "PATCH", 5);
+			rmr_io_sync(io, fd);
+		}
+	}
+	ASSERT_EQ(0, rmr_io_pwrite(io, fd, "TAILPATCH", 9, TOTAL - 20));
+	memcpy(src + TOTAL - 20, "TAILPATCH", 9);
+	rmr_io_drain(io);
+	/* staged bytes are visible once the writer is idle */
+	ASSERT_EQ((size_t)TOTAL, slurp(path, got, sizeof(got)));
+	ASSERT_MEM_EQ(src, got, TOTAL);
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	ASSERT_EQ((size_t)TOTAL, slurp(path, got, sizeof(got)));
+	ASSERT_MEM_EQ(src, got, TOTAL);
+	(void)want;
+	unlink(path);
+	PASS();
+}
+
+TEST io_direct_refused_falls_back(void)
+{
+	enum { TOTAL = 1200000 };
+	static uint8_t src[TOTAL], got[TOTAL];
+	fill_pattern(src, sizeof(src), 11);
+	char path[256];
+	int fd = dio_tmp_fd(path, sizeof(path));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(256 * 1024);
+	refuse_direct = true;
+	rmr_io_set_direct(io, fd);
+	for (size_t pos = 0; pos < TOTAL;) {
+		uint32_t n = pos % 3 ? 100000 : 777;
+		if (n > TOTAL - pos)
+			n = (uint32_t)(TOTAL - pos);
+		ASSERT_EQ(0, rmr_io_write(io, fd, src + pos, n));
+		pos += n;
+	}
+	ASSERT_EQ(0, rmr_io_pwrite(io, fd, "FB", 2, 50));
+	memcpy(src + 50, "FB", 2);
+	rmr_io_drain(io);
+	refuse_direct = false;
+	ASSERT_EQ(0, rmr_io_error(io, fd));
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	ASSERT_EQ((size_t)TOTAL, slurp(path, got, sizeof(got)));
+	ASSERT_MEM_EQ(src, got, TOTAL);
+	unlink(path);
+	PASS();
+}
+
+TEST io_direct_engaged(void)
+{
+	char path[256];
+	int fd = dio_tmp_fd(path, sizeof(path));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	rmr_io_set_direct(io, fd);
+	rmr_io_write(io, fd, "x", 1);
+	rmr_io_drain(io);
+	int n = rmr_io_direct_files(io);
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	/* a directory on tmpfs or FAT may refuse; report instead of failing */
+	printf("(direct mode %s in %s) ", n ? "on" : "refused", path);
+	unlink(path);
+	PASS();
+}
+
+TEST io_direct_off_is_untouched(void)
+{
+	char path[64];
+	int fd = tmp_fd(path, sizeof(path));
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	rmr_io_write(io, fd, "abc", 3);
+	rmr_io_drain(io);
+	ASSERT_EQ(0, rmr_io_direct_files(io));
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	unlink(path);
+	PASS();
 }
 
 TEST io_order_across_wraps(void)
@@ -384,6 +520,10 @@ TEST io_close_clean_is_quiet(void)
 SUITE(io_suite)
 {
 	RUN_TEST(io_room_reports_free_space);
+	RUN_TEST(io_direct_matches_buffered);
+	RUN_TEST(io_direct_refused_falls_back);
+	RUN_TEST(io_direct_engaged);
+	RUN_TEST(io_direct_off_is_untouched);
 	RUN_TEST(io_order_across_wraps);
 	RUN_TEST(io_pwrite_after_appends);
 	RUN_TEST(io_write_larger_than_ring);

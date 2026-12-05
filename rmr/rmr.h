@@ -184,6 +184,7 @@ struct rmr_state {
 	/* File I/O (writer thread) and crash safety */
 	rmr_io_t *io;
 	int sync_interval_ms; /* fdatasync open files this often; 0 = only at close */
+	bool direct_io;	      /* write segments and clips with O_DIRECT */
 	int64_t next_sync_us;
 
 	/* Control */

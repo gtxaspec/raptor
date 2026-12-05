@@ -32,6 +32,14 @@ int rmr_io_write(rmr_io_t *io, int fd, const void *buf, uint32_t len);
 /* Queue a copy of buf for pwrite(fd) at off. */
 int rmr_io_pwrite(rmr_io_t *io, int fd, const void *buf, uint32_t len, uint64_t off);
 
+/* Write fd with O_DIRECT from here on (a file just opened, nothing queued
+ * for it yet): the data is staged in aligned blocks and DMAed to the card
+ * instead of copied into the page cache. A filesystem that refuses direct
+ * writes leaves the file buffered; rmr_io_direct_files counts the files
+ * that took it. Offsets, syncs and closes behave as for any fd. */
+void rmr_io_set_direct(rmr_io_t *io, int fd);
+int rmr_io_direct_files(rmr_io_t *io);
+
 /* Queue fdatasync(fd) / fsync(fd) + close(fd). */
 void rmr_io_sync(rmr_io_t *io, int fd);
 void rmr_io_close(rmr_io_t *io, int fd);
