@@ -901,7 +901,8 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "frames_lost", (double)t0->frames_lost);
 		cJSON_AddNumberToObject(r, "io_pending_kb", rmr_io_pending(st->io) / 1024);
 		cJSON_AddNumberToObject(r, "io_peak_kb", rmr_io_peak(st->io) / 1024);
-		cJSON_AddNumberToObject(r, "io_direct_files", rmr_io_direct_files(st->io));
+		if (st->direct_io)
+			cJSON_AddNumberToObject(r, "io_direct_files", rmr_io_direct_files(st->io));
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
 		cJSON *tracks = tracks_json(st);
 		if (!tracks) {
