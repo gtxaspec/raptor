@@ -5,6 +5,25 @@ CONF=/etc/raptor.conf
 RUNDIR=/var/run/rss
 SHMDIR=/dev/shm
 
+# inotifyd helper mode: inotifyd runs this script as
+#   S31raptor <events> <watched-dir> <created-name>
+# Signal the start() ring gate when the MAIN ring is created. No-op for
+# anything else (sub/jpeg/audio/osd rings, unrelated /dev/shm files).
+# Dispatch must run before the lock re-exec below: the helper is a
+# one-shot and must never queue on the stack lock.
+case "$1" in
+*n*)
+	# Only helper invocations look like this: event codes + watched dir.
+	# The dir match keeps any future subcommand containing an "n" from
+	# being mistaken for an inotifyd callback.
+	[ "$2" = "$SHMDIR" ] && [ "$3" = rss_ring_main ] || exit 0
+	# Subshell + exec 3<>: O_RDWR open never blocks (self-reader), and
+	# a failed open only kills the subshell, never the helper.
+	( exec 3<> "$RUNDIR/.ring-gate" && echo x >&3 ) 2>/dev/null &
+	exit 0
+	;;
+esac
+
 # Called from a hook: refuse, see run_hooks.
 if [ -n "$S31RAPTOR_HOOK" ]; then
 	echo "S31raptor: cannot run from a hook (the stack is locked)" >&2
@@ -177,16 +196,68 @@ start() {
 	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
 	printf "  %-4s started\n" "rvd"
 
-	# Wait for main ring (up to 5 seconds)
-	i=0
-	while [ $i -lt 50 ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
-		usleep 100000
-		i=$((i + 1))
-	done
-
-	if [ ! -e ${SHMDIR}/rss_ring_main ]; then
-		printf "  rvd  FAILED (no ring after 5s)\n"
-		exit 1
+	# Gate on the main ring: rvd creates it once the ISP pipeline is up.
+	# Cold boots can take tens of seconds (slow flash, sensor probe), and
+	# a fixed 5s abort here used to kill the whole stack: exit 1, consumers
+	# never started, nothing left to recover. The wait is event-driven --
+	# inotifyd (busybox applet) watches SHMDIR and the helper (this script)
+	# signals a fifo the moment rss_ring_main is created; the foreground
+	# "timeout cat" returns immediately, no polling. Falls back to a
+	# bounded poll when inotifyd/mkfifo are unavailable. Either way the
+	# consumers start afterwards -- they retry rss_ring_open until the
+	# ring exists, and the watch loop revives rvd if it died. Skip the
+	# wait early when rvd itself is already gone.
+	: ${RAPTOR_RING_TIMEOUT:=30}
+	case "$RAPTOR_RING_TIMEOUT" in
+		'' | *[!0-9]*) RAPTOR_RING_TIMEOUT=30 ;;
+	esac
+	if [ -e ${SHMDIR}/rss_ring_main ]; then
+		: # rvd was fast; gate already satisfied
+	elif command -v mkfifo >/dev/null 2>&1 && command -v inotifyd >/dev/null 2>&1; then
+		# Reap any inotifyd leaked by an interrupted earlier start so
+		# repeated manual starts cannot accumulate watchers.
+		pkill -f "inotifyd $0" 2>/dev/null || true
+		rm -f "$RUNDIR/.ring-gate"
+		mkfifo "$RUNDIR/.ring-gate" 2>/dev/null || true
+		inotifyd "$0" "$SHMDIR:n" &
+		notify_pid=$!
+		# Ring may have appeared while inotifyd was arming -- satisfy
+		# the gate ourselves so we never wait on a fired event. Same
+		# O_RDWR subshell form as the helper: cannot block or kill the
+		# init script (busybox ash exits the shell on a failed exec
+		# redirection, so the exec stays inside the subshell).
+		if [ -e ${SHMDIR}/rss_ring_main ]; then
+			( exec 3<> "$RUNDIR/.ring-gate" && echo x >&3 ) 2>/dev/null &
+		fi
+		if timeout "$RAPTOR_RING_TIMEOUT" cat "$RUNDIR/.ring-gate" >/dev/null 2>&1; then
+			kill "$notify_pid" 2>/dev/null || true
+		else
+			kill "$notify_pid" 2>/dev/null || true
+			if pidof rvd >/dev/null; then
+				printf "  rvd  slow (no main ring after %ss; starting consumers anyway)\n" "$RAPTOR_RING_TIMEOUT"
+				logger -t raptor "rvd: no main ring after ${RAPTOR_RING_TIMEOUT}s, starting consumers anyway"
+			else
+				printf "  rvd  died before creating the main ring (consumers will wait for it)\n"
+				logger -t raptor "rvd: died before creating the main ring, starting consumers anyway"
+			fi
+		fi
+	else
+		i=0
+		n=$((RAPTOR_RING_TIMEOUT * 10))
+		while [ $i -lt $n ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
+			pidof rvd >/dev/null || break
+			usleep 100000
+			i=$((i + 1))
+		done
+		if [ ! -e ${SHMDIR}/rss_ring_main ]; then
+			if pidof rvd >/dev/null; then
+				printf "  rvd  slow (no main ring after %ss; starting consumers anyway)\n" "$RAPTOR_RING_TIMEOUT"
+				logger -t raptor "rvd: no main ring after ${RAPTOR_RING_TIMEOUT}s, starting consumers anyway"
+			else
+				printf "  rvd  died before creating the main ring (consumers will wait for it)\n"
+				logger -t raptor "rvd: died before creating the main ring, starting consumers anyway"
+			fi
+		fi
 	fi
 
 	start_daemon rad $(daemon_env rad)
