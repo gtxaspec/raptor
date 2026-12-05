@@ -7,8 +7,9 @@
  *
  * Times SHA-512, SHA-256 and BLAKE2s through the kernel (AF_ALG, as rmr
  * does), monocypher's portable SHA-512 and a portable BLAKE2s-256, over MB
- * megabytes in 64 KB sends (a frame-sized write). Prints MB/s and
- * cycles per byte when the CPU MHz is given in HZ_MHZ.
+ * megabytes; the kernel ones in 16 KB to 1 MB sends, to see what the
+ * send size costs. Prints MB/s and cycles per byte when the CPU MHz is
+ * given in HZ_MHZ.
  */
 #include <linux/if_alg.h>
 #include <monocypher-ed25519.h>
@@ -160,7 +161,7 @@ int main(int argc, char **argv)
 	size_t mb = argc > 1 ? (size_t)atoi(argv[1]) : 32;
 	if (getenv("HZ_MHZ"))
 		mhz = atof(getenv("HZ_MHZ"));
-	enum { CHUNK = 65536 };
+	enum { CHUNK = 1048576 };
 	uint8_t *buf = malloc(CHUNK);
 	for (size_t i = 0; i < CHUNK; i++)
 		buf[i] = (uint8_t)(i * 31 + 7);
@@ -180,23 +181,28 @@ int main(int argc, char **argv)
 	}
 
 	static const char *kalg[] = {"sha512", "sha256", "blake2s-256"};
+	static const size_t chunks[] = {16384, 65536, 262144, 1048576};
 	for (int a = 0; a < 3; a++) {
 		int fd = alg_open(kalg[a]);
 		if (fd < 0) {
 			printf("%-28s unavailable (AF_ALG)\n", kalg[a]);
 			continue;
 		}
-		t = now();
-		c = cpu_now();
-		for (size_t off = 0; off < total; off += CHUNK)
-			if (send(fd, buf, CHUNK, MSG_MORE) != CHUNK)
-				break;
-		send(fd, NULL, 0, 0);
-		if (read(fd, d, 64) <= 0)
-			puts("read failed");
-		char nm[48];
-		snprintf(nm, sizeof(nm), "%s (kernel AF_ALG)", kalg[a]);
-		report(nm, now() - t, cpu_now() - c, total);
+		for (size_t k = 0; k < sizeof(chunks) / sizeof(chunks[0]); k++) {
+			size_t chunk = chunks[k] < CHUNK ? chunks[k] : CHUNK;
+			t = now();
+			c = cpu_now();
+			size_t sent = 0;
+			for (; sent < total; sent += chunk)
+				if (send(fd, buf, chunk, MSG_MORE) != (ssize_t)chunk)
+					break;
+			send(fd, NULL, 0, 0);
+			if (read(fd, d, 64) <= 0)
+				puts("read failed");
+			char nm[48];
+			snprintf(nm, sizeof(nm), "%s kernel, %zu KB sends", kalg[a], chunk >> 10);
+			report(nm, now() - t, cpu_now() - c, sent);
+		}
 		close(fd);
 	}
 
@@ -204,16 +210,16 @@ int main(int argc, char **argv)
 	crypto_sha512_init(&m);
 	t = now();
 	c = cpu_now();
-	for (size_t off = 0; off < total; off += CHUNK)
-		crypto_sha512_update(&m, buf, CHUNK);
+	for (size_t off = 0; off < total; off += 65536)
+		crypto_sha512_update(&m, buf, 65536);
 	crypto_sha512_final(&m, d);
 	report("sha512 monocypher (C)", now() - t, cpu_now() - c, total);
 
 	b2s_init(&b);
 	t = now();
 	c = cpu_now();
-	for (size_t off = 0; off < total; off += CHUNK)
-		b2s_update(&b, buf, CHUNK);
+	for (size_t off = 0; off < total; off += 65536)
+		b2s_update(&b, buf, 65536);
 	b2s_final(&b, d);
 	report("blake2s-256 (C)", now() - t, cpu_now() - c, total);
 	return 0;
