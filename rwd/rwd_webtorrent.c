@@ -623,8 +623,7 @@ static int wt_send_json(wt_tls_t *tls, cJSON *msg)
 	return ret;
 }
 
-static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id,
-		       const char *event)
+static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id, const char *event)
 {
 	cJSON *msg = cJSON_CreateObject();
 	if (!msg)
