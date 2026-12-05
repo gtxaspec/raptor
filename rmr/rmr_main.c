@@ -1140,24 +1140,32 @@ static int track_attach(rmr_state_t *st, rmr_track_t *t)
 		return -1;
 	}
 	uint32_t mfs = rss_ring_max_frame_size(t->ring);
-	if (mfs > t->frame_buf_size) {
+	if (mfs + RSS_SEI_TS_MAX > t->avcc_buf_size) {
 		/* AVCC gets headroom for the leading SEI NAL */
-		uint8_t *new_frame = malloc(mfs);
 		uint8_t *new_avcc = malloc(mfs + RSS_SEI_TS_MAX);
-		if (!new_frame || !new_avcc) {
+		if (!new_avcc) {
 			RSS_ERROR("%s: buffer allocation failed (%u bytes)", t->ring_name, mfs);
-			free(new_frame);
-			free(new_avcc);
+			rss_ring_close(t->ring);
+			t->ring = NULL;
+			return -1;
+		}
+		free(t->avcc_buf);
+		t->avcc_buf = new_avcc;
+		t->avcc_buf_size = mfs + RSS_SEI_TS_MAX;
+	}
+	/* H.26x frames are converted straight out of the ring; only MJPEG,
+	 * which is written as is, needs a stable copy */
+	if (hdr->codec == 2 && mfs > t->frame_buf_size) {
+		uint8_t *new_frame = malloc(mfs);
+		if (!new_frame) {
+			RSS_ERROR("%s: buffer allocation failed (%u bytes)", t->ring_name, mfs);
 			rss_ring_close(t->ring);
 			t->ring = NULL;
 			return -1;
 		}
 		free(t->frame_buf);
-		free(t->avcc_buf);
 		t->frame_buf = new_frame;
-		t->avcc_buf = new_avcc;
 		t->frame_buf_size = mfs;
-		t->avcc_buf_size = mfs + RSS_SEI_TS_MAX;
 	}
 
 	/* A file's sample description is fixed at open: a source that came
@@ -1387,8 +1395,28 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 	}
 }
 
-/* Prepare one frame read from the track's ring and feed every file. */
-static void track_frame(rmr_state_t *st, rmr_track_t *t, uint32_t length,
+/* Frames were lost: anything until the next keyframe references pictures
+ * we never read, and writing it puts undecodable GOP fragments in the
+ * recording. */
+static void track_overflowed(rmr_track_t *t)
+{
+	rss_ring_request_idr(t->ring);
+	if (t->mux || t->clip_mux)
+		t->frames_dropped++;
+	t->wait_key = true;
+}
+
+/* The producer overwrote the frame while it was being read */
+static void track_torn(rmr_track_t *t)
+{
+	RSS_DEBUG("%s: frame overwritten while read", t->ring_name);
+	track_overflowed(t);
+}
+
+/* Prepare one frame and feed every file. src points into the ring, which
+ * the producer may overwrite: the conversion is the only read of it, and
+ * the frame is dropped when the ring says that read was torn. */
+static void track_frame(rmr_state_t *st, rmr_track_t *t, const uint8_t *src, uint32_t length,
 			const rss_ring_slot_t *meta)
 {
 	bool rec = segment_wanted(st);
@@ -1421,22 +1449,35 @@ static void track_frame(rmr_state_t *st, rmr_track_t *t, uint32_t length,
 	bool is_mjpeg = (t->codec == 2);
 
 	if (is_mjpeg) {
+		if (length > t->frame_buf_size)
+			return;
+		memcpy(t->frame_buf, src, length);
+		if (rss_ring_peek_done(t->ring, meta) == RSS_EOVERFLOW) {
+			track_torn(t);
+			return;
+		}
 		if (!t->params.ready)
 			t->params.ready = true;
 		mux_data = t->frame_buf;
 		mux_len = length;
 	} else {
-		if (meta->is_key && !t->params.ready)
-			rmr_extract_params(t->frame_buf, length, t->codec, &t->params);
-		if (!t->params.ready)
-			return;
+		/* Parameter sets are taken from the ring only once it confirms
+		 * the read was whole */
+		rmr_codec_params_t found;
+		bool extracted = meta->is_key && !t->params.ready;
+		if (extracted) {
+			found = t->params;
+			rmr_extract_params(src, length, t->codec, &found);
+		}
+		bool have_params = extracted ? found.ready : t->params.ready;
 
 		/* ST 0604 timecode SEI leads the sample; capture UTC comes
 		 * from the producer's ring clock mapping. */
 		uint32_t sei_len = 0;
 		int64_t utc_off;
 		uint8_t utc_st;
-		if (st->sei_timecode && rss_ring_get_utc(t->ring, &utc_off, &utc_st) == 0) {
+		if (have_params && st->sei_timecode &&
+		    rss_ring_get_utc(t->ring, &utc_off, &utc_st) == 0) {
 			int n = rss_sei_build_timestamp(
 				t->avcc_buf, t->avcc_buf_size, (int)t->codec, RSS_SEI_PREFIX_AVCC,
 				(uint64_t)(meta->timestamp + utc_off), utc_st);
@@ -1444,8 +1485,16 @@ static void track_frame(rmr_state_t *st, rmr_track_t *t, uint32_t length,
 				sei_len = (uint32_t)n;
 		}
 
-		int avcc_len = rmr_annexb_to_avcc(t->frame_buf, length, t->avcc_buf + sei_len,
-						  t->avcc_buf_size - sei_len, t->codec);
+		int avcc_len = have_params
+				       ? rmr_annexb_to_avcc(src, length, t->avcc_buf + sei_len,
+							    t->avcc_buf_size - sei_len, t->codec)
+				       : 0;
+		if (rss_ring_peek_done(t->ring, meta) == RSS_EOVERFLOW) {
+			track_torn(t);
+			return;
+		}
+		if (extracted)
+			t->params = found;
 		if (avcc_len <= 0)
 			return;
 
@@ -1535,17 +1584,10 @@ static int track_service(rmr_state_t *st, rmr_track_t *t)
 	while (n < TRACK_READ_BURST) {
 		uint32_t length;
 		rss_ring_slot_t meta;
-		int ret = rss_ring_read(t->ring, &t->read_seq, t->frame_buf, t->frame_buf_size,
-					&length, &meta);
-		if (ret == RSS_EOVERFLOW) {
-			/* Frames were lost: anything until the next keyframe
-			 * references pictures we never read, and writing it
-			 * puts undecodable GOP fragments in the recording. */
-			rss_ring_request_idr(t->ring);
-			if (t->mux || t->clip_mux)
-				t->frames_dropped++;
-			t->wait_key = true;
-		}
+		const uint8_t *src;
+		int ret = rss_ring_peek(t->ring, &t->read_seq, &src, &length, &meta);
+		if (ret == RSS_EOVERFLOW)
+			track_overflowed(t);
 		if (ret == RSS_EOVERFLOW || ret == -EAGAIN) {
 			track_check_idle(t, now);
 			break;
@@ -1563,7 +1605,7 @@ static int track_service(rmr_state_t *st, rmr_track_t *t)
 			}
 			RSS_DEBUG("video ring active (%s)", t->ring_name);
 		}
-		track_frame(st, t, length, &meta);
+		track_frame(st, t, src, length, &meta);
 	}
 	return n;
 }
