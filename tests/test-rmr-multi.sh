@@ -85,6 +85,9 @@ with open(sys.argv[1], "w") as f:
 NMEA_EOF
 
 base_conf() { # storage_dir
+	# rmr will not create a directory on the root filesystem; where /tmp is
+	# not its own mount (cloud VMs), clips would never open
+	mkdir -p "$1/clips"
 	cat << EOF
 [sensor]
 model = gc2053

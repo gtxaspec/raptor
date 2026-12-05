@@ -16,12 +16,24 @@ if [ -z "$S31_TEST_INNER" ]; then
 		echo "SKIP: unshare -Ur unavailable (no unprivileged userns?)"
 		exit 0
 	fi
+	# A "foreign" hook must be owned by someone other than the namespace's
+	# root. Started by a user, root-owned /usr/bin/true shows up unmapped
+	# (65534) inside; started by root it stays root's, so hand a file to
+	# nobody before entering, while that is still possible.
+	S31_FOREIGN=/usr/bin/true
+	if [ "$(id -u)" = 0 ]; then
+		S31_FOREIGN=$(mktemp -d "${TMPDIR:-/tmp}/s31-foreign.XXXXXX")/hook
+		printf '#!/bin/sh\ntrue\n' >"$S31_FOREIGN"
+		chmod 755 "$S31_FOREIGN"
+		chown 65534 "$S31_FOREIGN"
+	fi
+	export S31_FOREIGN
 	S31_TEST_INNER=1 exec unshare -Ur sh "$0" "$@"
 fi
 
 WORK="${TMPDIR:-/tmp}/s31-suite.$$"
 mkdir -p "$WORK/bin" "$WORK/run" "$WORK/shm" "$WORK/hooks"
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; [ "$S31_FOREIGN" = /usr/bin/true ] || rm -rf "${S31_FOREIGN%/hook}"' EXIT
 
 PASS=0
 FAIL=0
@@ -102,7 +114,7 @@ hook 20-gw "echo gw >>$TRACE"
 chmod 775 "$WORK/hooks/20-gw"
 hook 30-ow "echo ow >>$TRACE"
 chmod 757 "$WORK/hooks/30-ow"
-ln -s /usr/bin/true "$WORK/hooks/40-foreign"
+ln -s "$S31_FOREIGN" "$WORK/hooks/40-foreign"
 s31 stop
 check "a non-executable, group-writable or world-writable hook is skipped" \
 	test -z "$(grep -E '^(ran|gw|ow)$' "$TRACE")"

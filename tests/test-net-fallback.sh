@@ -17,6 +17,7 @@ OUT="$RAPTOR_DIR/asan-out"
 LOG="$OUT/netfb-logs"
 PASS=0
 FAIL=0
+SKIP=0
 
 for bin in rvd rsd rhd rwd rsr create_rings; do
     if [ ! -x "$OUT/$bin" ]; then
@@ -26,6 +27,7 @@ for bin in rvd rsd rhd rwd rsr create_rings; do
 done
 
 pass() { PASS=$((PASS + 1)); printf "  PASS  %s\n" "$1"; }
+skip() { SKIP=$((SKIP + 1)); printf "  SKIP  %s: %s\n" "$1" "$2"; }
 fail() { FAIL=$((FAIL + 1)); printf "  FAIL  %s: %s\n" "$1" "$2"; }
 
 check() { # check <name> <detail-on-fail> <cmd...>
@@ -176,19 +178,31 @@ start_stack() { # start_stack <suffix> [preload]
     sleep 2
 }
 
+# A host booted with ipv6.disable=1 (some cloud VMs) has no IPv6 at all, not
+# even ::1: the dual-stack checks cannot run there. Pass 2 still covers the
+# fallback those hosts actually take.
+HOST_V6=1
+python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2> /dev/null || HOST_V6=0
+
 echo "=== pass 1: native (host kernel has IPv6) ==="
 start_stack native ""
 
-check "rsd listens dual-stack (v6 wildcard :$RTSP_PORT)" "no v6 wildcard listener" \
-    sh -c "ss -ltn | grep -qE '(\[::\]|\*):$RTSP_PORT '"
-check "rsd answers RTSP over ::1" "OPTIONS via ::1 failed" rtsp_options ::1
+if [ "$HOST_V6" = 1 ]; then
+    check "rsd listens dual-stack (v6 wildcard :$RTSP_PORT)" "no v6 wildcard listener" \
+        sh -c "ss -ltn | grep -qE '(\[::\]|\*):$RTSP_PORT '"
+    check "rsd answers RTSP over ::1" "OPTIONS via ::1 failed" rtsp_options ::1
+fi
 check "rsd answers RTSP over 127.0.0.1" "OPTIONS via 127.0.0.1 failed" rtsp_options 127.0.0.1
-check "rhd answers HTTP over ::1" "curl ::1 failed" \
-    curl -s -o /dev/null --max-time 3 "http://[::1]:$HTTP_PORT/"
-check "rwd signaling listens dual-stack" "no v6 wildcard listener" \
-    sh -c "ss -ltn | grep -qE '(\[::\]|\*):$WEBRTC_HTTP '"
-check "rsr SRT bound v6 wildcard UDP" "no v6 udp listener" \
-    sh -c "ss -lun | grep -qE '(\[::\]|\*):$SRT_PORT '"
+if [ "$HOST_V6" = 1 ]; then
+    check "rhd answers HTTP over ::1" "curl ::1 failed" \
+        curl -s -o /dev/null --max-time 3 "http://[::1]:$HTTP_PORT/"
+    check "rwd signaling listens dual-stack" "no v6 wildcard listener" \
+        sh -c "ss -ltn | grep -qE '(\[::\]|\*):$WEBRTC_HTTP '"
+    check "rsr SRT bound v6 wildcard UDP" "no v6 udp listener" \
+        sh -c "ss -lun | grep -qE '(\[::\]|\*):$SRT_PORT '"
+else
+    skip "dual-stack listeners and ::1" "this host has no IPv6 (ipv6.disable=1?)"
+fi
 
 cleanup
 
@@ -219,5 +233,5 @@ cleanup
 trap - EXIT
 
 echo ""
-echo "net fallback: $PASS pass, $FAIL fail"
+echo "net fallback: $PASS pass, $FAIL fail, ${SKIP:-0} skipped"
 [ "$FAIL" -eq 0 ]
