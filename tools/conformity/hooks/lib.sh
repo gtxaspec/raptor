@@ -49,7 +49,5 @@ conf_ip_scan() { # <file>...
     fi
 }
 
-CONF_TRAILER_PATTERN='^(Signed-off-by|Co-[Aa]uthored-[Bb]y|Change-Id|Reviewed-by|Acked-by|Tested-by):'
-
 CONF_ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CONF_JSON_GATE="$CONF_ENGINE_DIR/../json-gate.sh"

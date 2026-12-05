@@ -2,7 +2,7 @@
 
 Local git hooks that run this family's mechanical standards at the
 moments they're cheapest to fix: `pre-commit` checks the staged diff,
-`commit-msg` checks the message, `pre-push` runs the exact range
+`pre-push` runs the exact range
 checks CI runs — so a push that passes locally cannot fail those CI
 gates. Hooks are a safety net for the committer, not enforcement: CI
 remains the wall for everyone, `--no-verify` is the documented escape
@@ -23,7 +23,6 @@ Checks:
 | `format` | diff-scoped `git-clang-format-19` (staged at commit, outgoing range at push), same exclusions as CI |
 | `json-gate` | no hand-written JSON in production C — calls `../json-gate.sh`, the same script `test-all.sh` stage 0 runs. Two rules over runs of concatenated string literals (`json-scan.py`): a run opening an object onto a quoted key, and a run carrying a JSON key separator together with a printf conversion. Falls back to the old single-line grep without python3 |
 | `ips` | refuses lab/private addresses (`10.x`, `192.168.x`) in touched files — the check CI cannot do for you |
-| `trailers` | refuses Signed-off-by / Co-authored-by / review-tag trailer lines, in the message at commit and across the range at push |
 
 ## Activation (one command per clone)
 

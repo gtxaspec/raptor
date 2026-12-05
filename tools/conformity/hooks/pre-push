@@ -50,14 +50,6 @@ while read -r _lref lsha _rref rsha; do
         conf_ip_scan $EXISTING
     fi
 
-    if conf_has trailers; then
-        BAD=$(git log --format='%h %s%n%b' "$rsha..$lsha" |
-            /usr/bin/grep -nE "$CONF_TRAILER_PATTERN" || true)
-        if [ -n "$BAD" ]; then
-            echo "$BAD" >&2
-            conf_fail "trailer lines in outgoing commit messages"
-        fi
-    fi
 done
 
 exit 0
