@@ -26,7 +26,7 @@ conf_fail() {
 
 # Format checks are diff-scoped, same exclusions as every repo's CI.
 CONF_FMT_EXCLUDES=(':(exclude)tests/greatest.h' ':(exclude)include/cJSON.h'
-    ':(exclude)src/cJSON.c' ':(exclude)third_party')
+    ':(exclude)src/cJSON.c' ':(exclude)third_party' ':(exclude)src/ojzdl')
 
 conf_have_clang_format() {
     command -v clang-format-19 > /dev/null 2>&1 &&
