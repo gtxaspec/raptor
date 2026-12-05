@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "rvd.h"
+#include "rvd_ivs_merge.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
 
@@ -90,6 +91,29 @@ int rvd_ivs_init(rvd_state_t *st)
 	return RSS_OK;
 }
 
+#ifdef IVS_DETECT
+/* "2" or "2, 5" -> bit n = class n; anything else is skipped with a warning */
+static uint32_t class_ids_mask(const char *s, const char *key)
+{
+	uint32_t mask = 0;
+	while (s && *s) {
+		while (*s == ' ' || *s == ',')
+			s++;
+		if (!*s)
+			break;
+		char *end;
+		long id = strtol(s, &end, 10);
+		if (end != s && id >= 0 && id < 32 && (*end == '\0' || *end == ',' || *end == ' '))
+			mask |= 1u << id;
+		else
+			RSS_WARN("[motion] %s: '%.*s' is not a class id", key, (int)strcspn(s, ","),
+				 s);
+		s += strcspn(s, ",");
+	}
+	return mask;
+}
+#endif
+
 /*
  * Phase B: called after FS enable + encoder start.
  * Creates the algo interface, channel, registers, and starts receiving.
@@ -129,6 +153,14 @@ int rvd_ivs_start(rvd_state_t *st)
 			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
 		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+		/* classes whose pieces join into one box (a car split by a tree
+		 * trunk); unset = none. merge_gap: widest gap joined, percent of
+		 * the narrower box */
+		st->jzdl_merge_classes = class_ids_mask(
+			rss_config_get_str(cfg, "motion", "merge_classes", ""), "merge_classes");
+		st->jzdl_merge_gap = rss_config_get_int(cfg, "motion", "merge_gap", 15);
+		if (st->jzdl_merge_gap < 0 || st->jzdl_merge_gap > 100)
+			st->jzdl_merge_gap = 15;
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
@@ -599,6 +631,9 @@ static void *rvd_jzdl_thread(void *arg)
 
 		if (ret != 0)
 			continue;
+
+		/* one object boxed in pieces (a car behind a tree) becomes one box */
+		rvd_ivs_merge(&result, st->jzdl_merge_classes, st->jzdl_merge_gap);
 
 		int64_t now = rss_timestamp_us();
 		bool prev = atomic_load(&st->ivs_motion);
