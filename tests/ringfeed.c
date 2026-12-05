@@ -5,7 +5,9 @@
  *
  * FILE holds frames as [u32 le length][u8 key][i64 le pts_us][data]
  * (tests/ringfeed-prep.sh makes them from an mp4). The files loop for SECONDS;
- * all rings share one timeline. A producer for profiling rmr on real streams.
+ * all rings share one timeline. RINGFEED_SLOW=N stretches the pacing N times
+ * (timestamps stay nominal) for runs under valgrind. A producer for profiling
+ * rmr on real streams.
  */
 #include <rss_common.h>
 #include <rss_ipc.h>
@@ -94,6 +96,9 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	int64_t t0 = rss_timestamp_us();
+	int64_t slow = getenv("RINGFEED_SLOW") ? atoll(getenv("RINGFEED_SLOW")) : 1;
+	if (slow < 1)
+		slow = 1;
 	/* capture UTC (SEI timecodes) depends on the stream position only,
 	 * so two runs over the same file write the same bytes */
 	for (int i = 0; i < n; i++)
@@ -110,7 +115,7 @@ int main(int argc, char **argv)
 		}
 		if (best->due > secs * 1000000LL)
 			break;
-		int64_t wait = t0 + best->due - rss_timestamp_us();
+		int64_t wait = t0 + best->due * slow - rss_timestamp_us();
 		if (wait > 0) {
 			struct timespec ts = {wait / 1000000, (wait % 1000000) * 1000};
 			nanosleep(&ts, NULL);
