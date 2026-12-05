@@ -15,9 +15,12 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define IO_OPS	      1024 /* queued operations (power of 2) */
-#define IO_ERR_FDS    8	   /* files tracked for errors at once */
-#define SYNC_Q	      32   /* syncs and closes handed to the sync thread (power of 2) */
+/* Queued operations: every frame, packet, box and record is one, about 100
+ * a second, so the count follows the buffer size (power of 2). */
+#define IO_OPS_MIN    1024
+#define IO_OPS_PER_MB 128
+#define IO_ERR_FDS    8	 /* files tracked for errors at once */
+#define SYNC_Q	      32 /* syncs and closes handed to the sync thread (power of 2) */
 
 #define IO_DIRECT_FDS 8		   /* files in direct mode at once */
 #define DIRECT_ALIGN  4096	   /* offset, length and address of a direct write */
@@ -41,7 +44,8 @@ struct rmr_io {
 	bool stop;
 	bool busy; /* an operation is running outside the lock */
 
-	io_op_t ops[IO_OPS];
+	io_op_t *ops;
+	uint32_t nops;
 	uint32_t op_rd, op_wr; /* monotonic */
 
 	uint8_t *buf;
@@ -407,7 +411,7 @@ static void *writer(void *arg)
 		if (io->op_rd == io->op_wr)
 			break;
 
-		io_op_t op = io->ops[io->op_rd & (IO_OPS - 1)];
+		io_op_t op = io->ops[io->op_rd & (io->nops - 1)];
 		uint32_t at = (uint32_t)(io->rd % io->size);
 		bool failed = err_get(io, op.fd) != 0;
 		io->busy = true;
@@ -462,7 +466,7 @@ static void *writer(void *arg)
 /* Called with the lock held; waits for room, then queues. */
 static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len, uint64_t off)
 {
-	while (io->op_wr - io->op_rd == IO_OPS || io->size - (io->wr - io->rd) < len)
+	while (io->op_wr - io->op_rd == io->nops || io->size - (io->wr - io->rd) < len)
 		pthread_cond_wait(&io->not_full, &io->lock);
 
 	if (len) {
@@ -475,7 +479,7 @@ static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t l
 		if (used > io->peak)
 			io->peak = used;
 	}
-	io->ops[io->op_wr & (IO_OPS - 1)] =
+	io->ops[io->op_wr & (io->nops - 1)] =
 		(io_op_t){.fd = fd, .kind = kind, .len = len, .off = off};
 	io->op_wr++;
 	pthread_cond_signal(&io->not_empty);
@@ -509,8 +513,14 @@ rmr_io_t *rmr_io_create(uint32_t buffer_bytes)
 	rmr_io_t *io = calloc(1, sizeof(*io));
 	if (!io)
 		return NULL;
+	io->nops = IO_OPS_MIN;
+	while (io->nops < buffer_bytes / (1024 * 1024) * IO_OPS_PER_MB)
+		io->nops <<= 1;
 	io->buf = malloc(buffer_bytes);
-	if (!io->buf) {
+	io->ops = malloc(io->nops * sizeof(*io->ops));
+	if (!io->buf || !io->ops) {
+		free(io->ops);
+		free(io->buf);
 		free(io);
 		return NULL;
 	}
@@ -542,6 +552,7 @@ rmr_io_t *rmr_io_create(uint32_t buffer_bytes)
 		pthread_cond_destroy(&io->not_full);
 		pthread_cond_destroy(&io->not_empty);
 		pthread_mutex_destroy(&io->lock);
+		free(io->ops);
 		free(io->buf);
 		free(io);
 		return NULL;
@@ -570,6 +581,7 @@ void rmr_io_destroy(rmr_io_t *io)
 	pthread_cond_destroy(&io->not_full);
 	pthread_cond_destroy(&io->not_empty);
 	pthread_mutex_destroy(&io->lock);
+	free(io->ops);
 	free(io->buf);
 	free(io);
 }
@@ -639,7 +651,7 @@ uint32_t rmr_io_pending(rmr_io_t *io)
 uint32_t rmr_io_room(rmr_io_t *io)
 {
 	pthread_mutex_lock(&io->lock);
-	uint32_t n = io->op_wr - io->op_rd >= IO_OPS ? 0 : io->size - (uint32_t)(io->wr - io->rd);
+	uint32_t n = io->op_wr - io->op_rd >= io->nops ? 0 : io->size - (uint32_t)(io->wr - io->rd);
 	pthread_mutex_unlock(&io->lock);
 	return n;
 }
