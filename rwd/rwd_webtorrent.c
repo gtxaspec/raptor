@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <time.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -45,6 +46,11 @@
 #define WT_TRACKER_INTERVAL_DEFAULT_S 120
 #define WT_TRACKER_INTERVAL_MIN_S     10
 #define WT_TRACKER_INTERVAL_MAX_S     3600
+
+/* TCP connect budget. A blocking connect() without a deadline once welded
+ * this thread in an unkillable D-state syscall for 7.5 hours when a WiFi
+ * driver wedged mid-connect; SO_SNDTIMEO does not cover connect(). */
+#define WT_CONNECT_TIMEOUT_MS 10000
 
 /* ── TLS WebSocket state ── */
 
@@ -105,6 +111,7 @@ static int tcp_connect(const char *host, const char *port)
 {
 	struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
 	struct addrinfo *res, *rp;
+	int64_t deadline = rss_timestamp_us() + WT_CONNECT_TIMEOUT_MS * 1000LL;
 
 	if (getaddrinfo(host, port, &hints, &res) != 0)
 		return -1;
@@ -115,13 +122,44 @@ static int tcp_connect(const char *host, const char *port)
 		if (fd < 0)
 			continue;
 
-		struct timeval tv = {.tv_sec = 10};
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		/* Non-blocking connect: poll(POLLOUT) bounds the whole
+		 * attempt so a wedged driver can never trap us in an
+		 * unkillable D-state syscall (SIGKILL cannot interrupt
+		 * one). SO_ERROR then reports the real failure. */
+		int flags = fcntl(fd, F_GETFL, 0);
+		if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
 
 		if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0)
-			break;
+			break; /* connected immediately */
+
+		if (errno != EINPROGRESS) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
+
+		struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+		int64_t remaining = deadline - rss_timestamp_us();
+		if (remaining <= 0) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
+		int ret = poll(&pfd, 1, (int)(remaining / 1000));
+		int err = 0;
+		socklen_t errlen = sizeof(err);
+		getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
+		if (ret > 0 && err == 0)
+			break; /* connected */
+
 		close(fd);
 		fd = -1;
+		if (ret <= 0)
+			break; /* poll error or budget exhausted -- stop trying addresses */
 	}
 	freeaddrinfo(res);
 	return fd;
