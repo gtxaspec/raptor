@@ -1862,8 +1862,8 @@ int main(int argc, char **argv)
 	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);
 	if (buffer_kb < 256)
 		buffer_kb = 256;
-	if (buffer_kb > 16384)
-		buffer_kb = 16384;
+	if (buffer_kb > 65536)
+		buffer_kb = 65536;
 	st.io = rmr_io_create((uint32_t)buffer_kb * 1024);
 	if (!st.io) {
 		RSS_FATAL("cannot start the writer thread");
