@@ -21,6 +21,12 @@
 static const uint8_t *find_start_code(const uint8_t *p, const uint8_t *end, int *sc_len)
 {
 	while (p + 2 < end) {
+		/* A start code at p, p+1 or p+2 puts a 0 or 1 at p+2, so a
+		 * larger byte there rules out all three */
+		if (p[2] > 1) {
+			p += 3;
+			continue;
+		}
 		if (p[0] == 0 && p[1] == 0) {
 			if (p[2] == 1) {
 				*sc_len = 3;

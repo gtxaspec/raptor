@@ -214,8 +214,76 @@ TEST annexb_to_avcc_large_nal(void)
 	PASS();
 }
 
+/* The pre-change scanner: every position tried in turn */
+static int ref_annexb_to_avcc(const uint8_t *src, uint32_t n, uint8_t *dst, int codec)
+{
+	uint32_t out = 0, i = 0;
+	while (i + 2 < n) {
+		uint32_t sc = 0;
+		if (src[i] == 0 && src[i + 1] == 0 && src[i + 2] == 1)
+			sc = 3;
+		else if (i + 3 < n && src[i] == 0 && src[i + 1] == 0 && src[i + 2] == 0 &&
+			 src[i + 3] == 1)
+			sc = 4;
+		if (!sc) {
+			i++;
+			continue;
+		}
+		uint32_t start = i + sc;
+		if (start >= n)
+			break;
+		uint32_t j = start;
+		while (j + 2 < n &&
+		       !(src[j] == 0 && src[j + 1] == 0 &&
+			 (src[j + 2] == 1 || (j + 3 < n && src[j + 2] == 0 && src[j + 3] == 1))))
+			j++;
+		uint32_t end = j + 2 < n ? j : n;
+		while (end > start && src[end - 1] == 0)
+			end--;
+		uint32_t len = end - start;
+		if (len) {
+			uint8_t b = src[start];
+			bool param = codec == 1 ? ((b >> 1) & 0x3F) >= 32 && ((b >> 1) & 0x3F) <= 34
+						: (b & 0x1F) == 7 || (b & 0x1F) == 8;
+			if (!param) {
+				dst[out++] = len >> 24;
+				dst[out++] = len >> 16;
+				dst[out++] = len >> 8;
+				dst[out++] = len;
+				memcpy(dst + out, src + start, len);
+				out += len;
+			}
+		}
+		i = j + 2 < n ? j : n;
+	}
+	return (int)out;
+}
+
+TEST annexb_to_avcc_matches_reference(void)
+{
+	uint32_t rng = 12345;
+	for (int round = 0; round < 3000; round++) {
+		uint8_t src[300], a[600], b[600];
+		uint32_t n = 1 + (rng = rng * 1664525u + 1013904223u) % sizeof(src);
+		for (uint32_t i = 0; i < n; i++) {
+			rng = rng * 1664525u + 1013904223u;
+			uint32_t r = rng >> 24;
+			/* mostly zeros and ones, so start codes are common */
+			src[i] = r < 120 ? 0 : r < 170 ? 1 : (uint8_t)(r * 7);
+		}
+		for (int codec = 0; codec < 2; codec++) {
+			int ra = ref_annexb_to_avcc(src, n, a, codec);
+			int rb = rmr_annexb_to_avcc(src, n, b, sizeof(b), codec);
+			ASSERT_EQ(ra, rb);
+			ASSERT_MEM_EQ(a, b, (size_t)ra);
+		}
+	}
+	PASS();
+}
+
 SUITE(nal_suite)
 {
+	RUN_TEST(annexb_to_avcc_matches_reference);
 	RUN_TEST(annexb_to_avcc_h264);
 	RUN_TEST(annexb_to_avcc_3byte);
 	RUN_TEST(annexb_to_avcc_h265);
