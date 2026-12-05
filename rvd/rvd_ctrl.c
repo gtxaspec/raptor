@@ -1982,6 +1982,20 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		bool has_ivs =
 			(st->streams[chn].fs_chn == st->ivs_fs_chn && atomic_load(&st->ivs_active));
 
+		/*
+		 * A vendor IVS algorithm cannot be recreated and keeps the frame
+		 * size it was created with: fed larger frames it overruns its
+		 * buffers. Keyed on the object, not ivs_active, which a failed
+		 * start leaves set and stream-stop clears while the object stays.
+		 */
+		bool vendor_ivs = st->streams[chn].fs_chn == st->ivs_fs_chn &&
+				  (st->ivs_algo_handle || st->jzdl_handle);
+		if (vendor_ivs)
+			return rss_ctrl_resp_error(
+				resp, resp_size,
+				"motion detection uses this stream: turn motion off "
+				"or restart rvd to change its resolution");
+
 		/* Stop first, then mutate config */
 		if (has_ivs)
 			ivs_thread_stop(st);

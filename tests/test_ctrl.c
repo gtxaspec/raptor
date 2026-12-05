@@ -1377,6 +1377,70 @@ TEST ivs_status_works_regardless_of_active(void)
 	PASS();
 }
 
+/* A vendor IVS channel keeps the frame size it was created with: a live
+ * resize of the stream it watches is refused and nothing is changed. */
+TEST set_resolution_refused_under_vendor_ivs(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	st.ivs_algo_handle = (void *)&st; /* any non-NULL: never dereferenced here */
+	uint32_t w = st.streams[1].enc_cfg.width, h = st.streams[1].enc_cfg.height;
+	uint32_t fw = st.streams[1].fs_cfg.width;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	ASSERT_EQ(w, st.streams[1].enc_cfg.width);
+	ASSERT_EQ(h, st.streams[1].enc_cfg.height);
+	ASSERT_EQ(fw, st.streams[1].fs_cfg.width);
+	ASSERT(atomic_load(&st.ivs_active));
+	st.ivs_algo_handle = NULL;
+	teardown();
+	PASS();
+}
+
+/* After stream-stop the vendor object still exists with its old size even
+ * though ivs_active is false: still refused. */
+TEST set_resolution_refused_with_vendor_object_while_inactive(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, false);
+	st.jzdl_handle = (void *)&st;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	st.jzdl_handle = NULL;
+	teardown();
+	PASS();
+}
+
+/* A start that failed leaves ivs_active set but no object: nothing to
+ * protect, so not refused. */
+TEST set_resolution_not_refused_when_vendor_start_failed(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") == NULL);
+	teardown();
+	PASS();
+}
+
+/* Motion on another stream does not block resizing this one. */
+TEST set_resolution_other_stream_not_refused(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	st.ivs_algo_handle = (void *)&st;
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") == NULL);
+	st.ivs_algo_handle = NULL;
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Dispatch / error paths
  * ══════════════════════════════════════════════════════════════════ */
@@ -1522,6 +1586,10 @@ SUITE(ctrl_suite)
 	RUN_TEST(ivs_detections_report_frame_and_time);
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
+	RUN_TEST(set_resolution_refused_under_vendor_ivs);
+	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
+	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
+	RUN_TEST(set_resolution_other_stream_not_refused);
 
 	/* Dispatch / error */
 	RUN_TEST(unknown_command_returns_error);
