@@ -600,6 +600,16 @@ void *rsd_video_reader_thread(void *arg)
 					 stream_idx, (unsigned long long)pre_seq,
 					 (unsigned long long)read_seq, (unsigned long long)skipped);
 				rctx->read_seq = read_seq;
+				/* The skipped frames were references for what
+				 * follows: hold video until the next keyframe. */
+				pthread_mutex_lock(&srv->clients_lock);
+				for (int i = 0; i < srv->client_count; i++) {
+					rsd_client_t *c = srv->clients[i];
+					if (c && c->stream_idx == stream_idx && c->video.playing &&
+					    !c->video.jpeg)
+						c->waiting_keyframe = true;
+				}
+				pthread_mutex_unlock(&srv->clients_lock);
 				rsd_maybe_request_idr(rctx->ring, &idr_recovery);
 				break;
 			}

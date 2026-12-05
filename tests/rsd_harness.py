@@ -610,10 +610,79 @@ def leg_describe_params():
     stop_rings(rings)
 
 
+def video_packets(c, seconds):
+    """(rtp timestamp, first NAL type) of each RTP packet on interleaved channel 0.
+    The NAL type is the fragment's for FU-A and the first aggregated unit's for STAP-A."""
+    out = []
+    end = time.time() + seconds
+    while time.time() < end:
+        while len(c.buf) >= 4 and c.buf[:1] == b"$":
+            ln = 4 + int.from_bytes(c.buf[2:4], "big")
+            if len(c.buf) < ln:
+                break
+            pkt, c.buf = c.buf[4:ln], c.buf[ln:]
+            ch = None
+            if len(pkt) >= 13:
+                hl = 12 + 4 * (pkt[0] & 0x0F)
+                if pkt[0] & 0x10 and len(pkt) >= hl + 4:
+                    hl += 4 + 4 * int.from_bytes(pkt[hl + 2:hl + 4], "big")
+                pl = pkt[hl:]
+                if pl:
+                    t = pl[0] & 0x1F
+                    if t == 28 and len(pl) > 1:
+                        t = pl[1] & 0x1F if pl[1] & 0x80 else -1  # continuation fragments: -1
+                    elif t == 24 and len(pl) > 3:
+                        t = pl[3] & 0x1F
+                    ch = (int.from_bytes(pkt[4:8], "big"), t)
+            if ch:
+                out.append(ch)
+        try:
+            c.s.settimeout(max(0.05, end - time.time()))
+            d = c.s.recv(65536)
+        except (socket.timeout, OSError):
+            continue
+        if not d:
+            break
+        c.buf += d
+    return out
+
+
+def leg_reader_overflow():
+    print("== a reader that falls behind the ring holds video until a keyframe")
+    stop_rings(SHARED[0])  # its own rings: an earlier leg may have replaced the shared ones
+    rings = start_rings()
+    lab = Lab("ovf")
+    a = Rtsp(timeout=5)
+    _, r = play_tcp(a)
+    check("ovf: player starts", ok(r), status(r))
+    before = video_packets(a, 2.5)
+    check("ovf: video flows before the stall", any(t in (1, 5) for _, t in before))
+    # create_rings writes 25 fps into a 16-slot ring with an IDR every 50
+    # frames: 3 s stopped is ~75 frames, so the reader returns to an overflow.
+    lab.rsd.send_signal(signal.SIGSTOP)
+    time.sleep(3)
+    lab.rsd.send_signal(signal.SIGCONT)
+    after = video_packets(a, 4)
+    gap = None
+    prev = before[-1][0] if before else None
+    for i, (ts, _) in enumerate(after):
+        if prev is not None and ((ts - prev) & 0xFFFFFFFF) > 90000 and ((ts - prev) & 0xFFFFFFFF) < 0x80000000:
+            gap = i
+            break
+        prev = ts
+    check("ovf: the stall shows as a timestamp gap", gap is not None)
+    first = next((t for _, t in after[gap:] if t in (1, 5)), None) if gap is not None else None
+    check("ovf: the first picture after the gap is a keyframe", first == 5, "slice type %s" % first)
+    check("ovf: the overflow is logged", "EOVERFLOW" in lab.log_text())
+    a.close()
+    lab.finish()
+    stop_rings(rings)
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     SHARED[0] = rings = start_rings()
-    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params]
+    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_reader_overflow]
     only = sys.argv[1:]
     try:
         for leg in legs:
