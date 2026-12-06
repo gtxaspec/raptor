@@ -103,6 +103,11 @@ struct rvd_state {
 
 	/* Sensors */
 	int sensor_count;
+	/* ISP running mode last applied to every sensor (boot: day). A repeat
+	 * is answered without the SDK: a T23 dual-camera night switch blocks
+	 * this thread for tens of seconds, and ric re-asserts its mode after
+	 * every gap in rvd's answers. */
+	rss_isp_mode_t isp_mode;
 
 	/* Sensor frame rate at pipeline init — the restore target for the
 	 * transient set-sensor-fps override (0/0 = backend can't report). */

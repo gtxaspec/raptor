@@ -1319,10 +1319,12 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		if (rss_json_get_str(cmd_json, "value", mode_str, sizeof(mode_str)) == 0) {
 			rss_isp_mode_t mode =
 				(strcmp(mode_str, "night") == 0) ? RSS_ISP_NIGHT : RSS_ISP_DAY;
-			int ret;
+			int ret = RSS_OK;
 			/* Every sensor, through the per-sensor call: a T23 multi-camera
 			 * build must use its MultiCamera API for sensor 0 as well */
-			if (st->sensor_count > 1 && st->ops->isp_set_running_mode_n) {
+			if (mode == st->isp_mode) {
+				/* already applied */
+			} else if (st->sensor_count > 1 && st->ops->isp_set_running_mode_n) {
 				ret = RSS_OK;
 				for (int s = 0; s < st->sensor_count && ret == RSS_OK; s++)
 					ret = RSS_HAL_CALL(st->ops, isp_set_running_mode_n,
@@ -1333,6 +1335,7 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 			}
 			if (ret != RSS_OK)
 				return fmt_hal_result(resp, resp_size, ret);
+			st->isp_mode = mode;
 			cJSON *r = cJSON_CreateObject();
 			cJSON_AddStringToObject(r, "status", "ok");
 			cJSON_AddStringToObject(r, "mode", mode ? "night" : "day");

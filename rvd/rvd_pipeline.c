@@ -278,6 +278,7 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	if (wdr >= 0)
 		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
+	st->isp_mode = RSS_ISP_DAY;
 	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
