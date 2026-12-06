@@ -1994,7 +1994,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		 * start leaves set and stream-stop clears while the object stays.
 		 */
 		bool vendor_ivs = st->streams[chn].fs_chn == st->ivs_fs_chn &&
-				  (st->ivs_algo_handle || st->jzdl_handle);
+				  (st->ivs_algo_handle || st->jzdl_handle || st->ivs_ring);
 		if (vendor_ivs)
 			return rss_ctrl_resp_error(
 				resp, resp_size,
