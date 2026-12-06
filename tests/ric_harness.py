@@ -638,6 +638,50 @@ def scenario_dusk_dawn(stub, watch):
     ric.stop()
 
 
+def scenario_ircut_dev(stub, watch):
+    """An IR-cut behind a motor driver's node (tmi8152, gc6153): ric writes
+    "0" (filter out) at dusk and "1" (filter in) at dawn, and drives no
+    ircut pin."""
+    node = WORK + "/ircut_node"
+    with open(node, "w") as f:
+        f.write("x")
+
+    def node_is(v):
+        with open(node) as f:
+            return f.read() == v
+
+    conf = (
+        "ircut_dev = %s\ngpio_irled = %d\n" % (node, IRLED)
+        + "trigger = luma\nnight_luma = 20\nnight_gain = 80000\n"
+        + "day_gain_pct = 25\nhysteresis_sec = 2\n"
+    )
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    start = watch.mark()
+    ric = Ric("ircutdev", conf)
+    if not ric.wait_running():
+        result(False, "ircut dev: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    gm, mm = watch.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok and wait_for(lambda: node_is("0"), 2), "ircut dev: dusk writes 0 (filter out)",
+           ric.read_log()[-300:])
+    result(wait_last(watch, gm, IRLED, "1"), "ircut dev: IR LED on at dusk", str(watch.since(gm)))
+
+    time.sleep((3 + 1) * POLL_MS / 1000.0)
+    gm, mm = watch.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=4000, ev=100000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 4)
+    result(ok and wait_for(lambda: node_is("1"), 2), "ircut dev: dawn writes 1 (filter in)",
+           ric.read_log()[-300:])
+    pins = [p for _, p, _, _ in watch.since(start) if p in (IRCUT1, IRCUT2)]
+    result(not pins, "ircut dev: no ircut pin driven", str(pins))
+    ric.stop()
+
+
 def scenario_hysteresis(stub, watch):
     """A dip shorter than hysteresis must not switch; a sustained one must."""
     conf = LUMA_CONF.replace("hysteresis_sec = 2", "hysteresis_sec = 5")
@@ -3656,6 +3700,7 @@ def main():
     scenarios = [
         scenario_startup_park,
         scenario_dusk_dawn,
+        scenario_ircut_dev,
         scenario_hysteresis,
         scenario_cooldown,
         scenario_covered_lens_baseline,

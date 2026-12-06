@@ -56,6 +56,13 @@ static void load_config(ric_state_t *st)
 
 	c->gpio_ircut = rss_config_get_int(cfg, "ircut", "gpio_ircut", -1);
 	c->gpio_ircut2 = rss_config_get_int(cfg, "ircut", "gpio_ircut2", -1);
+	/* a motor driver's IR-cut node; thingino.json's "ircut": 999 finds it otherwise */
+	const char *dev = rss_config_get_str(cfg, "ircut", "ircut_dev", "");
+	if (strlen(dev) >= sizeof(c->ircut_dev))
+		RSS_WARN("ircut_dev \"%s\" is longer than %zu characters -- ignored", dev,
+			 sizeof(c->ircut_dev) - 1);
+	else
+		snprintf(c->ircut_dev, sizeof(c->ircut_dev), "%s", dev);
 	c->gpio_irled = rss_config_get_int(cfg, "ircut", "gpio_irled", -1);
 	c->gpio_irled2 = rss_config_get_int(cfg, "ircut", "gpio_irled2", -1);
 	/* These pair with manually configured pins; a pin discovered from
@@ -789,14 +796,14 @@ int main(int argc, char **argv)
 	if (st.settings.pwm_irled >= 0 || st.settings.pwm_irled2 >= 0)
 		snprintf(pwm_banks, sizeof(pwm_banks), ", pwm_irled=%d, pwm_irled2=%d",
 			 st.settings.pwm_irled, st.settings.pwm_irled2);
-	RSS_INFO("ric running (mode=%s, trigger=%s, gpio_ircut=%d, gpio_ircut2=%d, gpio_irled=%d, "
-		 "gpio_irled2=%d%s)",
+	RSS_INFO("ric running (mode=%s, trigger=%s, gpio_ircut=%d, gpio_ircut2=%d%s%s, "
+		 "gpio_irled=%d, gpio_irled2=%d%s)",
 		 st.settings.opmode == RIC_AUTO
 			 ? "auto"
 			 : (st.settings.opmode == RIC_FORCE_DAY ? "day" : "night"),
 		 trigger_names[st.settings.trigger], st.settings.gpio_ircut,
-		 st.settings.gpio_ircut2, st.settings.gpio_irled, st.settings.gpio_irled2,
-		 pwm_banks);
+		 st.settings.gpio_ircut2, st.settings.ircut_dev[0] ? ", ircut_dev=" : "",
+		 st.settings.ircut_dev, st.settings.gpio_irled, st.settings.gpio_irled2, pwm_banks);
 	if (pwm_banks[0])
 		RSS_DEBUG("  pwm: period=%dns irled level=%d%% irled2 level=%d%%",
 			  st.settings.pwm_period_ns, st.settings.pwm_irled_level,

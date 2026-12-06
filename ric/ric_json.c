@@ -24,9 +24,9 @@
  *                                 that has a pin is a GPIO bank,
  *                                 whatever else it carries)
  *   -1 or ""                     (explicitly disabled, silent)
- * "ircut": 999 means the board's filter hangs off the tmi8152
- * motor-driver character device, which ric does not drive yet; that
- * is warned as unsupported, not misread as a pin. The retired o/O
+ * "ircut": 999 means the board's filter hangs off a motor driver's
+ * character device (tmi8152, gc6153), never a pin: the first node of
+ * ric_ircut_dev_paths that exists is driven instead. The retired o/O
  * drive-level suffix notation is rejected whole rather than
  * half-read: strtol stopping at a suffix used to hold one coil of a
  * dual H-bridge asserted while the other pin was never exported.
@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cJSON.h>
 #include <rss_common.h>
@@ -56,6 +57,37 @@
 
 #define GPIO_PIN_MAX 191
 #define TMI8152_DEV  999 /* fleet marker for the motor-driver char device */
+
+static const char *const ircut_dev_default[] = {"/dev/tmi8152_ir_cut", "/dev/gc6153_ir_cut", NULL};
+const char *const *ric_ircut_dev_paths = ircut_dev_default;
+
+/* "ircut": 999: the motor driver's node, or a warning when none exists */
+static void ircut_dev_find(ric_config_t *c)
+{
+	for (int i = 0; ric_ircut_dev_paths[i]; i++) {
+		if (access(ric_ircut_dev_paths[i], W_OK) == 0) {
+			snprintf(c->ircut_dev, sizeof(c->ircut_dev), "%s", ric_ircut_dev_paths[i]);
+			return;
+		}
+	}
+	RSS_WARN("gpio.ircut is a motor-driver device (999), but no IR-cut node (%s%s) exists "
+		 "-- is its driver loaded? IR-cut switching stays off",
+		 ric_ircut_dev_paths[0] ? ric_ircut_dev_paths[0] : "none",
+		 ric_ircut_dev_paths[0] && ric_ircut_dev_paths[1] ? ", ..." : "");
+}
+
+static bool is_dev_marker(const cJSON *v)
+{
+	if (cJSON_IsNumber(v))
+		return v->valueint == TMI8152_DEV;
+	if (!cJSON_IsString(v) || !v->valuestring)
+		return false;
+	char *end;
+	long n = strtol(v->valuestring, &end, 10);
+	while (*end == ' ')
+		end++;
+	return end != v->valuestring && *end == '\0' && n == TMI8152_DEV;
+}
 
 /*
  * Bound the read explicitly rather than by the size of whatever
@@ -110,9 +142,7 @@ static bool gpio_pin_pair(const char *s, const char *key, int *pin, int *pin2)
 		return false;
 	}
 	if (v == TMI8152_DEV) {
-		RSS_WARN("gpio.%s is the tmi8152 motor-driver device (999), which ric does not "
-			 "support yet -- IR-cut switching stays off",
-			 key);
+		RSS_WARN("gpio.%s is a motor-driver device (999), not a pin -- ignored", key);
 		return false;
 	}
 	if (!valid_gpio((int)v))
@@ -287,7 +317,7 @@ static void gpio_led_pin(const cJSON *gpio, const char *key, const led_bank_t *b
 
 void ric_json_gpio_load(ric_config_t *c, const char *path)
 {
-	if (c->gpio_ircut >= 0 && ric_irled_present(c, false) && ric_irled_present(c, true) &&
+	if (ric_ircut_present(c) && ric_irled_present(c, false) && ric_irled_present(c, true) &&
 	    c->pulse_ms_explicit)
 		return;
 
@@ -366,15 +396,13 @@ void ric_json_gpio_load(ric_config_t *c, const char *path)
 	if (cJSON_IsObject(ircut) && ircut_object_ok)
 		ircut_object_timing(ircut, c);
 
-	if (c->gpio_ircut < 0) {
+	if (!ric_ircut_present(c) && is_dev_marker(ircut)) {
+		ircut_dev_find(c);
+	} else if (!ric_ircut_present(c)) {
 		int pin = -1, pin2 = -1;
 		bool alow = false;
 		if (cJSON_IsNumber(ircut)) {
-			if (ircut->valueint == TMI8152_DEV)
-				RSS_WARN("gpio.ircut is the tmi8152 motor-driver device (999), "
-					 "which ric does not support yet -- IR-cut switching "
-					 "stays off");
-			else if (valid_gpio(ircut->valueint))
+			if (valid_gpio(ircut->valueint))
 				pin = ircut->valueint;
 			else if (ircut->valueint > GPIO_PIN_MAX)
 				RSS_WARN("gpio.ircut %d is out of range -- ignored",
@@ -416,6 +444,8 @@ void ric_json_gpio_load(ric_config_t *c, const char *path)
 
 	cJSON_Delete(root);
 
+	if (c->ircut_dev[0])
+		RSS_INFO("IR-cut from %s: device %s", path, c->ircut_dev);
 	if (c->gpio_ircut >= 0 || c->gpio_irled >= 0)
 		RSS_INFO("GPIOs from %s: ircut=%d ircut2=%d irled=%d irled2=%d pulse=%dms%s%s%s",
 			 path, c->gpio_ircut, c->gpio_ircut2, c->gpio_irled, c->gpio_irled2,

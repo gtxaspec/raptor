@@ -15,4 +15,11 @@
  */
 void ric_json_gpio_load(ric_config_t *c, const char *path);
 
+/*
+ * "ircut": 999 names no pin: the filter hangs off a motor driver's
+ * character device. These are the nodes tried, in order, NULL-ended;
+ * the first that exists becomes c->ircut_dev. Tests point it elsewhere.
+ */
+extern const char *const *ric_ircut_dev_paths;
+
 #endif /* RIC_JSON_H */

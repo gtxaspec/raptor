@@ -126,6 +126,12 @@ typedef struct {
 	int gpio_irled;	 /* IR LED enable pin (ir850) */
 	int gpio_irled2; /* second IR LED pin (ir940), -1 = none */
 	/*
+	 * IR-cut behind a motor-driver character device instead of pins
+	 * (tmi8152, gc6153): "1" = filter in (day), "0" = out (night).
+	 * "" = none. Takes precedence over gpio_ircut when set.
+	 */
+	char ircut_dev[64];
+	/*
 	 * Inverted drive, single-pin forms only: a dual-pin ircut
 	 * expresses polarity by pin order (first = day, second = night)
 	 * and never needs these. Inversion happens here in userspace;
@@ -213,6 +219,11 @@ typedef struct {
 } ric_config_t;
 
 /* A bank exists when it has something to drive: a pin or a PWM channel. */
+static inline bool ric_ircut_present(const ric_config_t *c)
+{
+	return c->ircut_dev[0] != '\0' || c->gpio_ircut >= 0;
+}
+
 static inline bool ric_irled_present(const ric_config_t *c, bool bank940)
 {
 	if (bank940)

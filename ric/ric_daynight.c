@@ -377,6 +377,22 @@ void ric_set_isp_mode(ric_mode_t mode)
 			 resp);
 }
 
+/* A motor driver's IR-cut node: "1" moves the filter in (day), "0" out */
+static int ircut_dev_write(const char *dev, ric_mode_t pos)
+{
+	const char *v = pos == RIC_MODE_NIGHT ? "0" : "1";
+	int fd = open(dev, O_WRONLY);
+	if (fd < 0 || write(fd, v, 1) != 1) {
+		RSS_WARN("ircut: %s: %s", dev, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	close(fd);
+	RSS_INFO("ircut: %s=%s (%s)", dev, v, pos == RIC_MODE_NIGHT ? "night" : "day");
+	return 0;
+}
+
 /*
  * Drive the IR-cut filter alone. Exported for raptorctl's manual
  * control; a manual position lasts until the next mode switch
@@ -386,6 +402,8 @@ int ric_ircut_drive(ric_state_t *st, ric_mode_t pos)
 {
 	ric_config_t *c = &st->settings;
 
+	if (c->ircut_dev[0])
+		return ircut_dev_write(c->ircut_dev, pos);
 	if (c->gpio_ircut < 0)
 		return -1;
 
