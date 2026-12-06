@@ -181,6 +181,14 @@ static void load_config(ric_state_t *st)
 	c->night_fps = rss_config_get_int(cfg, "ircut", "night_fps", 0);
 	if (c->night_fps != 0)
 		c->night_fps = cfg_clamp("night_fps", c->night_fps, 1, 120);
+	c->photo_wyze_dark = rss_config_get_bool(cfg, "ircut", "photo_wyze_dark", false);
+	c->photo_wyze_dark_ev_ceiling = cfg_clamp(
+		"photo_wyze_dark_ev_ceiling",
+		rss_config_get_int(cfg, "ircut", "photo_wyze_dark_ev_ceiling", 0), 0, INT_MAX);
+	c->photo_wyze_dark_luma =
+		cfg_clamp("photo_wyze_dark_luma",
+			  rss_config_get_int(cfg, "ircut", "photo_wyze_dark_luma", 0), 0, 255);
+
 	int default_poll = (c->trigger == RIC_TRIGGER_PHOTO) ? 100 : 1000;
 	c->poll_interval_ms = cfg_clamp(
 		"poll_interval_ms",
@@ -842,8 +850,12 @@ int main(int argc, char **argv)
 		int64_t now_us = rss_timestamp_us();
 		if (now_us >= next_poll_us) {
 			ric_poll_exposure(&st);
+			bool wyze_auto = ric_wyze_dark_enabled(&st.settings) &&
+					 st.settings.opmode == RIC_AUTO;
 			next_poll_us = now_us + (int64_t)st.settings.poll_interval_ms * 1000;
 			now_us = rss_timestamp_us();
+			if (wyze_auto)
+				next_poll_us = now_us + WYZE_DARK_POLL_US;
 		}
 		int wait_ms =
 			next_poll_us > now_us ? (int)((next_poll_us - now_us + 999) / 1000) : 0;

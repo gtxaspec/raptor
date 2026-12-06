@@ -211,6 +211,9 @@ typedef struct {
 	int night_fps;
 
 	/* Sample interval */
+	bool photo_wyze_dark;
+	uint32_t photo_wyze_dark_ev_ceiling;
+	int photo_wyze_dark_luma;
 	int poll_interval_ms;
 
 	/* Dual-GPIO IR-cut coil pulse width */
@@ -236,6 +239,14 @@ static inline bool ric_irled_present(const ric_config_t *c, bool bank940)
 static inline bool ric_ir_ladder_on(const ric_config_t *c)
 {
 	return c->ir_level_count > 0 && c->pwm_irled >= 0;
+}
+
+#include "ric_wyze_dark.h"
+
+static inline bool ric_wyze_dark_enabled(const ric_config_t *config)
+{
+	return config->trigger == RIC_TRIGGER_PHOTO && config->photo_wyze_dark &&
+	       config->ir850_enabled;
 }
 
 /* Global state */
@@ -310,6 +321,7 @@ typedef struct {
 
 	/* Photo mode state */
 	ric_photo_state_t photo;
+	ric_wyze_dark_t wyze_dark;
 
 	/* ADC state */
 	int adc_fd;
