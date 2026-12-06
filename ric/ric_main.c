@@ -182,9 +182,9 @@ static void load_config(ric_state_t *st)
 	if (c->night_fps != 0)
 		c->night_fps = cfg_clamp("night_fps", c->night_fps, 1, 120);
 	c->photo_wyze_dark = rss_config_get_bool(cfg, "ircut", "photo_wyze_dark", false);
-	c->photo_wyze_dark_ev_ceiling = cfg_clamp(
-		"photo_wyze_dark_ev_ceiling",
-		rss_config_get_int(cfg, "ircut", "photo_wyze_dark_ev_ceiling", 0), 0, INT_MAX);
+	c->photo_wyze_dark_ev_floor = cfg_clamp(
+		"photo_wyze_dark_ev_floor",
+		rss_config_get_int(cfg, "ircut", "photo_wyze_dark_ev_floor", 0), 0, INT_MAX);
 	c->photo_wyze_dark_luma =
 		cfg_clamp("photo_wyze_dark_luma",
 			  rss_config_get_int(cfg, "ircut", "photo_wyze_dark_luma", 0), 0, 255);

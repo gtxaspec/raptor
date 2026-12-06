@@ -212,7 +212,7 @@ typedef struct {
 
 	/* Sample interval */
 	bool photo_wyze_dark;
-	uint32_t photo_wyze_dark_ev_ceiling;
+	uint32_t photo_wyze_dark_ev_floor;
 	int photo_wyze_dark_luma;
 	int poll_interval_ms;
 

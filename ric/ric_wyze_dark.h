@@ -28,6 +28,9 @@ typedef struct {
 
 void ric_wyze_dark_reset(ric_wyze_dark_t *state);
 
+bool ric_wyze_dark_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
+				uint32_t luma_limit);
+
 /* Return true when the current hardware mode should be toggled. */
 bool ric_wyze_dark_poll(ric_wyze_dark_t *state, bool night, uint32_t ev, uint16_t red,
 			uint16_t blue, bool have_color, bool capped_dark);

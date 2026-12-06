@@ -7,6 +7,12 @@ void ric_wyze_dark_reset(ric_wyze_dark_t *state)
 	*state = (ric_wyze_dark_t){0};
 }
 
+bool ric_wyze_dark_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
+				uint32_t luma_limit)
+{
+	return have_luma && ev_floor > 0 && ev >= ev_floor && luma <= luma_limit;
+}
+
 static bool ev_between(uint32_t ev, uint32_t reference, double low, double high)
 {
 	return ev > reference * low && ev < reference * high;
@@ -42,8 +48,10 @@ static bool wyze_dark_trend_poll(ric_wyze_dark_t *state, uint32_t ev)
 {
 	if (state->trend_polls == 200) {
 		state->trend_polls = 0;
-		/* The stock comparison subtracts from an unsigned prior sample. */
-		state->trend_drops = ev <= state->trend_ev - 200 ? state->trend_drops + 1 : 0;
+		/* A drop of 200 is impossible below that prior EV, including at startup. */
+		state->trend_drops = state->trend_ev >= 200 && ev <= state->trend_ev - 200
+					     ? state->trend_drops + 1
+					     : 0;
 		state->trend_ev = ev;
 	} else {
 		state->trend_polls++;

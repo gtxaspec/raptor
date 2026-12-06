@@ -928,9 +928,10 @@ void ric_poll_exposure(ric_state_t *st)
 			ric_wyze_dark_reset(&st->wyze_dark);
 			return;
 		}
-		bool capped_dark = have_luma && st->settings.photo_wyze_dark_ev_ceiling > 0 &&
-				   ev == st->settings.photo_wyze_dark_ev_ceiling &&
-				   ae_luma <= (uint32_t)st->settings.photo_wyze_dark_luma;
+		bool capped_dark = !night && ric_wyze_dark_luma_matches(
+						     ev, have_luma, ae_luma,
+						     st->settings.photo_wyze_dark_ev_floor,
+						     (uint32_t)st->settings.photo_wyze_dark_luma);
 		if (ric_wyze_dark_poll(&st->wyze_dark, night, ev, wb_rgain, wb_bgain, have_color,
 				       capped_dark)) {
 			RSS_INFO("Wyze Dark %s -> %s: ev=%u red=%u blue=%u",
