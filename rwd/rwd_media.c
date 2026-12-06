@@ -580,12 +580,52 @@ static int rwd_send_video_frame(rwd_client_t *c, const uint8_t *data, uint32_t l
 		return 0;
 
 	const uint8_t *end = data + len;
+	const uint8_t *p = data;
+	int sc_len;
+
+	if (c->offer.video_h265) {
+		/* H.265 (RFC 7798): same structure as the H.264 path —
+		 * parameter sets are re-sent with each keyframe access unit
+		 * so a mid-stream join always starts clean. */
+		while ((p = find_start_code(p, end, &sc_len)) != NULL) {
+			const uint8_t *nalu_start = p;
+			const uint8_t *nalu_end = find_nalu_end(nalu_start, end);
+			uint32_t nl = (uint32_t)(nalu_end - nalu_start);
+			if (nl < 2) {
+				p = nalu_end;
+				continue;
+			}
+
+			Compy_NalUnit nalu = {
+				.header = Compy_NalHeader_H265(
+					Compy_H265NalHeader_parse((uint8_t *)nalu_start)),
+				.payload = U8Slice99_new((uint8_t *)(nalu_start + 2), nl - 2),
+			};
+			if (Compy_NalTransport_send_packet(
+				    c->nal_video, Compy_RtpTimestamp_Raw(rtp_ts), nalu) < 0)
+				return -1;
+			p = nalu_end;
+		}
+
+		/* Pair the wire timestamp with the frame's capture instant before an
+		 * RTCP sender report projects it to now. Using the network send time here
+		 * makes queue/Wi-Fi latency appear as a clock correction at the browser. */
+		Compy_RtpTransport_set_clock_reference(c->rtp_video, rtp_ts, (uint64_t)capture_us);
+
+		/* Periodic RTCP SR (every 5 seconds) */
+		if (c->rtcp_video) {
+			int64_t now = rss_timestamp_us();
+			if (now - c->last_rtcp_video > 5000000) {
+				(void)!Compy_Rtcp_send_sr(c->rtcp_video);
+				c->last_rtcp_video = now;
+			}
+		}
+		return 0;
+	}
 
 	/* First pass: collect SPS/PPS for STAP-A aggregation */
 	const uint8_t *sps_data = NULL, *pps_data = NULL;
 	uint32_t sps_len = 0, pps_len = 0;
-	const uint8_t *p = data;
-	int sc_len;
 
 	while ((p = find_start_code(p, end, &sc_len)) != NULL) {
 		const uint8_t *nalu_end = find_nalu_end(p, end);
@@ -821,8 +861,8 @@ void *rwd_video_reader_thread(void *arg)
 					rss_media_clock_init(&video_clock[s]);
 
 					/* Detect codec change — disconnect clients
-					 * if codec switched (WebRTC can't renegotiate
-					 * mid-session, and H.265 isn't supported). */
+					 * if codec switched (WebRTC can't
+					 * renegotiate mid-session). */
 					bool codec_changed = (h->codec != srv->video_last_codec[s]);
 					srv->video_last_codec[s] = h->codec;
 					if (codec_changed) {
@@ -973,6 +1013,28 @@ void *rwd_video_reader_thread(void *arg)
 				rwd_client_t *c = srv->clients[i];
 				if (!c || !c->sending || c->stream_idx != s)
 					continue;
+
+				/* Per-client codec enforcement. rwd_sdp_select_codec()
+				 * can only answer from the ring codec seen at offer
+				 * time — a client accepted before the ring opens (or
+				 * before a restart rewrote it) may hold a negotiated
+				 * codec the ring no longer carries, and the codec-
+				 * changed path below never sees a flip it didn't
+				 * observe. Gate every frame: a mismatched client is
+				 * dropped instead of being fed HEVC under an H264
+				 * payload type (or vice versa). */
+				if (!rwd_sdp_offer_accepts_codec(&c->offer, vhdr->codec)) {
+					c->sending = false;
+					RSS_INFO("media: disconnecting WebRTC client %s on "
+						 "stream %d (ring is %s, client negotiated "
+						 "%s)",
+						 c->session_id, s,
+						 vhdr->codec == RSS_CODEC_H265	 ? "H265"
+						 : vhdr->codec == RSS_CODEC_H264 ? "H264"
+										 : "other",
+						 c->offer.video_h265 ? "H265" : "H264");
+					continue;
+				}
 
 				if (c->waiting_keyframe) {
 					if (!meta.is_key)
