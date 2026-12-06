@@ -114,7 +114,8 @@ fi
 # everyone whose deps clone had been updated since. The clone lives in
 # deps/faac3: an old deps/faac from knik0/faac has no faac-3.0.1 tag.
 clone_or_pull() {
-    local name="$1" url="$2" ref="$3" dir="$DEPS/$name"
+    local name="$1" url="$2" ref="$3"
+    local dir="$DEPS/$name"
     if [ -d "$dir/.git" ]; then
         if [ -n "$ref" ]; then
             if [ "$(git -C "$dir" describe --tags --exact-match 2>/dev/null)" != "$ref" ]; then
@@ -129,6 +130,10 @@ clone_or_pull() {
     else
         echo "  clone   $name${ref:+ ($ref)}"
         git clone --depth 1 -q ${ref:+--branch "$ref"} "$url" "$dir"
+    fi
+    # raptor-hal's tests build against its ingenic-headers submodule
+    if [ "$name" = raptor-hal ]; then
+        git -C "$dir" submodule update --init --depth 1 -q
     fi
 }
 
