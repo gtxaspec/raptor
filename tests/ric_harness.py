@@ -178,6 +178,9 @@ class StubRvd:
         self.fps_calls = []  # (monotonic, int value) from set-sensor-fps
         self.fps_error = False  # answer set-sensor-fps with an error
         self.mode_error = False  # answer set-running-mode with an error
+        # hold the next set-running-mode this long before answering, the
+        # whole stub with it (a T23 dual-camera rvd's night switch)
+        self.mode_delay_once = 0.0
         self.lock = threading.Lock()
         self.path = RUN_DIR + "/rvd.sock"
         self._bind()
@@ -262,6 +265,9 @@ class StubRvd:
                     with self.lock:
                         self.modes.append((time.monotonic(), val))
                         err = self.mode_error
+                        delay, self.mode_delay_once = self.mode_delay_once, 0.0
+                    if delay:
+                        time.sleep(delay)
                     if err:
                         resp = {"status": "error",
                                 "reason": "running mode did not change"}
@@ -2370,6 +2376,31 @@ def scenario_night_fps(stub, watch):
     ric.stop()
 
 
+def scenario_mode_slow(stub, watch):
+    """rvd busy past ric's timeout on a switch (a T23 dual-camera night
+    switch holds rvd's control thread): ric says so and sends the mode
+    again once rvd answers, once, not in a loop."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("modeslow", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "mode-slow: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.mode_delay_once = 3.0
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: stub.modes_since(mm).count("night") >= 2, 10)
+    result(ok, "mode-slow: night sent again after rvd answers", str(stub.modes_since(mm)))
+    result("ISP night mode: no answer from rvd" in ric.read_log(),
+           "mode-slow: the missing answer is logged", ric.read_log()[-300:])
+    time.sleep(2.0)
+    result(stub.modes_since(mm).count("night") == 2, "mode-slow: sent again once, no loop",
+           str(stub.modes_since(mm)))
+    ric.stop()
+
+
 def scenario_mode_refused(stub, watch):
     """rvd refusing a switch (T32 with no night bin stays in day) is
     logged with its reason; an accepted switch logs nothing."""
@@ -3802,6 +3833,7 @@ def main():
         scenario_rvd_lost,
         scenario_night_fps,
         scenario_mode_refused,
+        scenario_mode_slow,
         scenario_default_topologies,
         scenario_gpio_failure,
         scenario_disabled,

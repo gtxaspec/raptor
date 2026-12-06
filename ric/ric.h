@@ -320,6 +320,8 @@ typedef struct {
 	/* rvd outage accounting, same shape as the ADC run above */
 	int rvd_fail_run;
 	bool rvd_fail_warned;
+	/* an ISP mode request got no answer: re-sent at rvd's next answer */
+	bool isp_mode_unsent;
 
 	/* night_fps found unusable at runtime (rvd backend cannot report
 	 * or set the sensor rate); warned once, feature parked until
@@ -343,7 +345,8 @@ void ric_gpio_init(ric_state_t *st);
 void ric_set_mode(ric_state_t *st, ric_mode_t mode);
 void ric_trigger_rearm(ric_state_t *st);
 void ric_force_mode(ric_state_t *st, ric_mode_t mode);
-void ric_set_isp_mode(ric_mode_t mode);
+/* 0, or -1 when rvd did not answer (the switch may still be running there) */
+int ric_set_isp_mode(ric_mode_t mode);
 void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode);
 int ric_ircut_drive(ric_state_t *st, ric_mode_t pos);
 

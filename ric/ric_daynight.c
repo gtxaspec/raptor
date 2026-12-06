@@ -162,7 +162,7 @@ static void rvd_note_failed_query(ric_state_t *st)
 
 static void rvd_note_good_query(ric_state_t *st)
 {
-	if (st->rvd_fail_run > 0) {
+	if (st->rvd_fail_run > 0 || st->isp_mode_unsent) {
 		if (st->rvd_fail_warned)
 			RSS_INFO("rvd answering again after %ds", fail_secs(st, st->rvd_fail_run));
 		/* Any gap can hide an rvd restart, and the ISP running mode
@@ -173,7 +173,7 @@ static void rvd_note_good_query(ric_state_t *st)
 		 * every recovery; the call is idempotent and recoveries
 		 * are rare. The night sensor rate rides along for the same
 		 * reason: a restarted rvd is back at its boot rate. */
-		ric_set_isp_mode(st->current_mode);
+		st->isp_mode_unsent = ric_set_isp_mode(st->current_mode) < 0;
 		ric_apply_night_fps(st, st->current_mode);
 	}
 	st->rvd_fail_run = 0;
@@ -359,7 +359,7 @@ void ric_gpio_init(ric_state_t *st)
  * Set ISP running mode only (day/night) via RVD control socket.
  * Does not toggle GPIO/IR-cut hardware.
  */
-void ric_set_isp_mode(ric_mode_t mode)
+int ric_set_isp_mode(ric_mode_t mode)
 {
 	char resp[128];
 	int ret = rss_ctrl_cmd_str(RSS_RUN_DIR "/rvd.sock", "set-running-mode", "value",
@@ -368,13 +368,15 @@ void ric_set_isp_mode(ric_mode_t mode)
 	/* The filter and LEDs have already moved; a failure here is a
 	 * half-finished transition (color at night or B/W in day) that
 	 * otherwise heals only at the next switch. */
-	if (ret < 0)
-		RSS_WARN("ISP %s mode not applied (rvd unreachable) -- image stays in the old "
-			 "mode until the next transition",
+	if (ret < 0) {
+		RSS_WARN("ISP %s mode: no answer from rvd -- sent again once rvd answers",
 			 mode == RIC_MODE_NIGHT ? "night" : "day");
-	else if (!rss_ctrl_resp_is_ok(resp))
+		return -1;
+	}
+	if (!rss_ctrl_resp_is_ok(resp))
 		RSS_WARN("ISP %s mode not applied: %s", mode == RIC_MODE_NIGHT ? "night" : "day",
 			 resp);
+	return 0;
 }
 
 /* A motor driver's IR-cut node: "1" moves the filter in (day), "0" out */
@@ -584,7 +586,7 @@ void ric_force_mode(ric_state_t *st, ric_mode_t mode)
 {
 	if (mode == st->current_mode) {
 		ric_set_gpio(st, mode);
-		ric_set_isp_mode(mode);
+		st->isp_mode_unsent = ric_set_isp_mode(mode) < 0;
 		ric_apply_night_fps(st, mode);
 		return;
 	}
@@ -715,7 +717,7 @@ void ric_set_mode(ric_state_t *st, ric_mode_t mode)
 		st->ir_step_run = 0;
 	}
 	ric_set_gpio(st, mode);
-	ric_set_isp_mode(mode);
+	st->isp_mode_unsent = ric_set_isp_mode(mode) < 0;
 	ric_apply_night_fps(st, mode);
 	RSS_INFO("switched to %s mode", mode == RIC_MODE_NIGHT ? "NIGHT" : "DAY");
 
