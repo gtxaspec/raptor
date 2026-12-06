@@ -5,6 +5,8 @@
 #include "rvd_ivs_merge.h"
 
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Share of the smaller box (percent) that makes "mostly inside" or "lined up". */
 #define MERGE_COVER_PCT 60
@@ -102,4 +104,24 @@ int rvd_ivs_merge(rss_ivs_detect_result_t *r, uint32_t class_mask, int gap_pct)
 		if (!gone[i])
 			d[m++] = d[i];
 	return r->count = m;
+}
+
+uint32_t rvd_ivs_merge_classes(const char *s, rvd_ivs_merge_skip_fn skip, void *ctx)
+{
+	static const char sep[] = " ,\t";
+	uint32_t mask = 0;
+	while (s && *s) {
+		s += strspn(s, sep);
+		int len = (int)strcspn(s, sep);
+		if (!len)
+			break;
+		char *end;
+		long id = strtol(s, &end, 10);
+		if (end == s + len && *s >= '0' && *s <= '9' && id >= 0 && id < 32)
+			mask |= 1u << id;
+		else if (skip)
+			skip(s, len, ctx);
+		s += len;
+	}
+	return mask;
 }

@@ -2,6 +2,8 @@
  * test_ivs_merge.c -- [motion] merge_classes: one object boxed in pieces becomes one box
  */
 
+#include <string.h>
+
 #include "greatest.h"
 #include "../rvd/rvd_ivs_merge.h"
 
@@ -155,6 +157,139 @@ TEST merge_count_clamped(void)
 	PASS();
 }
 
+/*
+ * Boundaries of the 60 % rule (MERGE_COVER_PCT). Each pair is built so only
+ * the rule under test can join it; 59 % stays apart, 60 % joins.
+ */
+
+TEST merge_cover_boundary(void)
+{
+	/* a 100x10 strip over the edge of a 200x200 box: 59 or 60 of its 100
+	 * columns inside. Sizes differ too much for the side-by-side rule. */
+	reset();
+	add((rss_rect_t){0, 0, 199, 199}, VEH, 0.6f);
+	add((rss_rect_t){141, 50, 240, 59}, VEH, 0.5f);
+	ASSERT_EQ(2, rvd_ivs_merge(&res, VEH_ONLY, 25));
+	reset();
+	add((rss_rect_t){0, 0, 199, 199}, VEH, 0.6f);
+	add((rss_rect_t){140, 50, 239, 59}, VEH, 0.5f);
+	ASSERT_EQ(1, rvd_ivs_merge(&res, VEH_ONLY, 25));
+	ASSERT(box_is(0, (rss_rect_t){0, 0, 239, 199}));
+	PASS();
+}
+
+TEST merge_contained_only(void)
+{
+	/* a piece wholly inside the whole-car box, far smaller in both
+	 * directions: only the "mostly inside" rule joins it */
+	reset();
+	add((rss_rect_t){100, 40, 199, 139}, VEH, 0.4f);
+	add((rss_rect_t){120, 60, 149, 89}, VEH, 0.7f);
+	ASSERT_EQ(1, rvd_ivs_merge(&res, VEH_ONLY, 0));
+	ASSERT(box_is(0, (rss_rect_t){100, 40, 199, 139}));
+	ASSERT_IN_RANGE(0.7f, res.detections[0].confidence, 0.0001f);
+	PASS();
+}
+
+TEST merge_across_boundary(void)
+{
+	/* touching 100x100 boxes, the right one 41 or 40 rows lower: 59 % or
+	 * 60 % overlap across. They do not overlap, so only side by side applies */
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){100, 41, 199, 140}, VEH, 0.5f);
+	ASSERT_EQ(2, rvd_ivs_merge(&res, VEH_ONLY, 0));
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){100, 40, 199, 139}, VEH, 0.5f);
+	ASSERT_EQ(1, rvd_ivs_merge(&res, VEH_ONLY, 0));
+	ASSERT(box_is(0, (rss_rect_t){0, 0, 199, 139}));
+	PASS();
+}
+
+TEST merge_size_boundary(void)
+{
+	/* touching, bottoms lined up, heights 100 and 59 or 60 */
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){100, 41, 199, 99}, VEH, 0.5f);
+	ASSERT_EQ(2, rvd_ivs_merge(&res, VEH_ONLY, 0));
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){100, 40, 199, 99}, VEH, 0.5f);
+	ASSERT_EQ(1, rvd_ivs_merge(&res, VEH_ONLY, 0));
+	PASS();
+}
+
+TEST merge_gap_boundary(void)
+{
+	/* 100 px wide boxes, 15 or 16 px apart, merge_gap = 15 */
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){116, 0, 215, 99}, VEH, 0.5f);
+	ASSERT_EQ(2, rvd_ivs_merge(&res, VEH_ONLY, 15));
+	reset();
+	add((rss_rect_t){0, 0, 99, 99}, VEH, 0.6f);
+	add((rss_rect_t){115, 0, 214, 99}, VEH, 0.5f);
+	ASSERT_EQ(1, rvd_ivs_merge(&res, VEH_ONLY, 15));
+	PASS();
+}
+
+/* merge_classes parsing */
+
+static char skipped[128];
+
+static void note_skip(const char *tok, int len, void *ctx)
+{
+	int *n = ctx;
+	size_t used = strlen(skipped);
+	snprintf(skipped + used, sizeof(skipped) - used, "%s%.*s", used ? "|" : "", len, tok);
+	(*n)++;
+}
+
+static uint32_t parse(const char *s, int *nskip)
+{
+	skipped[0] = '\0';
+	*nskip = 0;
+	return rvd_ivs_merge_classes(s, note_skip, nskip);
+}
+
+TEST merge_classes_parse(void)
+{
+	int n;
+	ASSERT_EQ(1u << 2, parse("2", &n));
+	ASSERT_EQ(0, n);
+	ASSERT_EQ((1u << 2) | (1u << 5), parse("2, 5", &n));
+	ASSERT_EQ(0, n);
+	ASSERT_EQ((1u << 2) | (1u << 5), parse("2 5", &n));
+	ASSERT_EQ(0, n);
+	ASSERT_EQ((1u << 0) | (1u << 31), parse(" 0,\t31 ,", &n));
+	ASSERT_EQ(0, n);
+	ASSERT_EQ(0u, parse("", &n));
+	ASSERT_EQ(0, n);
+	ASSERT_EQ(0u, parse(NULL, &n));
+	ASSERT_EQ(0, n);
+	PASS();
+}
+
+TEST merge_classes_parse_rejects(void)
+{
+	int n;
+	ASSERT_EQ(0u, parse("vehicle", &n));
+	ASSERT_EQ(1, n);
+	ASSERT_STR_EQ("vehicle", skipped);
+	ASSERT_EQ(0u, parse("40", &n));
+	ASSERT_EQ(1, n);
+	ASSERT_STR_EQ("40", skipped);
+	/* the good ids around a bad one still count */
+	ASSERT_EQ((1u << 2) | (1u << 5), parse("2 2x, -1 +3 32 5", &n));
+	ASSERT_EQ(4, n);
+	ASSERT_STR_EQ("2x|-1|+3|32", skipped);
+	/* no callback: still parses */
+	ASSERT_EQ(1u << 7, rvd_ivs_merge_classes("car 7", NULL, NULL));
+	PASS();
+}
+
 SUITE(ivs_merge_suite)
 {
 	RUN_TEST(merge_trunk_split_car);
@@ -168,4 +303,11 @@ SUITE(ivs_merge_suite)
 	RUN_TEST(merge_stacked);
 	RUN_TEST(merge_packs_survivors);
 	RUN_TEST(merge_count_clamped);
+	RUN_TEST(merge_cover_boundary);
+	RUN_TEST(merge_contained_only);
+	RUN_TEST(merge_across_boundary);
+	RUN_TEST(merge_size_boundary);
+	RUN_TEST(merge_gap_boundary);
+	RUN_TEST(merge_classes_parse);
+	RUN_TEST(merge_classes_parse_rejects);
 }

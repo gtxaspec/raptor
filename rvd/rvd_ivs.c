@@ -92,25 +92,10 @@ int rvd_ivs_init(rvd_state_t *st)
 }
 
 #ifdef IVS_DETECT
-/* "2" or "2, 5" -> bit n = class n; anything else is skipped with a warning */
-static uint32_t class_ids_mask(const char *s, const char *key)
+static void merge_class_skipped(const char *tok, int len, void *ctx)
 {
-	uint32_t mask = 0;
-	while (s && *s) {
-		while (*s == ' ' || *s == ',')
-			s++;
-		if (!*s)
-			break;
-		char *end;
-		long id = strtol(s, &end, 10);
-		if (end != s && id >= 0 && id < 32 && (*end == '\0' || *end == ',' || *end == ' '))
-			mask |= 1u << id;
-		else
-			RSS_WARN("[motion] %s: '%.*s' is not a class id", key, (int)strcspn(s, ","),
-				 s);
-		s += strcspn(s, ",");
-	}
-	return mask;
+	(void)ctx;
+	RSS_WARN("[motion] merge_classes: '%.*s' is not a class id (0..31), ignored", len, tok);
 }
 #endif
 
@@ -156,11 +141,19 @@ int rvd_ivs_start(rvd_state_t *st)
 		/* classes whose pieces join into one box (a car split by a tree
 		 * trunk); unset = none. merge_gap: widest gap joined, percent of
 		 * the narrower box */
-		st->jzdl_merge_classes = class_ids_mask(
-			rss_config_get_str(cfg, "motion", "merge_classes", ""), "merge_classes");
+		st->jzdl_merge_classes = rvd_ivs_merge_classes(
+			rss_config_get_str(cfg, "motion", "merge_classes", ""), merge_class_skipped,
+			NULL);
+		for (int id = jp.num_classes > 0 ? jp.num_classes : 0; id < 32; id++)
+			if (st->jzdl_merge_classes & (1u << id))
+				RSS_WARN("[motion] merge_classes: class %d >= num_classes (%d)", id,
+					 jp.num_classes);
 		st->jzdl_merge_gap = rss_config_get_int(cfg, "motion", "merge_gap", 15);
-		if (st->jzdl_merge_gap < 0 || st->jzdl_merge_gap > 100)
+		if (st->jzdl_merge_gap < 0 || st->jzdl_merge_gap > 100) {
+			RSS_WARN("[motion] merge_gap = %d out of range (0-100), using 15",
+				 st->jzdl_merge_gap);
 			st->jzdl_merge_gap = 15;
+		}
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {

@@ -35,4 +35,15 @@
  */
 int rvd_ivs_merge(rss_ivs_detect_result_t *r, uint32_t class_mask, int gap_pct);
 
+/* Called for each merge_classes token that is not a class id in 0..31. */
+typedef void (*rvd_ivs_merge_skip_fn)(const char *tok, int len, void *ctx);
+
+/*
+ * Parse merge_classes ("2", "2, 5", "2 5") into a class mask: bit n =
+ * class n. Commas, spaces and tabs separate ids. A token that is not an id
+ * in 0..31 ("vehicle", "40", "2x") is left out and passed to skip (if not
+ * NULL), so the caller can warn.
+ */
+uint32_t rvd_ivs_merge_classes(const char *s, rvd_ivs_merge_skip_fn skip, void *ctx);
+
 #endif /* RVD_IVS_MERGE_H */
