@@ -1666,6 +1666,68 @@ def scenario_gain_trigger(stub, watch):
     ric.stop()
 
 
+def scenario_gain_ceiling(stub, watch):
+    """A sensor whose AE tops out below night_gain (os02n10: 67584 under
+    the 80000 default): gain pinned at its peak for a few polls is the
+    ceiling, and a dim scene that luma alone keeps in day goes to night
+    there. A pin below the 64x floor is ordinary AE settling, not a
+    ceiling."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("ceiling", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "gain ceiling: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    # settled AE at 40x, luma over night_luma: no ceiling, stays day
+    mm = stub.mark()
+    stub.set_scene(luma=30, gain=10240, ev=60000)
+    time.sleep(3.5)
+    result("night" not in stub.modes_since(mm),
+           "gain ceiling: a pin under 64x stays day", str(stub.modes_since(mm)))
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result("gain_ceiling" not in (st or {}), "gain ceiling: none learned under the floor",
+           str(st))
+
+    # out of gain at 264x, luma still over night_luma: night at the ceiling
+    mm = stub.mark()
+    stub.set_scene(luma=30, gain=67584, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 6)
+    result(ok, "gain ceiling: a dim scene at the AE ceiling goes to night",
+           ric.read_log()[-400:])
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result((st or {}).get("gain_ceiling") == 67584, "gain ceiling: status reports 67584",
+           str(st))
+    result("AE gain ceiling 67584" in ric.read_log(), "gain ceiling: logged once learned",
+           ric.read_log()[-300:])
+
+    ric.stop()
+
+
+def scenario_gain_ceiling_night(stub, watch):
+    """Night mode caps the AE lower (dual os02n10: 23892 at night, 67584
+    in day). A pin seen only at night is not the day ceiling: learning it
+    would fire the day-side gain trigger far too early."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("ceilnight", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "ceiling at night: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=12000, ev=100000)  # dark by luma, no day pin
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok, "ceiling at night: dusk by luma", str(stub.modes_since(mm)))
+    stub.set_scene(luma=5, gain=23892, ev=100000)
+    time.sleep(2.5)
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result("gain_ceiling" not in (st or {}), "ceiling at night: a night pin is not learned",
+           str(st))
+    ric.stop()
+
+
 def scenario_photo_night_boot(stub, watch):
     """A camera that powers up in darkness must reach night mode at
     production speed: with no AWB baseline neither spectral path can
@@ -3725,6 +3787,8 @@ def main():
         scenario_startup_forced,
         scenario_pulse_width,
         scenario_gain_trigger,
+        scenario_gain_ceiling,
+        scenario_gain_ceiling_night,
         scenario_photo,
         scenario_photo_night_boot,
         scenario_photo_day_ratio,

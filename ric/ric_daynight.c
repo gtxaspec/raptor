@@ -393,6 +393,35 @@ static int ircut_dev_write(const char *dev, ric_mode_t pos)
 	return 0;
 }
 
+/* 64x: daylight AE never pins this high; 5 polls of one exact value at the
+ * session's peak means the AE has no gain left to give. */
+#define RIC_CEIL_FLOOR 16384
+#define RIC_CEIL_POLLS 5
+
+static void gain_ceiling_learn(ric_state_t *st, uint32_t g)
+{
+	if (g >= RIC_CEIL_FLOOR && g >= st->gain_peak && g == st->gain_last) {
+		if (++st->gain_pinned == RIC_CEIL_POLLS && g != st->gain_ceiling) {
+			st->gain_ceiling = g;
+			if (g <= (uint32_t)st->settings.night_gain)
+				RSS_INFO("AE gain ceiling %u is not above night_gain %d: the gain "
+					 "trigger fires at the ceiling",
+					 g, st->settings.night_gain);
+		}
+	} else {
+		st->gain_pinned = 0;
+	}
+	if (g > st->gain_peak)
+		st->gain_peak = g;
+	st->gain_last = g;
+}
+
+uint32_t ric_night_gain(const ric_state_t *st)
+{
+	uint32_t ng = (uint32_t)st->settings.night_gain;
+	return st->gain_ceiling && st->gain_ceiling <= ng ? st->gain_ceiling - 1 : ng;
+}
+
 /*
  * Drive the IR-cut filter alone. Exported for raptorctl's manual
  * control; a manual position lasts until the next mode switch
@@ -861,6 +890,11 @@ void ric_poll_exposure(ric_state_t *st)
 	}
 	if (st->gain_dead)
 		have_gain = false;
+	/* day only: the trigger is evaluated in day, and night mode caps the
+	 * AE lower (dual os02n10: 23892 at night, 67584 in day) */
+	if (have_gain && st->current_mode == RIC_MODE_DAY)
+		gain_ceiling_learn(st, total_gain);
+	uint32_t night_gain = ric_night_gain(st);
 
 	if (st->settings.trigger != RIC_TRIGGER_ADC && !have_gain && !have_luma && !have_ev) {
 		if (!st->no_exposure_warned) {
@@ -908,8 +942,7 @@ void ric_poll_exposure(ric_state_t *st)
 			 * luma alone passes a room the gain half sends straight
 			 * back to night. */
 			bool dark_luma = have_luma && ae_luma < (uint32_t)st->settings.night_luma;
-			bool dark_gain =
-				have_gain && total_gain > (uint32_t)st->settings.night_gain;
+			bool dark_gain = have_gain && total_gain > night_gain;
 			if (dark_luma || dark_gain) {
 				/* The scene reads night-dark with the IR off: the
 				 * "day" was the LED's own light bouncing back (a
@@ -918,10 +951,10 @@ void ric_poll_exposure(ric_state_t *st)
 				 * lens re-checks rarely instead of blinking. */
 				int hold = ric_day_lockout_arm(st);
 				RSS_WARN("day verification failed: scene reads night-dark "
-					 "without IR (luma %u/%d, gain %u/%d) -- the day was "
+					 "without IR (luma %u/%d, gain %u/%u) -- the day was "
 					 "IR reflection; reverting, next attempt in %d polls",
-					 ae_luma, st->settings.night_luma, total_gain,
-					 st->settings.night_gain, hold);
+					 ae_luma, st->settings.night_luma, total_gain, night_gain,
+					 hold);
 				st->night_detect_gain = total_gain;
 				ric_set_mode(st, RIC_MODE_NIGHT);
 			}
@@ -1013,7 +1046,7 @@ void ric_poll_exposure(ric_state_t *st)
 		 * platform missing one runs on the other alone.
 		 */
 		want_night = (have_luma && ae_luma < (uint32_t)st->settings.night_luma) ||
-			     (have_gain && total_gain > (uint32_t)st->settings.night_gain);
+			     (have_gain && total_gain > night_gain);
 
 		/* Luma is trustworthy for the day direction only while no
 		 * IR bank pours light into the scene: none configured or
@@ -1054,7 +1087,7 @@ void ric_poll_exposure(ric_state_t *st)
 		 * reads with the IR-cut still out, and the filter costs the
 		 * scene its own IR in day mode, hence half of night_gain. */
 		if (!ir_lit && have_luma && ae_luma >= (uint32_t)st->settings.night_luma &&
-		    (!have_gain || total_gain <= (uint32_t)st->settings.night_gain / 2))
+		    (!have_gain || total_gain <= night_gain / 2))
 			want_day = true;
 
 		/* IR-off ambient probe: compressed-gain sensors (T20 class)
@@ -1172,11 +1205,10 @@ void ric_poll_exposure(ric_state_t *st)
 			want_day = false;
 		}
 
-		snprintf(why, sizeof(why), "luma=%u/%d gain=%u/%d night baseline=%u x %d%%%s%s",
-			 ae_luma, st->settings.night_luma, total_gain, st->settings.night_gain,
+		snprintf(why, sizeof(why), "luma=%u/%d gain=%u/%u night baseline=%u x %d%%%s%s",
+			 ae_luma, st->settings.night_luma, total_gain, night_gain,
 			 st->night_gain_baseline, st->settings.day_gain_pct,
-			 st->gain_dead ? " gain-dead" : "",
-			 st->probe_active ? " (probing)" : "");
+			 st->gain_dead ? " gain-dead" : "", st->probe_active ? " (probing)" : "");
 	} else if (st->settings.trigger == RIC_TRIGGER_ADC) {
 		/*
 		 * ADC mode: read photoresistor via SU_ADC.

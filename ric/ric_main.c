@@ -680,6 +680,8 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		if (ric_ir_ladder_on(&st->settings) && st->current_mode == RIC_MODE_NIGHT)
 			cJSON_AddNumberToObject(r, "ir_level",
 						st->settings.ir_levels[st->ir_level_idx]);
+		if (st->gain_ceiling)
+			cJSON_AddNumberToObject(r, "gain_ceiling", st->gain_ceiling);
 		cJSON *sub = exp_resp[0] ? cJSON_Parse(exp_resp) : NULL;
 		if (sub)
 			cJSON_AddItemToObject(r, "exposure", sub);

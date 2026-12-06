@@ -261,6 +261,15 @@ typedef struct {
 	 * day on the same scene). While set, the gain field is treated as
 	 * absent and day exits run on luma plus EV probes. */
 	bool gain_dead;
+	/*
+	 * The AE's gain ceiling, learned: total_gain pinned at its highest
+	 * reading for RIC_CEIL_POLLS polls above RIC_CEIL_FLOOR. A sensor
+	 * whose ceiling is below night_gain (os02n10: 67584 under the 80000
+	 * default) would otherwise never fire the gain trigger. 0 = unknown.
+	 */
+	uint32_t gain_ceiling;
+	uint32_t gain_peak, gain_last;
+	int gain_pinned;
 
 	/* Ratio-triggered day switches are verified once the IR is off:
 	 * a covered lens under IR is optically identical to a bright
@@ -337,6 +346,10 @@ void ric_force_mode(ric_state_t *st, ric_mode_t mode);
 void ric_set_isp_mode(ric_mode_t mode);
 void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode);
 int ric_ircut_drive(ric_state_t *st, ric_mode_t pos);
+
+/* The gain trigger's threshold: night_gain, or just under the learned AE
+ * ceiling when the sensor cannot reach night_gain. */
+uint32_t ric_night_gain(const ric_state_t *st);
 int ric_irled_drive(ric_state_t *st, bool bank940, bool on);
 int ric_irled_manual(ric_state_t *st, bool bank940, bool on);
 void ric_poll_exposure(ric_state_t *st);
