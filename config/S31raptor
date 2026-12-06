@@ -233,10 +233,26 @@ crash_loop() {
 	[ $n -gt 5 ]
 }
 
+# Is a daemon running? Daemons keep $RUNDIR/<name>.pid while they run. The
+# watch loop asks every 5 s for each daemon, and pidof walks every /proc entry;
+# the pid file plus /proc/<pid>/comm (a stale file after a crash, a reused pid)
+# costs two reads. Without a pid file, fall back to pidof.
+alive() {
+	apid=
+	{ read -r apid <"$RUNDIR/$1.pid"; } 2>/dev/null
+	if [ -z "$apid" ]; then
+		pidof "$1" >/dev/null
+		return
+	fi
+	acomm=
+	{ read -r acomm <"/proc/$apid/comm"; } 2>/dev/null
+	[ "$acomm" = "$1" ]
+}
+
 watch() {
 	watched="$*"
 	while sleep 5; do
-		if ! pidof rvd >/dev/null; then
+		if ! alive rvd; then
 			if crash_loop rvd; then
 				logger -t raptor "rvd keeps dying, giving up"
 				exit 0
@@ -247,7 +263,7 @@ watch() {
 		fi
 		keep=""
 		for d in $watched; do
-			if ! pidof "$d" >/dev/null; then
+			if ! alive "$d"; then
 				if crash_loop "$d"; then
 					logger -t raptor "$d keeps dying, giving up"
 					continue
