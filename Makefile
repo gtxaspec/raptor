@@ -118,6 +118,7 @@ endif
 # Library file paths (for Make dependencies and build triggers)
 LIB_HAL_VIDEO_FILE ?= $(CURDIR)/$(HAL_DIR)/libraptor_hal_video.a
 LIB_HAL_AUDIO_FILE ?= $(CURDIR)/$(HAL_DIR)/libraptor_hal_audio.a
+LIB_HAL_NN_FILE    ?= $(CURDIR)/$(HAL_DIR)/libraptor_hal_nn.a
 LIB_IPC_FILE    ?= $(CURDIR)/$(IPC_DIR)/librss_ipc.so
 LIB_COMMON_FILE ?= $(CURDIR)/$(COMMON_DIR)/librss_common.so
 LIB_COMPY_FILE  ?= $(COMPY_BUILD)/libcompy.a
@@ -125,6 +126,7 @@ LIB_COMPY_FILE  ?= $(COMPY_BUILD)/libcompy.a
 # Library link flags (for linker command line)
 LIB_HAL_VIDEO ?= $(LIB_HAL_VIDEO_FILE)
 LIB_HAL_AUDIO ?= $(LIB_HAL_AUDIO_FILE)
+LIB_HAL_NN    ?= $(LIB_HAL_NN_FILE)
 LIB_IPC    ?= -L$(CURDIR)/$(IPC_DIR) -lrss_ipc
 LIB_COMMON ?= -L$(CURDIR)/$(COMMON_DIR) -lrss_common
 LIB_COMPY  ?= $(LIB_COMPY_FILE)
@@ -220,6 +222,10 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
 
 # Targets
 DAEMONS := rvd rsd rad rhd rod ric rmr rmd rtd rcd rwd rwc rfs rsp rsr rsd-555
+# rai needs libraptor_hal_nn, which Novatek builds don't have
+ifneq ($(PLATFORM),NA51055)
+DAEMONS += rai
+endif
 TOOLS   := raptorctl ringdump rac rlatency rverify
 
 .PHONY: all clean libs $(DAEMONS) $(TOOLS) install
@@ -262,7 +268,7 @@ build-raptor-hal:
 		$(if $(HDAL_INCLUDE),HDAL_INCLUDE=$(HDAL_INCLUDE),) \
 		$(if $(filter 1,$(V4L2_OPENIMP)),V4L2_OPENIMP=1,)
 
-$(LIB_HAL_VIDEO_FILE) $(LIB_HAL_AUDIO_FILE): build-raptor-hal
+$(LIB_HAL_VIDEO_FILE) $(LIB_HAL_AUDIO_FILE) $(LIB_HAL_NN_FILE): build-raptor-hal
 	@:
 endif
 
@@ -338,6 +344,13 @@ rmr: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
 	$(Q)$(MAKE) -C rmr CC="$(CC)" CFLAGS="$(CFLAGS)" \
 		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
 		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
+
+# rai: the NN daemon (libraptor_hal_nn: no IMP, no video HAL)
+rai: $(LIB_HAL_NN_FILE) $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
+	@echo "  BUILD   rai"
+	$(Q)$(MAKE) -C rai CC="$(CC)" CFLAGS="$(CFLAGS)" \
+		LIBS="$(LIB_HAL_NN) $(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
+		LDFLAGS="$(LDFLAGS) -lpthread -lm" Q="$(Q)"
 
 rmd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
 	@echo "  BUILD   rmd"
