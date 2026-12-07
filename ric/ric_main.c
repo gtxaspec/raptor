@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,32 @@ static int cfg_clamp(const char *key, int val, int lo, int hi)
 			 key);
 	}
 	return out;
+}
+
+static const struct {
+	const char *key;
+	size_t offset;
+	int min;
+	int max;
+} ev_luma_settings[] = {
+	{"ev_luma_min_ev", offsetof(ric_ev_luma_config_t, min_ev), 1, INT_MAX},
+	{"ev_luma_max_luma", offsetof(ric_ev_luma_config_t, max_luma), -1, 255},
+	{"ev_luma_day_ev_high", offsetof(ric_ev_luma_config_t, day_ev_high), 1, INT_MAX},
+	{"ev_luma_day_ev_low", offsetof(ric_ev_luma_config_t, day_ev_low), 1, INT_MAX},
+	{"ev_luma_red_ref", offsetof(ric_ev_luma_config_t, red_ref), 0, 65535},
+	{"ev_luma_blue_ref", offsetof(ric_ev_luma_config_t, blue_ref), 0, 65535},
+	{"ev_luma_red_delta_high", offsetof(ric_ev_luma_config_t, red_delta_high), 1, 65535},
+	{"ev_luma_blue_delta_high", offsetof(ric_ev_luma_config_t, blue_delta_high), 1, 65535},
+	{"ev_luma_red_delta_low", offsetof(ric_ev_luma_config_t, red_delta_low), 1, 65535},
+	{"ev_luma_blue_delta_low", offsetof(ric_ev_luma_config_t, blue_delta_low), 1, 65535},
+	{"ev_luma_trend_max_ev", offsetof(ric_ev_luma_config_t, trend_max_ev), 1, INT_MAX},
+	{"ev_luma_trend_min_drop", offsetof(ric_ev_luma_config_t, trend_min_drop), 1, INT_MAX},
+	{"ev_luma_poll_ms", offsetof(ric_ev_luma_config_t, poll_ms), 50, 10000},
+};
+
+static int *ev_luma_value(ric_ev_luma_config_t *cfg, size_t index)
+{
+	return (int *)((char *)cfg + ev_luma_settings[index].offset);
 }
 
 static void load_config(ric_state_t *st)
@@ -187,12 +214,13 @@ static void load_config(ric_state_t *st)
 	c->night_fps = rss_config_get_int(cfg, "ircut", "night_fps", 0);
 	if (c->night_fps != 0)
 		c->night_fps = cfg_clamp("night_fps", c->night_fps, 1, 120);
-	c->ev_luma_min_ev =
-		cfg_clamp("ev_luma_min_ev",
-			  rss_config_get_int(cfg, "ircut", "ev_luma_min_ev", 731000), 1, INT_MAX);
-	c->ev_luma_max_luma =
-		cfg_clamp("ev_luma_max_luma",
-			  rss_config_get_int(cfg, "ircut", "ev_luma_max_luma", 27), 0, 255);
+	c->ev_luma = ric_ev_luma_defaults;
+	for (size_t i = 0; i < sizeof(ev_luma_settings) / sizeof(ev_luma_settings[0]); ++i) {
+		const char *key = ev_luma_settings[i].key;
+		int *setting = ev_luma_value(&c->ev_luma, i);
+		*setting = cfg_clamp(key, rss_config_get_int(cfg, "ircut", key, *setting),
+				     ev_luma_settings[i].min, ev_luma_settings[i].max);
+	}
 
 	int default_poll = (c->trigger == RIC_TRIGGER_PHOTO) ? 100 : 1000;
 	c->poll_interval_ms = cfg_clamp(
@@ -390,6 +418,22 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "need key and value");
 
 		ric_config_t *c = &st->settings;
+		for (size_t i = 0; i < sizeof(ev_luma_settings) / sizeof(ev_luma_settings[0]);
+		     ++i) {
+			if (strcmp(key, ev_luma_settings[i].key) != 0)
+				continue;
+			if (val < ev_luma_settings[i].min || val > ev_luma_settings[i].max)
+				return rss_ctrl_resp_error(
+					resp_buf, resp_buf_size,
+					"exposure and brightness setting out of range");
+			int *setting = ev_luma_value(&c->ev_luma, i);
+			if (*setting != val) {
+				*setting = val;
+				ric_ev_luma_reset(&st->ev_luma);
+			}
+			rss_config_set_int(st->cfg, "ircut", key, val);
+			return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+		}
 		const char *cfg_key = NULL;
 		bool bool_key = false;
 		if (strcmp(key, "night_luma") == 0) {
@@ -454,18 +498,6 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 					st->probe_recheck_polls = polls;
 			}
 			cfg_key = "probe_recheck_sec";
-		} else if (strcmp(key, "ev_luma_min_ev") == 0) {
-			if (val < 1)
-				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 1");
-			c->ev_luma_min_ev = (uint32_t)val;
-			st->ev_luma.day_samples = 0;
-			cfg_key = "ev_luma_min_ev";
-		} else if (strcmp(key, "ev_luma_max_luma") == 0) {
-			if (val < 0 || val > 255)
-				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 0-255");
-			c->ev_luma_max_luma = val;
-			st->ev_luma.day_samples = 0;
-			cfg_key = "ev_luma_max_luma";
 		} else if (strcmp(key, "photo_ev_night") == 0) {
 			if (val < 0)
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
@@ -620,8 +652,9 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
 		cJSON_AddStringToObject(r, "status", "ok");
 		cJSON_AddStringToObject(r, "trigger", trigger_names[c->trigger]);
-		cJSON_AddNumberToObject(r, "ev_luma_min_ev", c->ev_luma_min_ev);
-		cJSON_AddNumberToObject(r, "ev_luma_max_luma", c->ev_luma_max_luma);
+		for (size_t i = 0; i < sizeof(ev_luma_settings) / sizeof(ev_luma_settings[0]); ++i)
+			cJSON_AddNumberToObject(r, ev_luma_settings[i].key,
+						*ev_luma_value(&c->ev_luma, i));
 		cJSON_AddNumberToObject(r, "night_luma", c->night_luma);
 		cJSON_AddNumberToObject(r, "night_gain", c->night_gain);
 		cJSON_AddNumberToObject(r, "day_gain_pct", c->day_gain_pct);
@@ -838,8 +871,8 @@ int main(int argc, char **argv)
 			  st.settings.photo.ev_day, st.settings.photo.rgain_rec,
 			  st.settings.photo.bgain_rec);
 	} else if (st.settings.trigger == RIC_TRIGGER_EV_LUMA) {
-		RSS_DEBUG("  ev_luma: min_ev=%u max_luma=%d", st.settings.ev_luma_min_ev,
-			  st.settings.ev_luma_max_luma);
+		RSS_DEBUG("  ev_luma: min_ev=%d max_luma=%d poll=%dms", st.settings.ev_luma.min_ev,
+			  st.settings.ev_luma.max_luma, st.settings.ev_luma.poll_ms);
 	} else if (st.settings.trigger == RIC_TRIGGER_LUMA) {
 		RSS_DEBUG("  luma: night_luma=%d night_gain=%d day_gain_pct=%d",
 			  st.settings.night_luma, st.settings.night_gain, st.settings.day_gain_pct);
@@ -865,7 +898,7 @@ int main(int argc, char **argv)
 			next_poll_us = now_us + (int64_t)st.settings.poll_interval_ms * 1000;
 			now_us = rss_timestamp_us();
 			if (ev_luma_auto)
-				next_poll_us = now_us + EV_LUMA_POLL_US;
+				next_poll_us = now_us + (int64_t)st.settings.ev_luma.poll_ms * 1000;
 		}
 		int wait_ms =
 			next_poll_us > now_us ? (int)((next_poll_us - now_us + 999) / 1000) : 0;

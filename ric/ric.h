@@ -11,6 +11,8 @@
 #include <rss_ipc.h>
 #include <rss_common.h>
 
+#include "ric_ev_luma.h"
+
 /* Day/night state */
 typedef enum {
 	RIC_MODE_UNSET = -1, /* startup only: forces the first set through */
@@ -211,9 +213,7 @@ typedef struct {
 	 * enabled, since night readings then live at the night rate. */
 	int night_fps;
 
-	/* Sample interval */
-	uint32_t ev_luma_min_ev;
-	int ev_luma_max_luma;
+	ric_ev_luma_config_t ev_luma;
 	int poll_interval_ms;
 
 	/* Dual-GPIO IR-cut coil pulse width */
@@ -240,8 +240,6 @@ static inline bool ric_ir_ladder_on(const ric_config_t *c)
 {
 	return c->ir_level_count > 0 && c->pwm_irled >= 0;
 }
-
-#include "ric_ev_luma.h"
 
 /* Global state */
 typedef struct {

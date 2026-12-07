@@ -930,10 +930,10 @@ void ric_poll_exposure(ric_state_t *st)
 		}
 		bool capped_dark =
 			!night && ric_ev_luma_luma_matches(ev, have_luma, ae_luma,
-							   st->settings.ev_luma_min_ev,
-							   (uint32_t)st->settings.ev_luma_max_luma);
-		if (ric_ev_luma_poll(&st->ev_luma, night, ev, wb_rgain, wb_bgain, have_color,
-				     capped_dark)) {
+							   (uint32_t)st->settings.ev_luma.min_ev,
+							   st->settings.ev_luma.max_luma);
+		if (ric_ev_luma_poll(&st->ev_luma, &st->settings.ev_luma, night, ev, wb_rgain,
+				     wb_bgain, have_color, capped_dark)) {
 			RSS_INFO("Exposure + brightness %s -> %s: ev=%u red=%u blue=%u",
 				 night ? "night" : "day", night ? "day" : "night", ev,
 				 (unsigned)wb_rgain, (unsigned)wb_bgain);

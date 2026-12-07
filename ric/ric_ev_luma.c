@@ -2,15 +2,35 @@
 
 #include <stdlib.h>
 
+const ric_ev_luma_config_t ric_ev_luma_defaults = {
+	.min_ev = 731000,
+	.max_luma = 27,
+	.day_ev_high = 20000,
+	.day_ev_low = 14000,
+	.red_ref = 272,
+	.blue_ref = 271,
+	.red_delta_high = 18,
+	.blue_delta_high = 16,
+	.red_delta_low = 13,
+	.blue_delta_low = 12,
+	.trend_max_ev = 36000,
+	.trend_min_drop = 200,
+	.poll_ms = 270,
+};
+
 void ric_ev_luma_reset(ric_ev_luma_t *state)
 {
 	*state = (ric_ev_luma_t){0};
 }
 
 bool ric_ev_luma_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
-			      uint32_t luma_limit)
+			      int luma_limit)
 {
-	return have_luma && ev_floor > 0 && ev >= ev_floor && luma <= luma_limit;
+	if (ev_floor == 0)
+		return false;
+	if (luma_limit < 0)
+		return ev > ev_floor;
+	return have_luma && ev >= ev_floor && luma <= (uint32_t)luma_limit;
 }
 
 static bool ev_between(uint32_t ev, uint32_t reference, double low, double high)
@@ -44,41 +64,41 @@ static bool ev_luma_day_poll(ric_ev_luma_t *state, uint32_t ev, bool capped_dark
 }
 
 /* A slow trend path also exists for daylight with little color change. */
-static bool ev_luma_trend_poll(ric_ev_luma_t *state, uint32_t ev)
+static bool ev_luma_trend_poll(ric_ev_luma_t *state, const ric_ev_luma_config_t *cfg, uint32_t ev)
 {
 	if (state->trend_polls == 200) {
 		state->trend_polls = 0;
-		/* A drop of 200 is impossible below that prior EV, including at startup. */
-		state->trend_drops = state->trend_ev >= 200 && ev <= state->trend_ev - 200
+		uint32_t drop = (uint32_t)cfg->trend_min_drop;
+		state->trend_drops = state->trend_ev >= drop && ev <= state->trend_ev - drop
 					     ? state->trend_drops + 1
 					     : 0;
 		state->trend_ev = ev;
 	} else {
 		state->trend_polls++;
 	}
-	return state->trend_drops >= 10 && ev <= 36000;
+	return state->trend_drops >= 10 && ev <= (uint32_t)cfg->trend_max_ev;
 }
 
-static bool ev_luma_night_poll(ric_ev_luma_t *state, uint32_t ev, uint16_t red, uint16_t blue,
-			       bool have_color)
+static bool ev_luma_night_poll(ric_ev_luma_t *state, const ric_ev_luma_config_t *cfg, uint32_t ev,
+			       uint16_t red, uint16_t blue, bool have_color)
 {
 	if (state->night_settle < 6) {
 		state->night_settle++;
 		return false;
 	}
 
-	static const struct {
+	const struct {
 		uint32_t ev;
 		int red_delta;
 		int blue_delta;
 		unsigned color_samples;
 	} gates[] = {
-		{20000, 18, 16, 5},
-		{14000, 13, 12, 9},
+		{(uint32_t)cfg->day_ev_high, cfg->red_delta_high, cfg->blue_delta_high, 5},
+		{(uint32_t)cfg->day_ev_low, cfg->red_delta_low, cfg->blue_delta_low, 9},
 	};
 
-	int red_delta = abs((int)red - 272);
-	int blue_delta = abs((int)blue - 271);
+	int red_delta = abs((int)red - cfg->red_ref);
+	int blue_delta = abs((int)blue - cfg->blue_ref);
 	for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); ++i) {
 		state->bright_samples[i] = ev < gates[i].ev ? state->bright_samples[i] + 1 : 0;
 		state->red_samples[i] = have_color && red_delta >= gates[i].red_delta
@@ -92,7 +112,7 @@ static bool ev_luma_night_poll(ric_ev_luma_t *state, uint32_t ev, uint16_t red, 
 		     state->blue_samples[i] >= gates[i].color_samples))
 			return true;
 	}
-	return ev_luma_trend_poll(state, ev);
+	return ev_luma_trend_poll(state, cfg, ev);
 }
 
 static bool ev_luma_interference_poll(ric_ev_luma_t *state, uint32_t ev)
@@ -122,8 +142,8 @@ static bool ev_luma_interference_poll(ric_ev_luma_t *state, uint32_t ev)
 	return state->below_baseline == 3;
 }
 
-bool ric_ev_luma_poll(ric_ev_luma_t *state, bool night, uint32_t ev, uint16_t red, uint16_t blue,
-		      bool have_color, bool capped_dark)
+bool ric_ev_luma_poll(ric_ev_luma_t *state, const ric_ev_luma_config_t *cfg, bool night,
+		      uint32_t ev, uint16_t red, uint16_t blue, bool have_color, bool capped_dark)
 {
 	if (state->recent_night_entries && ++state->entry_window_age >= 150) {
 		state->recent_night_entries = 0;
@@ -133,7 +153,7 @@ bool ric_ev_luma_poll(ric_ev_luma_t *state, bool night, uint32_t ev, uint16_t re
 		return ev_luma_day_poll(state, ev, capped_dark);
 
 	bool day = state->interference ? ev_luma_interference_poll(state, ev)
-				       : ev_luma_night_poll(state, ev, red, blue, have_color);
+				       : ev_luma_night_poll(state, cfg, ev, red, blue, have_color);
 	if (day) {
 		unsigned entries = state->recent_night_entries;
 		unsigned age = state->entry_window_age;
