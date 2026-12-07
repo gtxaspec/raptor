@@ -26,6 +26,19 @@
  * bound (the pulse_ms precedent). One line names what changed --
  * a silently corrected config is a debugging session.
  */
+static const char *const trigger_names[] = {"luma", "gain", "adc", "photo", "ev_luma"};
+
+static bool parse_trigger(const char *name, ric_trigger_t *trigger)
+{
+	for (size_t i = 0; i < sizeof(trigger_names) / sizeof(trigger_names[0]); ++i) {
+		if (strcmp(name, trigger_names[i]) == 0) {
+			*trigger = (ric_trigger_t)i;
+			return true;
+		}
+	}
+	return false;
+}
+
 static char clamped_keys[128];
 
 static int cfg_clamp(const char *key, int val, int lo, int hi)
@@ -125,16 +138,9 @@ static void load_config(ric_state_t *st)
 	c->ir940_explicit = rss_config_get_str(cfg, "ircut", "ir940", NULL) != NULL;
 	c->ir940_enabled = rss_config_get_bool(cfg, "ircut", "ir940", false);
 
-	/* Trigger mode: "luma" (default), "gain" (legacy), "adc", "photo" */
 	const char *trigger = rss_config_get_str(cfg, "ircut", "trigger", "luma");
-	if (strcmp(trigger, "gain") == 0)
-		c->trigger = RIC_TRIGGER_GAIN;
-	else if (strcmp(trigger, "adc") == 0)
-		c->trigger = RIC_TRIGGER_ADC;
-	else if (strcmp(trigger, "photo") == 0)
-		c->trigger = RIC_TRIGGER_PHOTO;
-	else
-		c->trigger = RIC_TRIGGER_LUMA;
+	c->trigger = RIC_TRIGGER_LUMA;
+	parse_trigger(trigger, &c->trigger);
 
 	/* Luma trigger thresholds */
 	c->night_luma =
@@ -181,13 +187,12 @@ static void load_config(ric_state_t *st)
 	c->night_fps = rss_config_get_int(cfg, "ircut", "night_fps", 0);
 	if (c->night_fps != 0)
 		c->night_fps = cfg_clamp("night_fps", c->night_fps, 1, 120);
-	c->photo_wyze_dark = rss_config_get_bool(cfg, "ircut", "photo_wyze_dark", false);
-	c->photo_wyze_dark_ev_floor = cfg_clamp(
-		"photo_wyze_dark_ev_floor",
-		rss_config_get_int(cfg, "ircut", "photo_wyze_dark_ev_floor", 0), 0, INT_MAX);
-	c->photo_wyze_dark_luma =
-		cfg_clamp("photo_wyze_dark_luma",
-			  rss_config_get_int(cfg, "ircut", "photo_wyze_dark_luma", 0), 0, 255);
+	c->ev_luma_min_ev =
+		cfg_clamp("ev_luma_min_ev",
+			  rss_config_get_int(cfg, "ircut", "ev_luma_min_ev", 731000), 1, INT_MAX);
+	c->ev_luma_max_luma =
+		cfg_clamp("ev_luma_max_luma",
+			  rss_config_get_int(cfg, "ircut", "ev_luma_max_luma", 27), 0, 255);
 
 	int default_poll = (c->trigger == RIC_TRIGGER_PHOTO) ? 100 : 1000;
 	c->poll_interval_ms = cfg_clamp(
@@ -449,6 +454,18 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 					st->probe_recheck_polls = polls;
 			}
 			cfg_key = "probe_recheck_sec";
+		} else if (strcmp(key, "ev_luma_min_ev") == 0) {
+			if (val < 1)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 1");
+			c->ev_luma_min_ev = (uint32_t)val;
+			st->ev_luma.day_samples = 0;
+			cfg_key = "ev_luma_min_ev";
+		} else if (strcmp(key, "ev_luma_max_luma") == 0) {
+			if (val < 0 || val > 255)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 0-255");
+			c->ev_luma_max_luma = val;
+			st->ev_luma.day_samples = 0;
+			cfg_key = "ev_luma_max_luma";
 		} else if (strcmp(key, "photo_ev_night") == 0) {
 			if (val < 0)
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
@@ -560,20 +577,13 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		char tbuf[16] = "";
 		if (rss_json_get_str(cmd_json, "value", tbuf, sizeof(tbuf)) != 0)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
-						   "need value (luma, gain, adc, photo)");
+						   "need value (luma, gain, adc, photo, ev_luma)");
 		ric_config_t *c = &st->settings;
 		ric_trigger_t t;
-		if (strcmp(tbuf, "luma") == 0)
-			t = RIC_TRIGGER_LUMA;
-		else if (strcmp(tbuf, "gain") == 0)
-			t = RIC_TRIGGER_GAIN;
-		else if (strcmp(tbuf, "adc") == 0)
-			t = RIC_TRIGGER_ADC;
-		else if (strcmp(tbuf, "photo") == 0)
-			t = RIC_TRIGGER_PHOTO;
-		else
-			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
-						   "unknown trigger (luma, gain, adc, photo)");
+		if (!parse_trigger(tbuf, &t))
+			return rss_ctrl_resp_error(
+				resp_buf, resp_buf_size,
+				"unknown trigger (luma, gain, adc, photo, ev_luma)");
 		if (t == c->trigger)
 			return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 
@@ -609,11 +619,9 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		if (!r)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
 		cJSON_AddStringToObject(r, "status", "ok");
-		cJSON_AddStringToObject(r, "trigger",
-					c->trigger == RIC_TRIGGER_LUMA	 ? "luma"
-					: c->trigger == RIC_TRIGGER_GAIN ? "gain"
-					: c->trigger == RIC_TRIGGER_ADC	 ? "adc"
-									 : "photo");
+		cJSON_AddStringToObject(r, "trigger", trigger_names[c->trigger]);
+		cJSON_AddNumberToObject(r, "ev_luma_min_ev", c->ev_luma_min_ev);
+		cJSON_AddNumberToObject(r, "ev_luma_max_luma", c->ev_luma_max_luma);
 		cJSON_AddNumberToObject(r, "night_luma", c->night_luma);
 		cJSON_AddNumberToObject(r, "night_gain", c->night_gain);
 		cJSON_AddNumberToObject(r, "day_gain_pct", c->day_gain_pct);
@@ -800,7 +808,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	static const char *trigger_names[] = {"luma", "gain", "adc", "photo"};
 	/* PWM banks join the line only on a board that has one. */
 	char pwm_banks[64] = "";
 	if (st.settings.pwm_irled >= 0 || st.settings.pwm_irled2 >= 0)
@@ -830,6 +837,9 @@ int main(int argc, char **argv)
 			  st.settings.photo.ev_night, st.settings.photo.ev_deep,
 			  st.settings.photo.ev_day, st.settings.photo.rgain_rec,
 			  st.settings.photo.bgain_rec);
+	} else if (st.settings.trigger == RIC_TRIGGER_EV_LUMA) {
+		RSS_DEBUG("  ev_luma: min_ev=%u max_luma=%d", st.settings.ev_luma_min_ev,
+			  st.settings.ev_luma_max_luma);
 	} else if (st.settings.trigger == RIC_TRIGGER_LUMA) {
 		RSS_DEBUG("  luma: night_luma=%d night_gain=%d day_gain_pct=%d",
 			  st.settings.night_luma, st.settings.night_gain, st.settings.day_gain_pct);
@@ -850,12 +860,12 @@ int main(int argc, char **argv)
 		int64_t now_us = rss_timestamp_us();
 		if (now_us >= next_poll_us) {
 			ric_poll_exposure(&st);
-			bool wyze_auto = ric_wyze_dark_enabled(&st.settings) &&
-					 st.settings.opmode == RIC_AUTO;
+			bool ev_luma_auto = st.settings.trigger == RIC_TRIGGER_EV_LUMA &&
+					    st.settings.opmode == RIC_AUTO;
 			next_poll_us = now_us + (int64_t)st.settings.poll_interval_ms * 1000;
 			now_us = rss_timestamp_us();
-			if (wyze_auto)
-				next_poll_us = now_us + WYZE_DARK_POLL_US;
+			if (ev_luma_auto)
+				next_poll_us = now_us + EV_LUMA_POLL_US;
 		}
 		int wait_ms =
 			next_poll_us > now_us ? (int)((next_poll_us - now_us + 999) / 1000) : 0;

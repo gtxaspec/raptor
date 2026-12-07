@@ -31,6 +31,7 @@ typedef enum {
 	RIC_TRIGGER_GAIN = 1,  /* total_gain fixed thresholds (sensor-dependent, legacy) */
 	RIC_TRIGGER_ADC = 2,   /* SU_ADC photoresistor (hardware LDR, most reliable) */
 	RIC_TRIGGER_PHOTO = 3, /* EV + AWB multi-stage with anti-interference */
+	RIC_TRIGGER_EV_LUMA = 4,
 } ric_trigger_t;
 
 /* Photo mode detection phases */
@@ -211,9 +212,8 @@ typedef struct {
 	int night_fps;
 
 	/* Sample interval */
-	bool photo_wyze_dark;
-	uint32_t photo_wyze_dark_ev_floor;
-	int photo_wyze_dark_luma;
+	uint32_t ev_luma_min_ev;
+	int ev_luma_max_luma;
 	int poll_interval_ms;
 
 	/* Dual-GPIO IR-cut coil pulse width */
@@ -241,13 +241,7 @@ static inline bool ric_ir_ladder_on(const ric_config_t *c)
 	return c->ir_level_count > 0 && c->pwm_irled >= 0;
 }
 
-#include "ric_wyze_dark.h"
-
-static inline bool ric_wyze_dark_enabled(const ric_config_t *config)
-{
-	return config->trigger == RIC_TRIGGER_PHOTO && config->photo_wyze_dark &&
-	       config->ir850_enabled;
-}
+#include "ric_ev_luma.h"
 
 /* Global state */
 typedef struct {
@@ -321,7 +315,7 @@ typedef struct {
 
 	/* Photo mode state */
 	ric_photo_state_t photo;
-	ric_wyze_dark_t wyze_dark;
+	ric_ev_luma_t ev_luma;
 
 	/* ADC state */
 	int adc_fd;

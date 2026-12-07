@@ -1,14 +1,14 @@
-#include "ric_wyze_dark.h"
+#include "ric_ev_luma.h"
 
 #include <stdlib.h>
 
-void ric_wyze_dark_reset(ric_wyze_dark_t *state)
+void ric_ev_luma_reset(ric_ev_luma_t *state)
 {
-	*state = (ric_wyze_dark_t){0};
+	*state = (ric_ev_luma_t){0};
 }
 
-bool ric_wyze_dark_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
-				uint32_t luma_limit)
+bool ric_ev_luma_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
+			      uint32_t luma_limit)
 {
 	return have_luma && ev_floor > 0 && ev >= ev_floor && luma <= luma_limit;
 }
@@ -18,10 +18,10 @@ static bool ev_between(uint32_t ev, uint32_t reference, double low, double high)
 	return ev > reference * low && ev < reference * high;
 }
 
-/* Stock Wyze Cam v4 OS04D10, Dark, Auto with IR on. */
-static bool wyze_dark_day_poll(ric_wyze_dark_t *state, uint32_t ev, bool capped_dark)
+/* Confirm darkness using the EV and luma gate at the calibrated sensor rate. */
+static bool ev_luma_day_poll(ric_ev_luma_t *state, uint32_t ev, bool capped_dark)
 {
-	if (ev <= 1280000 && !capped_dark) {
+	if (!capped_dark) {
 		state->day_samples = 0;
 		return false;
 	}
@@ -44,7 +44,7 @@ static bool wyze_dark_day_poll(ric_wyze_dark_t *state, uint32_t ev, bool capped_
 }
 
 /* A slow trend path also exists for daylight with little color change. */
-static bool wyze_dark_trend_poll(ric_wyze_dark_t *state, uint32_t ev)
+static bool ev_luma_trend_poll(ric_ev_luma_t *state, uint32_t ev)
 {
 	if (state->trend_polls == 200) {
 		state->trend_polls = 0;
@@ -59,8 +59,8 @@ static bool wyze_dark_trend_poll(ric_wyze_dark_t *state, uint32_t ev)
 	return state->trend_drops >= 10 && ev <= 36000;
 }
 
-static bool wyze_dark_night_poll(ric_wyze_dark_t *state, uint32_t ev, uint16_t red, uint16_t blue,
-				 bool have_color)
+static bool ev_luma_night_poll(ric_ev_luma_t *state, uint32_t ev, uint16_t red, uint16_t blue,
+			       bool have_color)
 {
 	if (state->night_settle < 6) {
 		state->night_settle++;
@@ -92,10 +92,10 @@ static bool wyze_dark_night_poll(ric_wyze_dark_t *state, uint32_t ev, uint16_t r
 		     state->blue_samples[i] >= gates[i].color_samples))
 			return true;
 	}
-	return wyze_dark_trend_poll(state, ev);
+	return ev_luma_trend_poll(state, ev);
 }
 
-static bool wyze_dark_interference_poll(ric_wyze_dark_t *state, uint32_t ev)
+static bool ev_luma_interference_poll(ric_ev_luma_t *state, uint32_t ev)
 {
 	if (++state->interference_polls >= 9001)
 		return true;
@@ -116,28 +116,28 @@ static bool wyze_dark_interference_poll(ric_wyze_dark_t *state, uint32_t ev)
 	state->below_baseline = ev < state->baseline_ev * 0.88 ? state->below_baseline + 1 : 0;
 	if (state->above_baseline == 3) {
 		/* Stock reasserts Night with the same GPIO LED state. */
-		ric_wyze_dark_reset(state);
+		ric_ev_luma_reset(state);
 		return false;
 	}
 	return state->below_baseline == 3;
 }
 
-bool ric_wyze_dark_poll(ric_wyze_dark_t *state, bool night, uint32_t ev, uint16_t red,
-			uint16_t blue, bool have_color, bool capped_dark)
+bool ric_ev_luma_poll(ric_ev_luma_t *state, bool night, uint32_t ev, uint16_t red, uint16_t blue,
+		      bool have_color, bool capped_dark)
 {
 	if (state->recent_night_entries && ++state->entry_window_age >= 150) {
 		state->recent_night_entries = 0;
 		state->entry_window_age = 0;
 	}
 	if (!night)
-		return wyze_dark_day_poll(state, ev, capped_dark);
+		return ev_luma_day_poll(state, ev, capped_dark);
 
-	bool day = state->interference ? wyze_dark_interference_poll(state, ev)
-				       : wyze_dark_night_poll(state, ev, red, blue, have_color);
+	bool day = state->interference ? ev_luma_interference_poll(state, ev)
+				       : ev_luma_night_poll(state, ev, red, blue, have_color);
 	if (day) {
 		unsigned entries = state->recent_night_entries;
 		unsigned age = state->entry_window_age;
-		ric_wyze_dark_reset(state);
+		ric_ev_luma_reset(state);
 		state->recent_night_entries = entries;
 		state->entry_window_age = age;
 	}

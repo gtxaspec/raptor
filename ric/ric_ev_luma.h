@@ -1,10 +1,10 @@
-#ifndef RIC_WYZE_DARK_H
-#define RIC_WYZE_DARK_H
+#ifndef RIC_EV_LUMA_H
+#define RIC_EV_LUMA_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-#define WYZE_DARK_POLL_US 270000
+#define EV_LUMA_POLL_US 270000
 
 typedef struct {
 	unsigned day_samples;
@@ -24,14 +24,14 @@ typedef struct {
 	uint32_t baseline_ev;
 	unsigned above_baseline;
 	unsigned below_baseline;
-} ric_wyze_dark_t;
+} ric_ev_luma_t;
 
-void ric_wyze_dark_reset(ric_wyze_dark_t *state);
+void ric_ev_luma_reset(ric_ev_luma_t *state);
 
-bool ric_wyze_dark_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
-				uint32_t luma_limit);
+bool ric_ev_luma_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32_t ev_floor,
+			      uint32_t luma_limit);
 
 /* Return true when the current hardware mode should be toggled. */
-bool ric_wyze_dark_poll(ric_wyze_dark_t *state, bool night, uint32_t ev, uint16_t red,
-			uint16_t blue, bool have_color, bool capped_dark);
+bool ric_ev_luma_poll(ric_ev_luma_t *state, bool night, uint32_t ev, uint16_t red, uint16_t blue,
+		      bool have_color, bool capped_dark);
 #endif
