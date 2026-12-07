@@ -151,6 +151,9 @@ static void load_config(ric_state_t *st)
 	c->probe_recheck_sec =
 		cfg_clamp("probe_recheck_sec",
 			  rss_config_get_int(cfg, "ircut", "probe_recheck_sec", 0), 0, 86400);
+	c->probe_blind_sec =
+		cfg_clamp("probe_blind_sec",
+			  rss_config_get_int(cfg, "ircut", "probe_blind_sec", 300), 0, 86400);
 
 	/* ADC thresholds (trigger=adc) */
 	c->adc_channel = rss_config_get_int(cfg, "ircut", "adc_channel", 0);
@@ -431,6 +434,9 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
 							   "range 0-86400");
 			c->probe_recheck_sec = val;
+			/* 0 also drops a blind-baseline fallback until the next
+			 * baseline re-derives it */
+			st->recheck_sec = val;
 			/* Take effect now: a countdown armed with the old
 			 * interval would ignore a shorter one until the next
 			 * night entry. */

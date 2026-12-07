@@ -396,6 +396,8 @@ static int ircut_dev_write(const char *dev, ric_mode_t pos)
 	return 0;
 }
 
+/* 1x in total_gain's [24.8]: the AE's floor */
+#define RIC_GAIN_FLOOR 256
 /* 64x: daylight AE never pins this high; 5 polls of one exact value at the
  * session's peak means the AE has no gain left to give. */
 #define RIC_CEIL_FLOOR 16384
@@ -1011,8 +1013,10 @@ void ric_poll_exposure(ric_state_t *st)
 			 * day-verify latch still guards every real day attempt. */
 			st->night_gain_baseline = total_gain;
 			st->night_ev_baseline = ev;
+			st->recheck_sec = st->settings.probe_recheck_sec;
+			st->baseline_blind = false;
 			st->probe_recheck_polls =
-				st->settings.probe_recheck_sec * 1000 /
+				st->recheck_sec * 1000 /
 				(st->settings.poll_interval_ms > 0 ? st->settings.poll_interval_ms
 								   : 1000);
 			RSS_DEBUG("night baseline: gain=%u ev=%u (day trigger < %u)",
@@ -1080,7 +1084,10 @@ void ric_poll_exposure(ric_state_t *st)
 				  "real dark reading)",
 				  st->night_gain_baseline, total_gain);
 			st->night_gain_baseline = total_gain;
-			st->night_ev_baseline = ev;
+			/* never lower: gain jittering up at the floor in a lit
+			 * scene comes with that scene's tiny ev (QC5: 13 -> 1) */
+			if (ev > st->night_ev_baseline)
+				st->night_ev_baseline = ev;
 		}
 		if (have_gain && st->night_gain_baseline > 0) {
 			uint32_t day_thr =
@@ -1140,9 +1147,37 @@ void ric_poll_exposure(ric_state_t *st)
 				 * long quiet night earns a probe regardless of
 				 * dips. It ticks through dip holdoffs but not
 				 * through an active probe. */
+				/* A threshold the AE cannot go under (gain 1x, ev 1:
+				 * IR washing a lit scene once the filter is out) can
+				 * never show daylight; with the interval recheck off,
+				 * night would never end. Such a baseline is probed
+				 * every probe_blind_sec instead. */
+				bool blind = dip_have &&
+					     (use_ev ? dip_thr <= 1 : dip_thr <= RIC_GAIN_FLOOR);
+				int want_sec = st->settings.probe_recheck_sec > 0
+						       ? st->settings.probe_recheck_sec
+						       : (blind ? st->settings.probe_blind_sec : 0);
+				if (blind && !st->baseline_blind && want_sec > 0 &&
+				    st->settings.probe_recheck_sec <= 0)
+					RSS_INFO(
+						"night baseline at the AE floor (%s %u, threshold "
+						"%u): "
+						"no dip can show daylight, ambient probe every %ds",
+						use_ev ? "ev" : "gain",
+						use_ev ? st->night_ev_baseline
+						       : st->night_gain_baseline,
+						dip_thr, want_sec);
+				st->baseline_blind = blind;
+				if (want_sec != st->recheck_sec) {
+					st->recheck_sec = want_sec;
+					st->probe_recheck_polls =
+						want_sec * 1000 /
+						(st->settings.poll_interval_ms > 0
+							 ? st->settings.poll_interval_ms
+							 : 1000);
+				}
 				bool recheck_due = false;
-				if (st->settings.probe_recheck_sec > 0 &&
-				    st->probe_recheck_polls > 0) {
+				if (st->recheck_sec > 0 && st->probe_recheck_polls > 0) {
 					st->probe_recheck_polls--;
 					recheck_due = st->probe_recheck_polls == 0;
 				}
@@ -1170,7 +1205,7 @@ void ric_poll_exposure(ric_state_t *st)
 					if (recheck_due)
 						RSS_INFO("interval recheck after %ds of quiet "
 							 "night: IR off for an ambient probe",
-							 st->settings.probe_recheck_sec);
+							 st->recheck_sec);
 					else
 						RSS_INFO("%s %u dipped under %d%% of night "
 							 "baseline %u: IR off for an ambient "

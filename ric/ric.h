@@ -188,6 +188,9 @@ typedef struct {
 	int probe_recheck_sec; /* probe anyway after this long in night with no dip:
 				* IR wash can hide ambient light from every AE
 				* metric (default 0/off; probing disturbs video) */
+	int probe_blind_sec;   /* the same when the night baseline sits at the AE floor
+				* (nothing to dip under) and probe_recheck_sec is 0;
+				* 0 = never (default 300) */
 
 	/* Gain trigger thresholds (legacy, trigger=gain only) */
 	int night_threshold; /* gain above this → night */
@@ -295,6 +298,8 @@ typedef struct {
 	int probe_holdoff_polls; /* suppress probes while > 0 */
 	int probe_dip_run;	 /* consecutive dip polls before a probe fires */
 	int probe_recheck_polls; /* countdown to the next interval recheck */
+	int recheck_sec;	 /* interval in force: probe_recheck_sec, or the blind fallback */
+	bool baseline_blind;	 /* the dip threshold is at the AE floor (logged once) */
 
 	/* IR level ladder: the rung in use (index into ir_levels), and the
 	 * run of polls that found the scene still dark on it. */

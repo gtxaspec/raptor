@@ -1211,6 +1211,95 @@ def scenario_probe_recheck(stub, watch):
     ric.stop()
 
 
+def scenario_probe_blind(stub, watch):
+    """With the filter out, IR washes a lit scene down to the AE floor
+    (okcam QC5: gain 1x, ev 1, luma 72 at full room light): the night
+    baseline has nothing to dip under, and with probe_recheck_sec off
+    night never ended. A floor baseline earns an ambient probe every
+    probe_blind_sec; a baseline above the floor does not."""
+    conf = LUMA_CONF + "probe_blind_sec = 2\n"
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("problind", conf)
+    if not ric.wait_running():
+        result(False, "blind: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    # a baseline above the floor: no blind probe
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "blind: first night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=72, gain=1300, ev=370000)
+    time.sleep((3 + 3) * POLL_MS / 1000.0)
+    gm = watch.mark()
+    time.sleep(3.0)
+    result(last_value(watch.since(gm), IRLED) is None and "AE floor" not in ric.read_log(),
+           "blind: a baseline above the floor is not probed", str(watch.since(gm)))
+    ric.stop()
+
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("problind2", conf)
+    if not ric.wait_running():
+        result(False, "blind: ric restart", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "blind: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    # IR-washed floor: gain 1x, ev 1, steady
+    stub.set_scene(luma=72, gain=256, ev=1)
+    ok = wait_for(lambda: "night baseline at the AE floor" in ric.read_log(), 4)
+    result(ok, "blind: a floor baseline is logged", ric.read_log()[-300:])
+    gm = watch.mark()
+    ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "0", 5)
+    result(ok, "blind: the floor baseline is probed on probe_blind_sec",
+           str(watch.since(gm)))
+    stub.set_scene(luma=95, gain=256, ev=1)  # the room light is on
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 6)
+    result(ok, "blind: a lit probe completes into day", ric.read_log()[-300:])
+    ric.stop()
+
+
+def scenario_probe_raise_keeps_ev(stub, watch):
+    """okcam QC5, filter out: dark baseline gain 266 / ev 13; at lights-on
+    the gain jitters up at the AE floor (319) with the lit scene's ev 1.
+    The baseline raise used to copy that ev, leaving a dip threshold of 0
+    and night forever. It must keep the dark ev, so ev 1 dips and the
+    probe brings the day back."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("raiseev", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "raise-ev: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=3, gain=67584, ev=100000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "raise-ev: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=20, gain=266, ev=13)  # IR-lit, filter out
+    ok = wait_for(lambda: "night baseline: gain=266 ev=13" in ric.read_log(), 4)
+    result(ok, "raise-ev: dark baseline gain 266 ev 13", ric.read_log()[-300:])
+    gm = watch.mark()
+    stub.set_scene(luma=72, gain=319, ev=1)  # lights on: gain jitter, tiny ev
+    ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "0", 5)
+    result(ok, "raise-ev: the lit ev dips under the kept dark ev: probe",
+           ric.read_log()[-400:])
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 6)
+    result(ok, "raise-ev: the probe completes into day", ric.read_log()[-300:])
+    ric.stop()
+
+
 def scenario_recheck_rearm(stub, watch):
     """Shortening probe_recheck_sec at runtime must re-arm the running
     countdown: the bench sets a short interval mid-night to bound its
@@ -3807,6 +3896,8 @@ def main():
         scenario_probe_slow_ae,
         scenario_probe_restore_slow_ae,
         scenario_probe_recheck,
+        scenario_probe_blind,
+        scenario_probe_raise_keeps_ev,
         scenario_recheck_rearm,
         scenario_ctrl,
         scenario_ctrl_extras,
