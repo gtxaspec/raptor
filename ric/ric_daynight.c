@@ -16,6 +16,7 @@
 #include <raptor_hal.h>
 
 #include "ric.h"
+#include "ric_json.h"
 
 /* Backoff for day attempts after a failed verification, in polls
  * (seconds at the default 1s poll): first hold, then doubling. */
@@ -433,8 +434,12 @@ int ric_ircut_drive(ric_state_t *st, ric_mode_t pos)
 {
 	ric_config_t *c = &st->settings;
 
+	if (c->ircut_dev_wanted && ric_ircut_dev_probe(c))
+		RSS_INFO("IR-cut device appeared: %s", c->ircut_dev);
 	if (c->ircut_dev[0])
 		return ircut_dev_write(c->ircut_dev, pos);
+	if (c->ircut_dev_wanted)
+		return -1;
 	if (c->gpio_ircut < 0)
 		return -1;
 

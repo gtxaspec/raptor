@@ -22,4 +22,7 @@ void ric_json_gpio_load(ric_config_t *c, const char *path);
  */
 extern const char *const *ric_ircut_dev_paths;
 
+/* Look for the node now; true and c->ircut_dev set when one exists */
+bool ric_ircut_dev_probe(ric_config_t *c);
+
 #endif /* RIC_JSON_H */

@@ -62,16 +62,27 @@ static const char *const ircut_dev_default[] = {"/dev/tmi8152_ir_cut", "/dev/gc6
 const char *const *ric_ircut_dev_paths = ircut_dev_default;
 
 /* "ircut": 999: the motor driver's node, or a warning when none exists */
-static void ircut_dev_find(ric_config_t *c)
+bool ric_ircut_dev_probe(ric_config_t *c)
 {
 	for (int i = 0; ric_ircut_dev_paths[i]; i++) {
 		if (access(ric_ircut_dev_paths[i], W_OK) == 0) {
 			snprintf(c->ircut_dev, sizeof(c->ircut_dev), "%s", ric_ircut_dev_paths[i]);
-			return;
+			c->ircut_dev_wanted = false;
+			return true;
 		}
 	}
+	return false;
+}
+
+/* "ircut": 999: the motor driver's node; one its driver has not created yet
+ * is looked for again at each drive */
+static void ircut_dev_find(ric_config_t *c)
+{
+	if (ric_ircut_dev_probe(c))
+		return;
+	c->ircut_dev_wanted = true;
 	RSS_WARN("gpio.ircut is a motor-driver device (999), but no IR-cut node (%s%s) exists "
-		 "-- is its driver loaded? IR-cut switching stays off",
+		 "yet -- looked for again at each switch",
 		 ric_ircut_dev_paths[0] ? ric_ircut_dev_paths[0] : "none",
 		 ric_ircut_dev_paths[0] && ric_ircut_dev_paths[1] ? ", ..." : "");
 }

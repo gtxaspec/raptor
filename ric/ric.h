@@ -131,6 +131,9 @@ typedef struct {
 	 * "" = none. Takes precedence over gpio_ircut when set.
 	 */
 	char ircut_dev[64];
+	/* "ircut": 999 named a node that did not exist yet (its driver loads
+	 * after raptor): looked for again at every IR-cut drive */
+	bool ircut_dev_wanted;
 	/*
 	 * Inverted drive, single-pin forms only: a dual-pin ircut
 	 * expresses polarity by pin order (first = day, second = night)
@@ -221,7 +224,7 @@ typedef struct {
 /* A bank exists when it has something to drive: a pin or a PWM channel. */
 static inline bool ric_ircut_present(const ric_config_t *c)
 {
-	return c->ircut_dev[0] != '\0' || c->gpio_ircut >= 0;
+	return c->ircut_dev[0] != '\0' || c->ircut_dev_wanted || c->gpio_ircut >= 0;
 }
 
 static inline bool ric_irled_present(const ric_config_t *c, bool bank940)

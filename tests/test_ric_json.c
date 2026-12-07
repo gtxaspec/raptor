@@ -243,6 +243,16 @@ TEST ric_json_ircut_dev_missing(void)
 	ric_json_gpio_load(&c, FIXTURE);
 	ASSERT_EQ(-1, c.gpio_ircut);
 	ASSERT_STR_EQ("", c.ircut_dev);
+	/* the driver loads after raptor: the node is looked for again */
+	ASSERT(c.ircut_dev_wanted);
+	ASSERT_FALSE(ric_ircut_dev_probe(&c));
+	FILE *f = fopen(NODE_B, "w");
+	ASSERT(f != NULL);
+	fclose(f);
+	ASSERT(ric_ircut_dev_probe(&c));
+	ASSERT_STR_EQ(NODE_B, c.ircut_dev);
+	ASSERT_FALSE(c.ircut_dev_wanted);
+	unlink(NODE_B);
 	unlink(FIXTURE);
 	ric_ircut_dev_paths = saved;
 	PASS();
@@ -264,6 +274,7 @@ TEST ric_json_ircut_dev_config_wins(void)
 	ric_json_gpio_load(&c, FIXTURE);
 	ASSERT_EQ(57, c.gpio_ircut);
 	ASSERT_STR_EQ("", c.ircut_dev);
+	ASSERT_FALSE(c.ircut_dev_wanted);
 
 	c = fresh_config();
 	snprintf(c.ircut_dev, sizeof(c.ircut_dev), "/dev/configured");
