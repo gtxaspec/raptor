@@ -463,6 +463,12 @@ static void setup(void)
 
 static void teardown(void)
 {
+	/* a command that restarts IVS starts its (stub) thread; rvd joins it
+	 * at shutdown, so the test has to as well */
+	if (st.ivs_tid) {
+		pthread_join(st.ivs_tid, NULL);
+		st.ivs_tid = 0;
+	}
 	rss_config_free(test_cfg);
 	rss_hal_destroy(test_hal);
 	pthread_mutex_destroy(&st.osd_lock);
