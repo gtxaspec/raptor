@@ -1162,9 +1162,7 @@ static void *ao_playback_thread(void *arg)
 
 		/* Start after the newest frame: a ring that is attached late holds a
 		 * frame that was already played, or the last of a finished one, and
-		 * reading it from 0 parks on that newest frame and plays it again --
-		 * on every reattach after the idle close below, which is twice a
-		 * second for as long as the ring is left as it is. */
+		 * reading it from 0 parks on that newest frame and plays it again. */
 		uint64_t last_write_seq = atomic_load(&hdr->write_seq);
 		uint64_t read_seq = last_write_seq + 1;
 		int idle_count = 0;
@@ -1194,11 +1192,18 @@ static void *ao_playback_thread(void *arg)
 						idle_count = 0;
 					last_write_seq = ws;
 
-					/* ~500ms idle (10 × 50ms) — close and wait for fresh ring
-					 */
+					/* ~500ms idle (10 × 50ms): let go of the ring only when
+					 * it is stale (its file was unlinked or replaced), to
+					 * wait for a fresh one. A ring that is merely quiet stays
+					 * attached: the producer's next frame is played at once,
+					 * and closing and reopening it every half second played
+					 * its last frame again each time. */
 					if (idle_count >= 10) {
-						RSS_DEBUG("speaker idle, closing ring");
-						break;
+						if (rss_ring_stale(ring)) {
+							RSS_DEBUG("speaker idle, closing ring");
+							break;
+						}
+						idle_count = 0;
 					}
 					continue;
 				}
