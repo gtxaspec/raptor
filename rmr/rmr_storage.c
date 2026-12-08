@@ -2,7 +2,9 @@
  * rmr_storage.c -- Recording file rotation and storage management
  *
  * Directory layout: {base_path}/YYYY-MM-DD/[HH/]HH-MM-SS.mp4 (hour level with hour_dirs)
- * One directory per day. Cleanup deletes the oldest segments first.
+ * One directory per day. Cleanup deletes the oldest segments first, and
+ * only names rmr gives its files: other files and folders under base_path
+ * are never counted or deleted.
  */
 
 #include "rmr_storage.h"
@@ -613,7 +615,7 @@ static void free_names(char **names, int count)
 	free(names);
 }
 
-static bool is_mp4(const char *n);
+static bool is_rec_mp4(const char *n);
 
 static bool is_hour_dir(const char *n)
 {
@@ -706,22 +708,49 @@ static int64_t dir_mp4_size(const char *dir_path)
 	int64_t total = 0;
 	for (int i = 0; f && i < n; i++) {
 		struct stat st;
-		if (is_mp4(DF_NAME(&f[i])) && stat(f[i].path, &st) == 0)
+		if (is_rec_mp4(DF_NAME(&f[i])) && stat(f[i].path, &st) == 0)
 			total += st.st_size;
 	}
 	free(f);
 	return total;
 }
 
-static bool is_day_dir(const char *n)
+static bool all_digits(const char *s, int n)
 {
-	return strlen(n) == 10 && n[4] == '-' && n[7] == '-';
+	for (int i = 0; i < n; i++)
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+	return true;
 }
 
-static bool is_mp4(const char *n)
+/* YYYY-MM-DD, as rmr_storage_open_file() names a day */
+static bool is_day_dir(const char *n)
 {
-	size_t len = strlen(n);
-	return len >= 4 && strcmp(n + len - 4, ".mp4") == 0;
+	return strlen(n) == 10 && all_digits(n, 4) && n[4] == '-' && all_digits(n + 5, 2) &&
+	       n[7] == '-' && all_digits(n + 8, 2);
+}
+
+/* HH-MM-SS[_tag][.N].mp4, as rmr_storage_open_file() names a recording.
+ * A base_path shared with other folders, or set to a card's root, holds
+ * files that were never ours: those are neither counted nor deleted. */
+static bool is_rec_mp4(const char *n)
+{
+	if (strlen(n) < 8 || !all_digits(n, 2) || n[2] != '-' || !all_digits(n + 3, 2) ||
+	    n[5] != '-' || !all_digits(n + 6, 2))
+		return false;
+	const char *p = n + 8;
+	if (*p == '_') {
+		/* a tag is what rmr_streams.c takes: letters, digits, '_', '-' */
+		const char *tag = ++p;
+		while ((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') ||
+		       (*p >= 'a' && *p <= 'z') || *p == '_' || *p == '-')
+			p++;
+		if (p == tag)
+			return false;
+	}
+	if (p[0] == '.' && p[1] >= '1' && p[1] <= '9' && p[2] == '.')
+		p += 2;
+	return strcmp(p, ".mp4") == 0;
 }
 
 /* Moves a recording into the locked tree, keeping its YYYY-MM-DD[/HH]/name
@@ -1037,7 +1066,7 @@ static int enforce_limit_locked(rmr_storage_t *st)
 			gr->day = i;
 			gr->n = 0;
 			for (int k = j; k < g && gr->n < 4; k++)
-				if (is_mp4(DF_NAME(&files[k])))
+				if (is_rec_mp4(DF_NAME(&files[k])))
 					gr->paths[gr->n++] = strdup(files[k].path);
 			if (gr->n) {
 				if (later)
