@@ -1856,7 +1856,7 @@ int main(int argc, char **argv)
 		    rss_config_get_int(dctx.cfg, "timelapse", "file_frames", 0));
 	st.audio_enabled = rss_config_get_bool(dctx.cfg, "recording", "audio", true);
 	st.sei_timecode = rss_config_get_bool(dctx.cfg, "recording", "sei_timecode", true);
-	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 0);
+	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 10000);
 	st.direct_io = rss_config_get_bool(dctx.cfg, "recording", "direct_io", false);
 	tracks_init(&st);
 	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);

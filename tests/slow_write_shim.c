@@ -3,11 +3,15 @@
  *
  * Writes to regular files go at SLOW_WRITE_KBPS (KB/s, shared by every
  * thread of the process), and fdatasync/fsync take SLOW_SYNC_MS, so rmr
- * meets the storage an SD card is. Other fds (sockets, pipes, rings,
- * stdout/stderr) are untouched; unset variables leave that part alone.
+ * meets the storage an SD card is. Once the file SYNC_FAIL_FLAG names
+ * exists, fdatasync/fsync of a regular file fail with EIO while writes
+ * still succeed: a card pulled under the page cache. Other fds (sockets,
+ * pipes, rings, stdout/stderr) are untouched; unset variables leave that
+ * part alone.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -105,12 +109,25 @@ static void sync_pause(void)
 		usleep((useconds_t)ms * 1000);
 }
 
+static int sync_fails(int fd)
+{
+	const char *flag = getenv("SYNC_FAIL_FLAG");
+	struct stat st;
+	if (!flag || fd <= 2 || access(flag, F_OK) != 0 || fstat(fd, &st) != 0 ||
+	    !S_ISREG(st.st_mode))
+		return 0;
+	errno = EIO;
+	return 1;
+}
+
 int fdatasync(int fd)
 {
 	static int (*real)(int);
 	if (!real)
 		real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
 	sync_pause();
+	if (sync_fails(fd))
+		return -1;
 	return real(fd);
 }
 
@@ -120,5 +137,7 @@ int fsync(int fd)
 	if (!real)
 		real = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
 	sync_pause();
+	if (sync_fails(fd))
+		return -1;
 	return real(fd);
 }
