@@ -421,6 +421,47 @@ TEST storage_enforce_min_free_oldest_first(void)
 	PASS();
 }
 
+TEST storage_enforce_touches_only_our_names(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	/* a floor no medium can give: everything of ours goes, nothing else */
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 1 << 30};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "10-00-00.mp4", mb);
+	make_file(dir, "2026-11-22", "10-00-00_R.mp4", mb);
+	make_file(dir, "2026-11-22", "10-01-00.1.mp4", mb);
+	/* a tag rmr_streams_parse() gives a third track when "s1" is taken */
+	make_file(dir, "2026-11-22", "10-01-00_s1_sub.mp4", mb);
+	make_file(dir, "2026-11-22", "holiday.mp4", mb);      /* not a name of ours */
+	make_file(dir, "2026-11-22", "10-02-00 (1).mp4", mb); /* nor this */
+	make_file(dir, "2026-11-22", "10-00-00.jpg", 40000);  /* nor this, beside a clip */
+	make_file(dir, "Movies-2026", "10-00-00.mp4", mb);    /* not a day folder */
+	make_file(dir, "2026-1x-22", "10-00-00.mp4", mb);     /* nor this */
+
+	ASSERT_EQ(4, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-00-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-00-00_R.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-01-00.1.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-01-00_s1_sub.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "holiday.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "10-02-00 (1).mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "10-00-00.jpg"));
+	ASSERT(file_exists(dir, "Movies-2026", "10-00-00.mp4"));
+	ASSERT(file_exists(dir, "2026-1x-22", "10-00-00.mp4"));
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	rm_day(dir, "2026-11-22");
+	rm_day(dir, "Movies-2026");
+	rm_day(dir, "2026-1x-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
 TEST storage_auto_root_without_card(void)
 {
 	/* no card partition under /mnt here: the old default, plus subdir */
@@ -1183,4 +1224,5 @@ SUITE(storage_suite)
 	RUN_TEST(storage_auto_root_small_fallback_stands_by);
 	RUN_TEST(storage_auto_root_small_not_created);
 	RUN_TEST(storage_auto_root_no_card_no_small_warning);
+	RUN_TEST(storage_enforce_touches_only_our_names);
 }
