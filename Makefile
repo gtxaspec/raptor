@@ -6,7 +6,8 @@
 #   make clean
 #
 # Required:
-#   PLATFORM       - Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, A1, NA51055
+#   PLATFORM       - Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, A1, NA51055,
+#                    INFINITY6C
 #   CROSS_COMPILE  - Cross-compiler prefix
 
 ifeq ($(filter clean distclean build,$(MAKECMDGOALS)),)
@@ -177,6 +178,9 @@ endif
 # System libs for HAL-linked daemons
 ifeq ($(PLATFORM),NA51055)
 LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lvendor_isp -lhdal -lpthread -lrt -lm -ldl -latomic
+else ifeq ($(PLATFORM),INFINITY6C)
+# SigmaStar: the HAL reaches the MI libraries through dlopen; no vendor library is linked.
+LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lpthread -lrt -lm -ldl -latomic
 else
 # Shim must come BEFORE Ingenic SDK libs — symbols must be resolved first.
 LDFLAGS_HAL := $(LDFLAGS_SYSROOT) $(SHIM_LIB) -limp -lalog -lpthread -lrt -lm -ldl -latomic
