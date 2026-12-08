@@ -563,6 +563,39 @@ else
 	fail "slow write shim did not build"
 fi
 
+echo "--- a card gone under the page cache: noticed by the default periodic sync ---"
+# After a card is pulled, write() still succeeds into the page cache; only a
+# sync reports the loss. With no sync_interval_ms in the config, a failing
+# sync must end the segment within the default interval (10 s), not when
+# the segment closes (here 300 s) or the filesystem driver gives up.
+SHIM="$OUT/slow_write_shim.so"
+if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthread; then
+	ASAN_RT="$(ldd "$OUT/rmr" 2> /dev/null | awk '/libasan|libtsan/{print $3; exit}')"
+	mkdir -p "$WORK/gone"
+	base_conf "$WORK/gone" | sed 's/^segment_seconds = .*/segment_seconds = 300/' > "$WORK/gone.conf"
+	printf 'mode = continuous\nstream = 0\n\n[log]\nlevel = debug\n' >> "$WORK/gone.conf"
+	LD_PRELOAD="$ASAN_RT $SHIM" SYNC_FAIL_FLAG="$WORK/card-gone" start rmr-gone "$OUT/rmr" -c "$WORK/gone.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 10 "len(d['tracks']) == 1 and d['tracks'][0]['frames'] > 0" || fail "card-gone rmr not recording: $(status)"
+	sleep 2
+	touch "$WORK/card-gone"
+	T0=$(date +%s)
+	for _ in $(seq 75); do
+		grep -q "recording write failed" "$WORK/rmr-gone.log" && break
+		sleep 0.2
+	done
+	if grep -q "recording write failed" "$WORK/rmr-gone.log"; then
+		pass "a failing card ends the segment within the default sync interval ($(($(date +%s) - T0)) s)"
+	else
+		fail "no write failure logged 15 s after the card failed"
+	fi
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+	rm -f "$WORK/card-gone"
+else
+	fail "slow write shim did not build"
+fi
+
 echo "--- rear stream info published after rmr attached ---"
 kill "$FAKE_PID" "$RCD_PID" 2> /dev/null
 wait "$FAKE_PID" "$RCD_PID" 2> /dev/null
