@@ -1199,6 +1199,37 @@ TEST get_wb_returns_current_state(void)
 	PASS();
 }
 
+/* A HAL without white balance: get-wb says so instead of "ok" with zeros */
+TEST get_wb_without_a_hal_op_is_not_supported(void)
+{
+	setup();
+	ops.isp_get_wb = NULL;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "\"status\":\"error\"") != NULL);
+	ASSERT(strstr(resp, "not supported") != NULL);
+	ASSERT(strstr(resp, "\"r_gain\"") == NULL);
+	teardown();
+	PASS();
+}
+
+static int fail_isp_get_wb(void *ctx, rss_wb_config_t *wb)
+{
+	(void)ctx;
+	(void)wb;
+	return -1;
+}
+
+/* A HAL whose read fails: an error, not a made-up state */
+TEST get_wb_hal_failure_is_an_error(void)
+{
+	setup();
+	ops.isp_get_wb = fail_isp_get_wb;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "get-wb failed") != NULL);
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  ISP set→get roundtrip through ctrl handler
  * ══════════════════════════════════════════════════════════════════ */
@@ -1566,6 +1597,8 @@ SUITE(ctrl_suite)
 	RUN_TEST(get_rgb_coefft_answers_notsup_without_the_op);
 	RUN_TEST(get_rgb_coefft_reports_the_coefficients);
 	RUN_TEST(get_wb_returns_current_state);
+	RUN_TEST(get_wb_without_a_hal_op_is_not_supported);
+	RUN_TEST(get_wb_hal_failure_is_an_error);
 
 	/* osd-show intent */
 	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);

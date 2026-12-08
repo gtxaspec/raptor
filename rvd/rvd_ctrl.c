@@ -1198,9 +1198,15 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_json(resp, resp_size, r);
 	}
 
+	/* A HAL without white balance answers NOTSUP; reporting "ok" with zero
+	 * gains would tell a client the camera runs auto WB it can adjust. */
 	if (strcmp(cmd, "get-wb") == 0) {
 		rss_wb_config_t wb = {0};
-		RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
+		int ret = RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
+		if (ret == RSS_ERR_NOTSUP)
+			return rss_ctrl_resp_error(resp, resp_size, "not supported");
+		if (ret != 0)
+			return rss_ctrl_resp_error(resp, resp_size, "get-wb failed");
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
 		cJSON_AddStringToObject(r, "mode", wb_mode_str(wb.mode));
