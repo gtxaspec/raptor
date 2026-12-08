@@ -28,9 +28,9 @@ bool ric_ev_luma_luma_matches(uint32_t ev, bool have_luma, uint32_t luma, uint32
 {
 	if (ev_floor == 0)
 		return false;
-	if (luma_limit < 0)
+	if (luma_limit == -1)
 		return ev > ev_floor;
-	return have_luma && ev >= ev_floor && luma <= (uint32_t)luma_limit;
+	return luma_limit >= 0 && have_luma && ev >= ev_floor && luma <= (uint32_t)luma_limit;
 }
 
 static bool ev_between(uint32_t ev, uint32_t reference, double low, double high)

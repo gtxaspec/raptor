@@ -218,8 +218,12 @@ static void load_config(ric_state_t *st)
 	for (size_t i = 0; i < sizeof(ev_luma_settings) / sizeof(ev_luma_settings[0]); ++i) {
 		const char *key = ev_luma_settings[i].key;
 		int *setting = ev_luma_value(&c->ev_luma, i);
-		*setting = cfg_clamp(key, rss_config_get_int(cfg, "ircut", key, *setting),
-				     ev_luma_settings[i].min, ev_luma_settings[i].max);
+		int value = rss_config_get_int(cfg, "ircut", key, *setting);
+		if (setting == &c->ev_luma.max_luma && value < -1) {
+			RSS_WARN("%s=%d is invalid, using %d", key, value, *setting);
+			continue;
+		}
+		*setting = cfg_clamp(key, value, ev_luma_settings[i].min, ev_luma_settings[i].max);
 	}
 
 	int default_poll = (c->trigger == RIC_TRIGGER_PHOTO) ? 100 : 1000;

@@ -38,6 +38,11 @@ TEST ev_luma_luma_gate(void)
 	ASSERT(ric_ev_luma_luma_matches(731000, true, 27, 731000, 27));
 	ASSERT(ric_ev_luma_luma_matches(731081, true, 26, 731000, 27));
 	ASSERT(!ric_ev_luma_luma_matches(731081, true, 28, 731000, 27));
+
+	ASSERT(!ric_ev_luma_luma_matches(1279999, false, 0, 1280000, -1));
+	ASSERT(!ric_ev_luma_luma_matches(1280000, false, 0, 1280000, -1));
+	ASSERT(ric_ev_luma_luma_matches(1280001, false, 0, 1280000, -1));
+	ASSERT(!ric_ev_luma_luma_matches(1280001, true, 0, 1280000, -2));
 	PASS();
 }
 
