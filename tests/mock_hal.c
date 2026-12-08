@@ -596,7 +596,7 @@ static int mock_get_exposure(void *ctx, rss_exposure_t *exp)
 	return RSS_OK;
 }
 
-static int mock_isp_get_u8(void *ctx, uint8_t *val)
+static int mock_isp_get_u8(void *ctx, int *val)
 {
 	(void)ctx;
 	*val = 128;
