@@ -12,6 +12,9 @@
 #include <rss_ipc.h>
 #include <rss_common.h>
 
+/* rad's AO rate when rad does not answer (its own default) */
+#define RAC_AO_RATE_DEFAULT 16000
+
 /* Ring codec IDs (RTP payload types, matches RAD_CODEC_* in rad.h) */
 #define RAC_CODEC_PCMU 0
 #define RAC_CODEC_PCMA 8

@@ -155,6 +155,66 @@ else
     bad "duration report missing (see $WORK/rac.log)"
 fi
 
+# rad plays the speaker ring as-is at its AO rate (16 kHz without rad),
+# so raw PCM at any -r must arrive resampled. 24 kHz used to be published
+# untouched and played as silence while rac reported success.
+play_leg() {
+    rate="$1"
+    python3 -c "
+import math, struct, sys
+r = $rate
+sys.stdout.buffer.write(b''.join(struct.pack('<h', int(11000 * math.sin(2 * math.pi * 1000 * i / r))) for i in range(r)))
+" >"$WORK/in_$rate.raw"
+    "$OUT/rac" play -r "$rate" - <"$WORK/in_$rate.raw" >"$WORK/play_$rate.log" 2>&1 &
+    pid=$!
+    i=0
+    while [ ! -e /dev/shm/rss_ring_speaker ] && [ $i -lt 100 ]; do
+        i=$((i + 1))
+        sleep 0.01
+    done
+    timeout 15 "$OUT/ringdump" speaker -d -n 50 >"$WORK/out_$rate.raw" 2>/dev/null || true
+    if wait $pid; then
+        ok "play -r $rate exited 0"
+    else
+        bad "play -r $rate exited nonzero (see $WORK/play_$rate.log)"
+    fi
+    if python3 - "$WORK/out_$rate.raw" "$WORK/in_$rate.raw" "$rate" <<'PYEOF'
+import struct, sys
+out = open(sys.argv[1], "rb").read()
+src = open(sys.argv[2], "rb").read()
+rate = int(sys.argv[3])
+s = struct.unpack("<%dh" % (len(out) // 2), out)
+n = len(s)
+fails = []
+# 1 s of input is 1 s at the 16 kHz speaker rate, whatever the input rate
+if not 15900 <= n <= 16100:
+    fails.append("%d samples at the speaker rate, want ~16000" % n)
+zc = sum(1 for a, b in zip(s, s[1:]) if (a < 0) != (b < 0))
+if not 1960 <= zc <= 2040:
+    fails.append("%d zero crossings, want ~2000 (1 kHz)" % zc)
+peak = max(abs(v) for v in s) if s else 0
+if peak < 9000:
+    fails.append("peak %d: silence or attenuation" % peak)
+if rate == 16000 and out != src:
+    fails.append("16 kHz input not passed through byte-exact")
+for f in fails:
+    print("  FAIL  play -r %d: %s" % (rate, f))
+if not fails:
+    print("  ok    play -r %d: %d samples, %d crossings, peak %d" % (rate, n, zc, peak))
+sys.exit(1 if fails else 0)
+PYEOF
+    then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+echo "=== rac play: raw PCM resampled to the speaker rate ==="
+play_leg 24000
+play_leg 8000
+play_leg 16000
+
 rm -rf "$WORK"
 echo "rac suite: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -68,7 +68,8 @@ static void usage(void)
 			"    -d <seconds>              Duration limit\n"
 			"    -r <rate>                 Expected sample rate (info only)\n"
 			"  play [options] <file|->     Play audio to speaker\n"
-			"    -r <rate>                 Sample rate (default: 16000)\n"
+			"    -r <rate>                 Raw PCM input rate (default: 16000); every\n"
+			"                              format is resampled to the speaker rate\n"
 			"    Supported formats: PCM16 LE"
 #ifdef RAPTOR_MP3
 			", MP3"
@@ -83,7 +84,7 @@ static void usage(void)
 			"  beep [options]              Play a sine beep to the speaker (no file)\n"
 			"    -f <hz>                   Frequency (default: 1000)\n"
 			"    -d <ms>                   Duration (default: 200)\n"
-			"    -r <rate>                 Sample rate (default: 16000)\n"
+			"    -r <rate>                 Generation rate (default: 16000)\n"
 			"  status                      Show audio daemon status\n"
 			"  ao-volume <val>             Set speaker volume\n"
 			"  ao-gain <val>               Set speaker gain\n");
