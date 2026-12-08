@@ -18,6 +18,7 @@
 #include "rvd.h"
 #include "rvd_ring_size.h"
 #include "rvd_osd_pool.h"
+#include "rvd_image.h"
 
 #define RVD_PAGE_SIZE 4096u
 
@@ -232,6 +233,60 @@ static void load_stream_config(rss_config_t *cfg, const char *section, rvd_strea
 
 /* ── ISP tuning defaults from [image], shared by every backend whose
  * table carries the isp ops (the v4l2 backend inherits them). ── */
+
+/* The HAL's caps for an [image] knob, or NULL where it publishes none. */
+static const rss_isp_knob_t *img_caps(rvd_state_t *st, const char *key, rss_isp_knob_t *caps)
+{
+	if (!st->ops->isp_get_knob_caps ||
+	    st->ops->isp_get_knob_caps(st->hal_ctx, key, caps) != RSS_OK)
+		return NULL;
+	return caps;
+}
+
+/* Say so when the HAL refuses a start-up value, out of range for this
+ * camera's units most often; get-isp's caps give the range. */
+static void img_refused(const char *key, int v, int ret)
+{
+	if (ret == RSS_OK || ret == RSS_ERR_NOTSUP)
+		return;
+	if (v == RSS_ISP_AUTO)
+		RSS_WARN("[image] %s = auto: refused by the HAL (%d)", key, ret);
+	else
+		RSS_WARN("[image] %s = %d: refused by the HAL (%d); get-isp caps has its range",
+			 key, v, ret);
+}
+
+/*
+ * What an [image] knob starts at: the config's number or "auto", else the
+ * rule in rvd_image.h. RVD_IMAGE_SET with *out, or a reason to leave it.
+ */
+static rvd_image_action_t img_start(rvd_state_t *st, const char *key, int legacy, int *out)
+{
+	rss_isp_knob_t caps;
+	const rss_isp_knob_t *cp = img_caps(st, key, &caps);
+	int val = 0;
+	bool named = rvd_image_parse(rss_config_get_str(st->cfg, "image", key, NULL), &val);
+	rvd_image_action_t a = rvd_image_start_value(named, val, cp, legacy, out);
+
+	if (a == RVD_IMAGE_LEAVE)
+		RSS_DEBUG("  %s: left to the tuning", key);
+	else if (a == RVD_IMAGE_NO_AUTO)
+		RSS_WARN("[image] %s = auto: this camera's %s has no auto mode; left as it is", key,
+			 key);
+	else if (*out == RSS_ISP_AUTO)
+		RSS_DEBUG("  %s=auto", key);
+	else
+		RSS_DEBUG("  %s=%d", key, *out);
+	return a;
+}
+
+#define IMG_KNOB(key, legacy, op)                                                                  \
+	do {                                                                                       \
+		int v_;                                                                            \
+		if (img_start(st, key, legacy, &v_) == RVD_IMAGE_SET)                              \
+			img_refused(key, v_, RSS_HAL_CALL(st->ops, op, st->hal_ctx, v_));          \
+	} while (0)
+
 static void rvd_apply_image_defaults(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
@@ -239,41 +294,46 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	int ret;
 
 	const char *img = "image";
-	int brightness = rss_config_get_int(cfg, img, "brightness", 128);
-	int contrast = rss_config_get_int(cfg, img, "contrast", 128);
-	int saturation = rss_config_get_int(cfg, img, "saturation", 128);
-	int sharpness = rss_config_get_int(cfg, img, "sharpness", 128);
-	int sinter = rss_config_get_int(cfg, img, "sinter", 128);
-	int temper = rss_config_get_int(cfg, img, "temper", 128);
-	int hue = rss_config_get_int(cfg, img, "hue", 128);
-	int ae_comp = rss_config_get_int(cfg, img, "ae_comp", 128);
 	int max_again = rss_config_get_int(cfg, img, "max_again", 160);
 	int max_dgain = rss_config_get_int(cfg, img, "max_dgain", 80);
-	int dpc = rss_config_get_int(cfg, img, "dpc_strength", 128);
-	int drc = rss_config_get_int(cfg, img, "drc_strength", 128);
-	int highlight = rss_config_get_int(cfg, img, "highlight_depress", 0);
-	int backlight = rss_config_get_int(cfg, img, "backlight_comp", 0);
-	uint8_t defog = (uint8_t)rss_config_get_int(cfg, img, "defog_strength", 128);
 	int wdr = rss_config_get_int(cfg, img, "wdr", -1);
 	int hflip = rss_config_get_int(cfg, img, "hflip", 0);
 	int vflip = rss_config_get_int(cfg, img, "vflip", 0);
 	int antiflicker = rss_config_get_int(cfg, multi ? "sensor0" : "sensor", "antiflicker", 2);
 
-	RSS_HAL_CALL(st->ops, isp_set_brightness, st->hal_ctx, brightness);
-	RSS_HAL_CALL(st->ops, isp_set_contrast, st->hal_ctx, contrast);
-	RSS_HAL_CALL(st->ops, isp_set_saturation, st->hal_ctx, saturation);
-	RSS_HAL_CALL(st->ops, isp_set_sharpness, st->hal_ctx, sharpness);
-	RSS_HAL_CALL(st->ops, isp_set_sinter_strength, st->hal_ctx, sinter);
-	RSS_HAL_CALL(st->ops, isp_set_temper_strength, st->hal_ctx, temper);
-	RSS_HAL_CALL(st->ops, isp_set_hue, st->hal_ctx, hue);
-	RSS_HAL_CALL(st->ops, isp_set_ae_comp, st->hal_ctx, ae_comp);
+	RSS_DEBUG("isp tuning:");
+	IMG_KNOB("brightness", 128, isp_set_brightness);
+	IMG_KNOB("contrast", 128, isp_set_contrast);
+	IMG_KNOB("saturation", 128, isp_set_saturation);
+	IMG_KNOB("sharpness", 128, isp_set_sharpness);
+	IMG_KNOB("sinter", 128, isp_set_sinter_strength);
+	IMG_KNOB("temper", 128, isp_set_temper_strength);
+	IMG_KNOB("hue", 128, isp_set_hue);
+	IMG_KNOB("ae_comp", 128, isp_set_ae_comp);
 	RSS_HAL_CALL(st->ops, isp_set_max_again, st->hal_ctx, max_again);
 	RSS_HAL_CALL(st->ops, isp_set_max_dgain, st->hal_ctx, max_dgain);
-	RSS_HAL_CALL(st->ops, isp_set_dpc_strength, st->hal_ctx, dpc);
-	RSS_HAL_CALL(st->ops, isp_set_drc_strength, st->hal_ctx, drc);
-	RSS_HAL_CALL(st->ops, isp_set_highlight_depress, st->hal_ctx, highlight);
-	RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
-	RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx, &defog);
+	IMG_KNOB("dpc_strength", 128, isp_set_dpc_strength);
+	IMG_KNOB("drc_strength", 128, isp_set_drc_strength);
+	IMG_KNOB("highlight_depress", 0, isp_set_highlight_depress);
+	IMG_KNOB("backlight_comp", 0, isp_set_backlight_comp);
+	{
+		/* A number goes through the byte-wide _adv op, as it always has; auto,
+		 * or a knob the tuning can take back, needs the int setter. */
+		rss_isp_knob_t caps;
+		const rss_isp_knob_t *cp = img_caps(st, "defog_strength", &caps);
+		int v;
+		if (img_start(st, "defog_strength", 128, &v) == RVD_IMAGE_SET) {
+			if (v == RSS_ISP_AUTO || (cp && cp->has_auto)) {
+				img_refused("defog_strength", v,
+					    RSS_HAL_CALL(st->ops, isp_set_defog_strength,
+							 st->hal_ctx, v));
+			} else {
+				uint8_t defog = (uint8_t)v;
+				RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx,
+					     &defog);
+			}
+		}
+	}
 	/* unset leaves the sensor tuning's own WDR setting */
 	if (wdr >= 0)
 		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
@@ -284,15 +344,12 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
 	RSS_HAL_CALL(st->ops, isp_set_vflip, st->hal_ctx, vflip);
 
-	RSS_DEBUG("isp tuning: brightness=%d contrast=%d saturation=%d "
-		  "sharpness=%d",
-		  brightness, contrast, saturation, sharpness);
-	RSS_DEBUG("  sinter=%d temper=%d hue=%d ae_comp=%d", sinter, temper, hue, ae_comp);
-	RSS_DEBUG("  max_again=%d max_dgain=%d dpc=%d drc=%d", max_again, max_dgain, dpc, drc);
-	RSS_DEBUG("  highlight=%d backlight=%d defog=%d wdr=%d", highlight, backlight, defog, wdr);
+	RSS_DEBUG("  max_again=%d max_dgain=%d wdr=%d", max_again, max_dgain, wdr);
 	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d bypass=%d", hflip, vflip, antiflicker,
 		  ret == RSS_OK);
 }
+
+#undef IMG_KNOB
 
 /* T32 loses a flip set before the channels run (get-isp reads 0/0), so the
  * configured one is applied again once they do. Single sensor: the
