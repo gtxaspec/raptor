@@ -27,6 +27,7 @@ measured at drain time. That is reliable for the 100 ms pulses asserted
 here, but a future ~10 ms pulse can drain as one batch -- assert event
 counts and final state for those, not width.
 """
+import fcntl
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 
@@ -302,6 +304,28 @@ class StubRvd:
 IN_CLOSE_WRITE = 0x00000008
 
 
+def inotify_pending(fd):
+    """Bytes of inotify events queued on fd and not read yet."""
+    buf = bytearray(4)
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    return struct.unpack("i", buf)[0]
+
+
+def drained_mark(fd, lock, events, timeout=1.0):
+    """len(events) once the reader thread has taken every event queued
+    on fd. A write closed before the call has queued its IN_CLOSE_WRITE
+    already (ric writes before it answers a command), so it must count
+    before the mark, not after it. The reader holds lock from its read
+    to its last append, so an empty queue under lock means none is in
+    flight."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with lock:
+            if inotify_pending(fd) == 0 or time.monotonic() > deadline:
+                return len(events)
+        time.sleep(0.002)
+
+
 class GpioWatch:
     def __init__(self):
         import ctypes
@@ -324,28 +348,27 @@ class GpioWatch:
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if not r:
                 continue
-            data = os.read(self.fd, 4096)
-            t = time.monotonic()
-            off = 0
-            while off < len(data):
-                wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
-                name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
-                off += 16 + nlen
-                pin = self.wd_pin.get(wd)
-                if pin is None or not name:
-                    continue
-                try:
-                    content = open(
-                        "%s/gpio%d/%s" % (GPIO_ROOT, pin, name)
-                    ).read().strip()
-                except OSError:
-                    content = "?"
-                with self.lock:
+            with self.lock:
+                data = os.read(self.fd, 4096)
+                t = time.monotonic()
+                off = 0
+                while off < len(data):
+                    wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
+                    name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
+                    off += 16 + nlen
+                    pin = self.wd_pin.get(wd)
+                    if pin is None or not name:
+                        continue
+                    try:
+                        content = open(
+                            "%s/gpio%d/%s" % (GPIO_ROOT, pin, name)
+                        ).read().strip()
+                    except OSError:
+                        content = "?"
                     self.events.append((t, pin, name, content))
 
     def mark(self):
-        with self.lock:
-            return len(self.events)
+        return drained_mark(self.fd, self.lock, self.events)
 
     def since(self, mark, fname="value"):
         with self.lock:
@@ -380,26 +403,27 @@ class PwmWatch:
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if not r:
                 continue
-            data = os.read(self.fd, 4096)
-            t = time.monotonic()
-            off = 0
-            while off < len(data):
-                wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
-                name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
-                off += 16 + nlen
-                if wd not in self.wd_dir or not name:
-                    continue
-                d, ch = self.wd_dir[wd]
-                try:
-                    content = open("%s/%s" % (d, name)).read().split("\n")[0].strip()
-                except OSError:
-                    content = "?"
-                with self.lock:
+            with self.lock:
+                data = os.read(self.fd, 4096)
+                t = time.monotonic()
+                off = 0
+                while off < len(data):
+                    wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
+                    name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
+                    off += 16 + nlen
+                    if wd not in self.wd_dir or not name:
+                        continue
+                    d, ch = self.wd_dir[wd]
+                    try:
+                        content = (
+                            open("%s/%s" % (d, name)).read().split("\n")[0].strip()
+                        )
+                    except OSError:
+                        content = "?"
                     self.events.append((t, ch, name, content))
 
     def mark(self):
-        with self.lock:
-            return len(self.events)
+        return drained_mark(self.fd, self.lock, self.events)
 
     def since(self, mark):
         with self.lock:
