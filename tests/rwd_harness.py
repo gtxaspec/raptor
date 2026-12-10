@@ -379,6 +379,15 @@ def answer_tag_ok(key, offer_id, sdp):
     return hmac.compare_digest(m.group(1), auth_tag(key, "answer", offer_id, rest))
 
 
+def wt_effective_key(cfg):
+    """rwd's share key for a configured one: 4 characters XOR-folded from it, '_', the key"""
+    fold = [0x5a, 0xa5, 0x3c, 0xc3]
+    for i, c in enumerate(cfg.encode()):
+        fold[i & 3] ^= c
+    cs = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(cs[f % 36] for f in fold) + "_" + cfg
+
+
 def wt_extra(tls_verify="false", key="viewerkey-123"):
     return ("[webtorrent]\nenabled = true\ntracker = wss://127.0.0.1:%d\n"
             "stun_server = 127.0.0.1\nstun_port = 3479\ntls_verify = %s\nshare_key = %s\n"
@@ -494,6 +503,49 @@ def scenario_wt_auth(cert, key):
     tr.send(good)
     check("replayed offer is not answered twice", not tr.wait_answers(2, 3))
     check("replay logged", wait_log(d, "offer_id already used"))
+    check("daemon healthy", d.alive() and d.sanitizer_report() is None, str(d.sanitizer_report()))
+    d.stop()
+    tr.close()
+
+
+def scenario_wt_nul(cert, key):
+    """Ids are 20 random bytes, so 1 in 13 holds a 0x00. cJSON strings end at
+    a NUL: rwd used to announce a truncated info_hash (the room a viewer can
+    never find) and drop offers whose offer_id held one. The share key here
+    hashes to an info_hash that starts with 0x00."""
+    print("WebTorrent ids holding 0x00 bytes travel whole")
+    # rwd prefixes a configured key with 4 characters folded from it; this
+    # one's effective key hashes to an info_hash starting with 0x00
+    cfg = "nulkey-0619"
+    sk_want = wt_effective_key(cfg)
+    want_ih = hashlib.sha256(("raptor:" + sk_want).encode()).digest()[:20].decode("latin-1")
+    check("the test key's info_hash starts with 0x00", want_ih[:1] == "\x00")
+    tr = Tracker(cert, key)
+    d = Daemon("wt-nul", extra=wt_extra(key=cfg))
+    sk = share_key(d)
+    check("share key is the folded configured key", sk == sk_want, "%r" % sk)
+    check("camera reached the tracker", tr.connected.wait(10))
+    ann = tr.announce or {}
+    check("announced info_hash is all 20 bytes, 0x00 included",
+          ann.get("info_hash") == want_ih, repr(ann.get("info_hash")))
+
+    oid = "\x00" + os.urandom(9).decode("latin-1") + "\x00" + os.urandom(8).decode("latin-1") + "\x00"
+    pid = "-PY0001-\x00" + "q" * 11
+    msg = wt_offer(sk, oid, offer(ufrag="nulpeer"))
+    msg["peer_id"] = pid
+    tr.send(msg)
+    check("offer whose offer_id holds 0x00 is answered", tr.wait_answers(1, 5),
+          d.logtext()[-300:])
+    if tr.answers:
+        a = tr.answers[0]
+        check("answer ids are 20-byte binary strings", not tr.bad_ids, ", ".join(tr.bad_ids))
+        check("answer echoes the offer_id, 0x00 bytes included", a.get("offer_id") == oid,
+              repr(a.get("offer_id")))
+        check("answer's to_peer_id is the viewer's, 0x00 included", a.get("to_peer_id") == pid,
+              repr(a.get("to_peer_id")))
+        check("answer's info_hash is all 20 bytes", a.get("info_hash") == want_ih)
+        check("answer's SDP proves the camera knows the key",
+              answer_tag_ok(sk, oid, a["answer"]["sdp"]))
     check("daemon healthy", d.alive() and d.sanitizer_report() is None, str(d.sanitizer_report()))
     d.stop()
     tr.close()
@@ -688,7 +740,7 @@ def main():
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()
-    for sc in (scenario_wt_auth, scenario_wt_tls, scenario_wt_race):
+    for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race):
         if only == [""] or sc.__name__[9:] in only:
             sc(cert, key)
     print("%d passed, %d failed" % (PASS, len(FAILED)))

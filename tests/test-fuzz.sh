@@ -6,6 +6,7 @@
 #   fuzz_sdp        rwd's SDP offer parser (WHIP body)
 #   fuzz_stun       rwd's STUN parser (raw UDP from anyone)
 #   fuzz_http_auth  rhd/rwd Digest+Basic header parsing (pre-auth)
+#   fuzz_wt_json    rwd's WebTorrent tracker id reader (tracker messages)
 #
 # A crash here is a remote DoS at best. The run is time-boxed so it
 # can sit in test-all; give it longer with --seconds for a real hunt,
@@ -45,12 +46,12 @@ if ! make > /tmp/fuzz-build.log 2>&1; then
     tail -5 /tmp/fuzz-build.log
     exit 1
 fi
-echo "  built: fuzz_sdp fuzz_stun fuzz_http_auth"
+echo "  built: fuzz_sdp fuzz_stun fuzz_http_auth fuzz_wt_json"
 
 PASS=0
 FAIL=0
 
-for target in fuzz_sdp fuzz_stun fuzz_http_auth; do
+for target in fuzz_sdp fuzz_stun fuzz_http_auth fuzz_wt_json; do
     echo ""
     echo "=== $target (${SECONDS_EACH}s) ==="
     args=(-max_total_time="$SECONDS_EACH" -print_final_stats=1)

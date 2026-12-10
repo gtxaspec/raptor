@@ -366,7 +366,8 @@ typedef struct {
 	atomic_bool running; /* cleared by rwd_webtorrent_stop on the main thread */
 
 	char share_key[32];
-	char info_hash[48]; /* 20-byte binary string as UTF-8: up to 40 + null */
+	char info_hash[128]; /* JSON literal of the 20-byte binary string, quotes included
+			      * (wt_bin_json_literal: up to 20 * 6 + 3) */
 	char peer_id[21];   /* "-RP0001-" + 12 random characters + null */
 
 	char tracker_url[256];

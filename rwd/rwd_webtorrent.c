@@ -565,7 +565,7 @@ int rwd_stun_discover_srflx(int udp_fd, const char *server, int port, char *ip_o
 
 /* info_hash: SHA-256("raptor:" + key) cut to 20 bytes, as BEP 52 does for a
  * v2 info hash in 20-byte fields, sent as a binary string. */
-static void compute_info_hash(const char *share_key, char *out)
+static void compute_info_hash(const char *share_key, char *out, size_t out_size)
 {
 	char input[128]; /* "raptor:" (7) + share_key (up to 31) + null */
 	snprintf(input, sizeof(input), "raptor:%s", share_key);
@@ -573,7 +573,7 @@ static void compute_info_hash(const char *share_key, char *out)
 	uint8_t hash[32];
 	const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
 	mbedtls_md(md, (const uint8_t *)input, strlen(input), hash);
-	wt_bin_to_json(hash, WT_ID_LEN, out);
+	wt_bin_json_literal(hash, WT_ID_LEN, out, out_size);
 }
 
 static void generate_random_id(char *out, size_t len)
@@ -619,7 +619,7 @@ static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id
 	if (!msg)
 		return -1;
 	cJSON_AddStringToObject(msg, "action", "announce");
-	cJSON_AddStringToObject(msg, "info_hash", info_hash);
+	cJSON_AddRawToObject(msg, "info_hash", info_hash);
 	cJSON_AddStringToObject(msg, "peer_id", peer_id);
 	cJSON_AddNumberToObject(msg, "numwant", 0);
 	cJSON_AddNumberToObject(msg, "uploaded", 0);
@@ -693,7 +693,8 @@ static bool wt_offer_seen(const char *offer_id)
 	return false;
 }
 
-/* sdp_answer is RWD_SDP_BUF_SIZE bytes: the auth line is appended in place */
+/* sdp_answer is RWD_SDP_BUF_SIZE bytes: the auth line is appended in place.
+ * info_hash, to_peer_id and offer_id are JSON literals (wt_bin_json_literal). */
 static int wt_send_answer(wt_tls_t *tls, const char *share_key, const char *info_hash,
 			  const char *peer_id, const char *to_peer_id, const char *offer_id,
 			  const char *offer_hex, char *sdp_answer)
@@ -709,15 +710,15 @@ static int wt_send_answer(wt_tls_t *tls, const char *share_key, const char *info
 	if (!msg)
 		return -1;
 	cJSON_AddStringToObject(msg, "action", "announce");
-	cJSON_AddStringToObject(msg, "info_hash", info_hash);
+	cJSON_AddRawToObject(msg, "info_hash", info_hash);
 	cJSON_AddStringToObject(msg, "peer_id", peer_id);
-	cJSON_AddStringToObject(msg, "to_peer_id", to_peer_id);
+	cJSON_AddRawToObject(msg, "to_peer_id", to_peer_id);
 	cJSON *answer = cJSON_AddObjectToObject(msg, "answer");
 	if (answer) {
 		cJSON_AddStringToObject(answer, "type", "answer");
 		cJSON_AddStringToObject(answer, "sdp", sdp_answer);
 	}
-	cJSON_AddStringToObject(msg, "offer_id", offer_id);
+	cJSON_AddRawToObject(msg, "offer_id", offer_id);
 	return wt_send_json(tls, msg);
 }
 
@@ -733,14 +734,16 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 		return;
 	}
 
-	const char *viewer_peer_id = "";
-	const char *offer_id_str = "";
-	cJSON *pid = cJSON_GetObjectItem(root, "peer_id");
-	if (cJSON_IsString(pid))
-		viewer_peer_id = pid->valuestring;
-	cJSON *oid = cJSON_GetObjectItem(root, "offer_id");
-	if (cJSON_IsString(oid))
-		offer_id_str = oid->valuestring;
+	/* The ids come from the text: cJSON's strings end at a \u0000 */
+	uint8_t pid_bin[64];
+	int pid_len = wt_json_get_bin(json, "peer_id", pid_bin, sizeof(pid_bin));
+	if (pid_len <= 0) {
+		RSS_WARN("webtorrent: offer rejected, peer_id is not a binary string");
+		cJSON_Delete(root);
+		return;
+	}
+	char viewer_peer_id[sizeof(pid_bin) * 6 + 3];
+	wt_bin_json_literal(pid_bin, (size_t)pid_len, viewer_peer_id, sizeof(viewer_peer_id));
 
 	cJSON *offer_obj = cJSON_GetObjectItem(root, "offer");
 	if (!offer_obj) {
@@ -756,13 +759,15 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 	}
 	uint8_t oid_bin[WT_ID_LEN];
 	char offer_hex[2 * WT_ID_LEN + 1];
-	if (!wt_json_to_bin(offer_id_str, oid_bin, WT_ID_LEN)) {
+	char offer_id_str[WT_ID_JSON_MAX];
+	if (wt_json_get_bin(json, "offer_id", oid_bin, WT_ID_LEN) != WT_ID_LEN) {
 		RSS_WARN("webtorrent: offer rejected, offer_id is not a 20-byte binary string");
 		cJSON_Delete(root);
 		return;
 	}
 	for (int i = 0; i < WT_ID_LEN; i++)
 		snprintf(offer_hex + i * 2, 3, "%02x", oid_bin[i]);
+	wt_bin_json_literal(oid_bin, WT_ID_LEN, offer_id_str, sizeof(offer_id_str));
 
 	/* Our own copy: the auth and stream lines come out before it is parsed */
 	char *sdp = strdup(sdp_item->valuestring);
@@ -791,7 +796,7 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 	    stream[0] < '0' + RWD_STREAM_COUNT && !stream[1])
 		stream_idx = stream[0] - '0';
 
-	RSS_DEBUG("webtorrent: offer from peer %.16s... (stream %d)", viewer_peer_id, stream_idx);
+	RSS_DEBUG("webtorrent: offer %.16s... (stream %d)", offer_hex, stream_idx);
 
 	char *sdp_answer = malloc(RWD_SDP_BUF_SIZE);
 	if (!sdp_answer) {
@@ -999,7 +1004,7 @@ int rwd_webtorrent_start(rwd_webtorrent_t *wt, rwd_server_t *srv)
 	} else {
 		generate_random_id(wt->share_key, sizeof(wt->share_key));
 	}
-	compute_info_hash(wt->share_key, wt->info_hash);
+	compute_info_hash(wt->share_key, wt->info_hash, sizeof(wt->info_hash));
 
 	/* Azureus-style client tag, then 12 random characters: 20 bytes */
 	memcpy(wt->peer_id, "-RP0001-", 8);
@@ -1031,7 +1036,7 @@ void rwd_webtorrent_stop(rwd_webtorrent_t *wt)
 void rwd_webtorrent_rotate_key(rwd_webtorrent_t *wt)
 {
 	generate_random_id(wt->share_key, sizeof(wt->share_key));
-	compute_info_hash(wt->share_key, wt->info_hash);
+	compute_info_hash(wt->share_key, wt->info_hash, sizeof(wt->info_hash));
 	RSS_INFO("webtorrent: key rotated, new URL: %s#key=%s", wt->viewer_base_url, wt->share_key);
 }
 

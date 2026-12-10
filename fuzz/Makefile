@@ -13,7 +13,7 @@ COMMON_SRCS := ../../raptor-common/src/rss_util.c \
                ../../raptor-common/src/rss_http.c \
                ../../raptor-common/src/cJSON.c
 
-TARGETS := fuzz_sdp fuzz_stun fuzz_http_auth
+TARGETS := fuzz_sdp fuzz_stun fuzz_http_auth fuzz_wt_json
 
 all: $(TARGETS)
 
@@ -39,6 +39,10 @@ fuzz_stun: fuzz_stun_parse.c ../rwd/rwd_ice.c $(COMMON_SRCS)
 # HTTP auth: needs raptor-common (base64, auth check)
 fuzz_http_auth: fuzz_http_auth.c $(COMMON_SRCS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# WebTorrent tracker ids: header-only, untrusted tracker messages
+fuzz_wt_json: fuzz_wt_json.c ../rwd/rwd_wt_proto.h
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:
 	rm -f $(TARGETS)
