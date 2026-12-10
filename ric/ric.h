@@ -339,6 +339,8 @@ typedef struct {
 	/* One-shot diagnostics: a missing signal is worth saying once, and
 	 * saying every poll instead is how a log stops being read. */
 	bool no_exposure_warned;
+	/* consecutive polls with no readback, up to the warning's threshold */
+	int no_exposure_polls;
 
 	/* Control */
 	rss_ctrl_t *ctrl;
