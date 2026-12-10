@@ -1466,7 +1466,9 @@ def scenario_zero_exposure(stub, watch):
         ric.stop()
         return
     mm = stub.mark()
-    time.sleep(2.5)
+    # ric warns after ten empty polls (2 s here), then never again
+    wait_for(lambda: "no valid gain, luma or ev" in ric.read_log(), 5)
+    time.sleep(1.0)
     modes = stub.modes_since(mm)
     result(
         "night" not in modes,
@@ -1481,6 +1483,46 @@ def scenario_zero_exposure(stub, watch):
     ok = r is not None and r.get("state") == "night"
     ev_ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "1", 3)
     result(ok and ev_ok, "zero exposure: manual override still actuates", str(r))
+    ric.stop()
+
+
+def scenario_readback_late(stub, watch):
+    """A HAL that answers nothing until its first frame (Infinity6C says
+    "busy" until its 3A runs) is not a HAL without a readback: a few
+    empty polls at start must not be reported as one, and the dark scene
+    that follows must still drive night. A readback that does go missing
+    long enough to be reported is reported back when it returns."""
+    dark = dict(luma=3, gain=1000, ev=0, valid_mask=EXPOSURE_VALID_AE_LUMA)
+    empty = dict(luma=0, gain=0, ev=0, valid_mask=0)
+    stub.set_scene_sequence([empty] * 3 + [dark])
+    ric = Ric("readback-late", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-late: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 6)
+    result(ok, "readback late by 3 polls: the dark scene drives night",
+           str(stub.modes_since(mm)))
+    result("no valid gain, luma or ev" not in ric.read_log(),
+           "readback late by 3 polls is not reported missing",
+           ric.read_log()[-300:])
+    ric.stop()
+
+    stub.set_scene_sequence([empty] * 15 + [dark])
+    ric = Ric("readback-back", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-back: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 8)
+    log = ric.read_log()
+    warned = "no valid gain, luma or ev" in log
+    back = "exposure readback from rvd is back" in log
+    result(ok and warned and back,
+           "readback missing 15 polls: warned, said it is back, then night",
+           "night=%s warned=%s back=%s" % (ok, warned, back))
     ric.stop()
 
 
@@ -3941,6 +3983,7 @@ def main():
         scenario_photo_interference,
         scenario_photo_no_ev,
         scenario_zero_exposure,
+        scenario_readback_late,
         scenario_valid_zero_luma,
         scenario_partial_fields,
         scenario_adc,

@@ -27,6 +27,14 @@
  * LEDs, before the luma reading is believed. */
 #define RIC_PROBE_SETTLE_POLLS 3
 
+/* Polls with no gain, luma or ev before ric says the platform has no
+ * exposure readback (seconds at the default 1s poll). A HAL can answer
+ * with nothing until the ISP's first frame: the Infinity6C backend says
+ * "busy" until its 3A runs, and ric's first poll lands in that window,
+ * so warning on the first empty poll told every boot's log that a
+ * platform with a working readback had none. */
+#define RIC_NO_EXPOSURE_WARN_POLLS 10
+
 /* A slow AE walk changes less than 10% per poll and fooled the old
  * pairwise test into accepting a transition as a night baseline. Two
  * percent still tolerates normal quantization/noise while rejecting the
@@ -906,16 +914,24 @@ void ric_poll_exposure(ric_state_t *st)
 	uint32_t night_gain = ric_night_gain(st);
 
 	if (st->settings.trigger != RIC_TRIGGER_ADC && !have_gain && !have_luma && !have_ev) {
-		if (!st->no_exposure_warned) {
-			RSS_WARN("no valid gain, luma or ev data from rvd -- "
+		if (st->no_exposure_polls < RIC_NO_EXPOSURE_WARN_POLLS)
+			st->no_exposure_polls++;
+		if (!st->no_exposure_warned &&
+		    st->no_exposure_polls >= RIC_NO_EXPOSURE_WARN_POLLS) {
+			RSS_WARN("no valid gain, luma or ev data from rvd in %d polls -- "
 				 "holding %s mode. This platform's HAL has no exposure "
 				 "readback; use `raptorctl ric mode day|night`, or "
 				 "trigger=adc if the board has a photoresistor",
+				 RIC_NO_EXPOSURE_WARN_POLLS,
 				 st->current_mode == RIC_MODE_NIGHT ? "night" : "day");
 			st->no_exposure_warned = true;
 		}
 		return;
 	}
+	if (st->no_exposure_warned)
+		RSS_INFO("exposure readback from rvd is back -- day/night is automatic again");
+	st->no_exposure_warned = false;
+	st->no_exposure_polls = 0;
 
 	/* Photo mode has its own state machine — bypass cooldown/hysteresis */
 	if (st->settings.trigger == RIC_TRIGGER_PHOTO) {
