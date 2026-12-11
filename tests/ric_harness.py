@@ -1433,6 +1433,10 @@ def scenario_probe_two_tables(stub, watch):
         result("is no brighter than the failed day's" in ric.read_log(),
                "two tables: later probes are held to the failed day's reading",
                ric.read_log()[-600:])
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(waits and max(waits) == 8,
+               "two tables: the rechecks back off to 4x probe_recheck_sec and no further",
+               "waits=%s" % waits)
         st = ric_status()
         result(st is not None and st.get("state") == "night",
                "two tables: the room holds night", str(st))
@@ -1534,11 +1538,13 @@ BLIND_CONF = LUMA_CONF + "probe_blind_sec = 2\nprobe_holdoff_sec = 1\n"
 DARK = dict(luma=6, gain=8192, ev=50000000)
 
 
-def _transient_then_daylight(stub, watch, name, conf, transient, daylight, ir=None):
+def _transient_then_daylight(stub, watch, name, conf, transient, daylight, ir=None,
+                             dark_probes=0):
     """Night on an IR-washed floor baseline; a probe sees `transient`
     (headlights) and calls a day that fails, since the day table reads
     the room dark; then daylight comes, with the IR off reading
-    `daylight` on both tables. Returns (ric, stop, the mode mark at the
+    `daylight` on both tables. `dark_probes` probes find the room dark
+    before the transient. Returns (ric, stop, the mode mark at the
     failure, scenes) for the caller to judge, or None after reporting a
     setup failure."""
     scenes = {"day": dict(luma=120, gain=500, ev=4000),
@@ -1564,6 +1570,12 @@ def _transient_then_daylight(stub, watch, name, conf, transient, daylight, ir=No
         return None
     if not wait_for(lambda: "AE floor" in ric.read_log(), 4):
         result(False, "%s: a floor baseline" % name, ric.read_log()[-300:])
+        stop.set()
+        ric.stop()
+        return None
+    if not wait_for(lambda: ric.read_log().count("probe found darkness") >= dark_probes,
+                    4 + 4 * dark_probes):
+        result(False, "%s: dark probes before the transient" % name, ric.read_log()[-300:])
         stop.set()
         ric.stop()
         return None
@@ -1668,6 +1680,58 @@ def scenario_probe_reject_expires(stub, watch):
             time.sleep(3)
             result(stub.modes_since(mf)[-1] == "day",
                    "reject expiry: that day sticks", str(stub.modes_since(mf)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_dawn_latency(stub, watch):
+    """How long a dawn waits after one failed day, at worst. While no
+    day has failed, a dark recheck keeps its interval. After one, the
+    interval recheck doubles its wait each time the room reads no
+    brighter, up to 4x: daylight that comes just after a dark recheck
+    waits 4 x probe_blind_sec for the next one (with the default 300 s,
+    20 minutes), plus the probe itself. Here probe_blind_sec is 2 s."""
+    r = _transient_then_daylight(stub, watch, "dawnlatency", BLIND_CONF,
+                                 dict(luma=60, gain=2000, ev=500), dict(DARK),
+                                 dark_probes=2)
+    if r is None:
+        return
+    ric, stop, mf, scenes = r
+    try:
+        log = ric.read_log()
+        early = log[:log.index("day verification failed")]
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", early)]
+        result(waits and set(waits) == {2},
+               "dawn latency: before a failed day, dark rechecks keep their interval",
+               "waits=%s" % waits)
+        ok = wait_for(lambda: len(re.findall(r"next recheck in 8s", ric.read_log())) >= 2, 40)
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(ok and max(waits) == 8,
+               "dawn latency: after it, the rechecks back off to 4x and no further",
+               "waits=%s" % waits)
+        if not ok:
+            return
+        # Daylight right after a dark recheck: the worst case.
+        n = len(re.findall(r"probe found darkness", ric.read_log()))
+        if not wait_for(lambda: len(re.findall(r"probe found darkness", ric.read_log())) > n, 12):
+            result(False, "dawn latency: a dark recheck to start from", ric.read_log()[-400:])
+            return
+        md = stub.mark()
+        t0 = time.monotonic()
+        daylight = dict(luma=120, gain=300, ev=2)
+        scenes["probe"] = daylight
+        scenes["day"] = daylight
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 20)
+        dt = time.monotonic() - t0
+        # 4 x 2 s from the baseline after the dark recheck (the restored
+        # IR's cooldown and settling, about 6 polls), then the probe:
+        # settle, hysteresis and the switch (8 polls)
+        bound = 8 + (6 + 8) * POLL_MS / 1000.0 + 3.5
+        result(ok and dt <= bound,
+               "dawn latency: daylight after a dark recheck reaches day within "
+               "4x probe_blind_sec and the probe (%.1f s, bound %.1f s)" % (dt, bound),
+               ric.read_log()[-500:])
     finally:
         stop.set()
         ric.stop()
@@ -4319,6 +4383,7 @@ def main():
         scenario_probe_no_ev_dawn,
         scenario_probe_floor_transient,
         scenario_probe_reject_expires,
+        scenario_probe_dawn_latency,
         scenario_ctrl,
         scenario_ctrl_extras,
         scenario_manual_gpio,
