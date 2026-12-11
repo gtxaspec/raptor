@@ -244,11 +244,19 @@ static const rss_isp_knob_t *img_caps(rvd_state_t *st, const char *key, rss_isp_
 }
 
 /* Say so when the HAL refuses a start-up value, out of range for this
- * camera's units most often; get-isp's caps give the range. */
-static void img_refused(const char *key, int v, int ret)
+ * camera's units most often; get-isp's caps give the range. A knob this
+ * camera cannot set is reported only where the config names it, and as
+ * information: rvd sets every knob, most cameras lack some, and a shared
+ * config may name them (Thingino's names sinter and temper on a T41). */
+static void img_refused(const char *key, bool named, int v, int ret)
 {
-	if (ret == RSS_OK || ret == RSS_ERR_NOTSUP)
+	if (ret == RSS_OK)
 		return;
+	if (ret == RSS_ERR_NOTSUP) {
+		if (named)
+			RSS_INFO("[image] %s: this camera cannot set it; ignored", key);
+		return;
+	}
 	if (v == RSS_ISP_AUTO)
 		RSS_WARN("[image] %s = auto: refused by the HAL (%d)", key, ret);
 	else
@@ -258,33 +266,53 @@ static void img_refused(const char *key, int v, int ret)
 
 /*
  * What an [image] knob starts at: the config's number or "auto", else the
- * rule in rvd_image.h. RVD_IMAGE_SET with *out, or a reason to leave it.
+ * rule in rvd_image.h. True with *out to set; *named says whether the config
+ * named the knob. A knob the config leaves out is listed by config-get-section
+ * with what rvd starts it at, a number or "auto", as before the caps.
  */
-static rvd_image_action_t img_start(rvd_state_t *st, const char *key, int legacy, int *out)
+static bool img_start(rvd_state_t *st, const char *key, int legacy, int *out, bool *named)
 {
 	rss_isp_knob_t caps;
 	const rss_isp_knob_t *cp = img_caps(st, key, &caps);
+	const char *s = rss_config_get_str(st->cfg, "image", key, NULL);
 	int val = 0;
-	bool named = rvd_image_parse(rss_config_get_str(st->cfg, "image", key, NULL), &val);
-	rvd_image_action_t a = rvd_image_start_value(named, val, cp, legacy, out);
+	rvd_image_action_t a;
+
+	*named = rvd_image_parse(s, &val);
+	if (s && *s && !*named)
+		RSS_WARN("[image] %s = %s: not a number or auto; ignored", key, s);
+	a = rvd_image_start_value(*named, val, cp, legacy, out);
 
 	if (a == RVD_IMAGE_LEAVE)
 		RSS_DEBUG("  %s: left to the tuning", key);
 	else if (a == RVD_IMAGE_NO_AUTO)
 		RSS_WARN("[image] %s = auto: this camera's %s has no auto mode; left as it is", key,
 			 key);
+	else if (a == RVD_IMAGE_CLAMPED)
+		RSS_WARN("[image] %s = %d: outside this camera's %d..%d; set to %d", key, val,
+			 cp->min, cp->max, *out);
 	else if (*out == RSS_ISP_AUTO)
 		RSS_DEBUG("  %s=auto", key);
 	else
 		RSS_DEBUG("  %s=%d", key, *out);
-	return a;
+
+	if (!*named) {
+		char shown[16];
+		if (a == RVD_IMAGE_LEAVE)
+			snprintf(shown, sizeof(shown), "auto");
+		else
+			snprintf(shown, sizeof(shown), "%d", *out);
+		rss_config_get_str(st->cfg, "image", key, shown);
+	}
+	return a == RVD_IMAGE_SET || a == RVD_IMAGE_CLAMPED;
 }
 
 #define IMG_KNOB(key, legacy, op)                                                                  \
 	do {                                                                                       \
 		int v_;                                                                            \
-		if (img_start(st, key, legacy, &v_) == RVD_IMAGE_SET)                              \
-			img_refused(key, v_, RSS_HAL_CALL(st->ops, op, st->hal_ctx, v_));          \
+		bool n_;                                                                           \
+		if (img_start(st, key, legacy, &v_, &n_))                                          \
+			img_refused(key, n_, v_, RSS_HAL_CALL(st->ops, op, st->hal_ctx, v_));      \
 	} while (0)
 
 static void rvd_apply_image_defaults(rvd_state_t *st)
@@ -322,9 +350,10 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 		rss_isp_knob_t caps;
 		const rss_isp_knob_t *cp = img_caps(st, "defog_strength", &caps);
 		int v;
-		if (img_start(st, "defog_strength", 128, &v) == RVD_IMAGE_SET) {
+		bool named;
+		if (img_start(st, "defog_strength", 128, &v, &named)) {
 			if (v == RSS_ISP_AUTO || (cp && cp->has_auto)) {
-				img_refused("defog_strength", v,
+				img_refused("defog_strength", named, v,
 					    RSS_HAL_CALL(st->ops, isp_set_defog_strength,
 							 st->hal_ctx, v));
 			} else {

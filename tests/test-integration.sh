@@ -569,6 +569,11 @@ check_contains "set-brightness auto refused with no caps" "no auto mode" \
     "$OUT/raptorctl" rvd set-brightness auto
 check_contains "set-ae-comp takes a negative number" "ok" "$OUT/raptorctl" rvd set-ae-comp -5
 check_contains "get-isp reports caps" '"caps"' "$OUT/raptorctl" rvd get-isp
+check_contains "set-brightness at INT_MIN is not auto" "value out of range" \
+    "$OUT/raptorctl" rvd set-brightness -99999999999
+# an [image] knob the config leaves out is listed with the value rvd starts it at
+check_contains "rvd lists an unset [image] knob" '"sharpness":"128"' \
+    "$OUT/raptorctl" -j '{"daemon":"rvd","cmd":"config-get-section","section":"image"}'
 
 # Config
 check_contains "config-show" "config" "$OUT/raptorctl" rvd config
