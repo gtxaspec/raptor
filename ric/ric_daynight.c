@@ -591,6 +591,7 @@ void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode)
  */
 void ric_force_mode(ric_state_t *st, ric_mode_t mode)
 {
+	ric_ev_luma_reset(&st->ev_luma);
 	if (mode == st->current_mode) {
 		ric_set_gpio(st, mode);
 		st->isp_mode_unsent = ric_set_isp_mode(mode) < 0;
@@ -688,6 +689,8 @@ static bool ric_ir_ladder_poll(ric_state_t *st, bool have_gain, uint32_t total_g
 void ric_trigger_rearm(ric_state_t *st)
 {
 	ric_config_t *c = &st->settings;
+
+	ric_ev_luma_reset(&st->ev_luma);
 
 	st->day_count = 0;
 	st->night_count = 0;
@@ -829,6 +832,7 @@ void ric_poll_exposure(ric_state_t *st)
 	if (ret < 0) {
 		RSS_DEBUG("RVD query failed (%d)", ret);
 		rvd_note_failed_query(st);
+		ric_ev_luma_reset(&st->ev_luma);
 		return;
 	}
 	rvd_note_good_query(st);
@@ -838,6 +842,8 @@ void ric_poll_exposure(ric_state_t *st)
 	 * "mode night" must not leave the scene on the lowest rung. */
 	bool ladder_only =
 		st->settings.opmode == RIC_FORCE_NIGHT && ric_ir_ladder_on(&st->settings);
+	if (st->settings.opmode != RIC_AUTO || st->settings.trigger != RIC_TRIGGER_EV_LUMA)
+		ric_ev_luma_reset(&st->ev_luma);
 	if (st->settings.opmode != RIC_AUTO && !ladder_only)
 		return;
 
@@ -849,6 +855,7 @@ void ric_poll_exposure(ric_state_t *st)
 	cJSON *parsed = cJSON_Parse(resp);
 	if (!parsed) {
 		RSS_DEBUG("RVD response parse failed: %.80s", resp);
+		ric_ev_luma_reset(&st->ev_luma);
 		return;
 	}
 	total_gain = json_get_uint(parsed, "total_gain");
@@ -913,6 +920,31 @@ void ric_poll_exposure(ric_state_t *st)
 				 "trigger=adc if the board has a photoresistor",
 				 st->current_mode == RIC_MODE_NIGHT ? "night" : "day");
 			st->no_exposure_warned = true;
+		}
+		return;
+	}
+
+	/* Exposure and luma have their own confirmation windows. */
+	if (st->settings.trigger == RIC_TRIGGER_EV_LUMA) {
+		bool night = st->current_mode == RIC_MODE_NIGHT;
+		bool have_color = has_valid_mask
+					  ? (valid_mask & RSS_EXPOSURE_VALID_WB_RGAIN) &&
+						    (valid_mask & RSS_EXPOSURE_VALID_WB_BGAIN)
+					  : wb_rgain != 0 && wb_bgain != 0;
+		if (!have_ev) {
+			ric_ev_luma_reset(&st->ev_luma);
+			return;
+		}
+		bool capped_dark =
+			!night && ric_ev_luma_luma_matches(ev, have_luma, ae_luma,
+							   (uint32_t)st->settings.ev_luma.min_ev,
+							   st->settings.ev_luma.max_luma);
+		if (ric_ev_luma_poll(&st->ev_luma, &st->settings.ev_luma, night, ev, wb_rgain,
+				     wb_bgain, have_color, capped_dark)) {
+			RSS_INFO("Exposure + brightness %s -> %s: ev=%u red=%u blue=%u",
+				 night ? "night" : "day", night ? "day" : "night", ev,
+				 (unsigned)wb_rgain, (unsigned)wb_bgain);
+			ric_set_mode(st, night ? RIC_MODE_DAY : RIC_MODE_NIGHT);
 		}
 		return;
 	}

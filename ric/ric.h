@@ -11,6 +11,8 @@
 #include <rss_ipc.h>
 #include <rss_common.h>
 
+#include "ric_ev_luma.h"
+
 /* Day/night state */
 typedef enum {
 	RIC_MODE_UNSET = -1, /* startup only: forces the first set through */
@@ -31,6 +33,7 @@ typedef enum {
 	RIC_TRIGGER_GAIN = 1,  /* total_gain fixed thresholds (sensor-dependent, legacy) */
 	RIC_TRIGGER_ADC = 2,   /* SU_ADC photoresistor (hardware LDR, most reliable) */
 	RIC_TRIGGER_PHOTO = 3, /* EV + AWB multi-stage with anti-interference */
+	RIC_TRIGGER_EV_LUMA = 4,
 } ric_trigger_t;
 
 /* Photo mode detection phases */
@@ -216,7 +219,7 @@ typedef struct {
 	 * enabled, since night readings then live at the night rate. */
 	int night_fps;
 
-	/* Sample interval */
+	ric_ev_luma_config_t ev_luma;
 	int poll_interval_ms;
 
 	/* Dual-GPIO IR-cut coil pulse width */
@@ -318,6 +321,7 @@ typedef struct {
 
 	/* Photo mode state */
 	ric_photo_state_t photo;
+	ric_ev_luma_t ev_luma;
 
 	/* ADC state */
 	int adc_fd;
