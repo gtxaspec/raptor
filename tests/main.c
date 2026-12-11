@@ -8,6 +8,8 @@ extern SUITE(gps_suite);
 extern SUITE(rtd_sim_suite);
 extern SUITE(io_suite);
 extern SUITE(ethcam_suite);
+extern SUITE(rtp_suite);
+extern SUITE(rtsp_client_suite);
 extern SUITE(sdp_suite);
 extern SUITE(rtp_info_suite);
 extern SUITE(rsd_net_suite);
@@ -104,6 +106,8 @@ int main(int argc, char **argv)
 	RUN_SUITE(streams_suite);
 	RUN_SUITE(ivs_poll_suite);
 	RUN_SUITE(ethcam_suite);
+	RUN_SUITE(rtp_suite);
+	RUN_SUITE(rtsp_client_suite);
 	RUN_SUITE(ivs_rate_suite);
 	RUN_SUITE(ivs_raw_suite);
 	RUN_SUITE(rmd_track_suite);
