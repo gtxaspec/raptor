@@ -310,6 +310,9 @@ typedef struct {
 	int probe_recheck_polls; /* countdown to the next interval recheck */
 	int recheck_sec;	 /* interval in force: probe_recheck_sec, or the blind fallback */
 	bool baseline_blind;	 /* the dip threshold is at the AE floor (logged once) */
+	bool probe_is_recheck;	 /* the running probe was the interval recheck */
+	int probe_recheck_scale; /* recheck interval multiplier while a failed
+				  * probe-day's reading binds (1 otherwise) */
 
 	/* What a probe saw, and the probe a failed day came from. On some
 	 * sensors the night table with the IR off and the day table read
