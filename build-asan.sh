@@ -54,7 +54,7 @@ if [ "$1" = "clean" ]; then
     rm -f "$OUT"/*.o "$OUT"/*.a "$OUT"/rss_build_info.c
     rm -f "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric
     rm -f "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
-    rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings
+    rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings "$OUT"/ringfeed "$OUT"/rtsp_pull
     rm -rf "$OUT"/mbedtls-build "$OUT"/mbedtls-install "$OUT"/compy-build "$OUT"/srt-build "$OUT"/srt-install
     echo "Cleaned asan-out/ (deps kept — use distclean to remove)"
     exit 0
@@ -382,7 +382,11 @@ $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rcd/rcd_main.c" -o "$OUT/rcd_main.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rcd/rcd_drv_ethcam.c" -o "$OUT/rcd_drv_ethcam.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rcd/rcd_ethcam.c" -o "$OUT/rcd_ethcam.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rcd/rcd_tsmap.c" -o "$OUT/rcd_tsmap.o"
-$CC -o "$OUT/rcd" "$OUT/rcd_main.o" "$OUT/rcd_drv_ethcam.o" "$OUT/rcd_ethcam.o" "$OUT/rcd_tsmap.o" $LIBS $LDFLAGS
+for f in rcd_drv_rtsp rcd_rtsp_conn rcd_rtsp rcd_rtp; do
+	$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rcd/$f.c" -o "$OUT/$f.o"
+done
+$CC -o "$OUT/rcd" "$OUT/rcd_main.o" "$OUT/rcd_drv_ethcam.o" "$OUT/rcd_ethcam.o" "$OUT/rcd_tsmap.o" \
+	"$OUT/rcd_drv_rtsp.o" "$OUT/rcd_rtsp_conn.o" "$OUT/rcd_rtsp.o" "$OUT/rcd_rtp.o" $LIBS $LDFLAGS
 echo "  -> rcd"
 
 echo "=== ROD ==="
@@ -498,6 +502,17 @@ echo "=== create_rings ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/tests/create_rings.c" -o "$OUT/create_rings.o"
 $CC -o "$OUT/create_rings" "$OUT/create_rings.o" $LIBS $LDFLAGS
 echo "  -> create_rings"
+
+echo "=== ringfeed ==="
+$CC $CFLAGS -c "$RAPTOR_DIR/tests/ringfeed.c" -o "$OUT/ringfeed.o"
+$CC -o "$OUT/ringfeed" "$OUT/ringfeed.o" $LIBS $LDFLAGS
+echo "  -> ringfeed"
+
+echo "=== rtsp_pull ==="
+$CC $CFLAGS -I"$RAPTOR_DIR/rcd" -c "$RAPTOR_DIR/tests/rtsp_pull.c" -o "$OUT/rtsp_pull.o"
+$CC -o "$OUT/rtsp_pull" "$OUT/rtsp_pull.o" "$OUT/rcd_rtsp_conn.o" "$OUT/rcd_rtsp.o" "$OUT/rcd_rtp.o" \
+	$LIBS $LDFLAGS
+echo "  -> rtsp_pull"
 
 echo "=== test_slow_rtsp ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/tests/test_slow_rtsp.c" -o "$OUT/test_slow_rtsp.o"
