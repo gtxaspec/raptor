@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "rvd.h"
+#include "rvd_ivs_merge.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
 
@@ -90,6 +91,14 @@ int rvd_ivs_init(rvd_state_t *st)
 	return RSS_OK;
 }
 
+#ifdef IVS_DETECT
+static void merge_class_skipped(const char *tok, int len, void *ctx)
+{
+	(void)ctx;
+	RSS_WARN("[motion] merge_classes: '%.*s' is not a class id (0..31), ignored", len, tok);
+}
+#endif
+
 /*
  * Phase B: called after FS enable + encoder start.
  * Creates the algo interface, channel, registers, and starts receiving.
@@ -129,6 +138,22 @@ int rvd_ivs_start(rvd_state_t *st)
 			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
 		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+		/* classes whose pieces join into one box (a car split by a tree
+		 * trunk); unset = none. merge_gap: widest gap joined, percent of
+		 * the narrower box */
+		st->jzdl_merge_classes = rvd_ivs_merge_classes(
+			rss_config_get_str(cfg, "motion", "merge_classes", ""), merge_class_skipped,
+			NULL);
+		for (int id = jp.num_classes > 0 ? jp.num_classes : 0; id < 32; id++)
+			if (st->jzdl_merge_classes & (1u << id))
+				RSS_WARN("[motion] merge_classes: class %d >= num_classes (%d)", id,
+					 jp.num_classes);
+		st->jzdl_merge_gap = rss_config_get_int(cfg, "motion", "merge_gap", 15);
+		if (st->jzdl_merge_gap < 0 || st->jzdl_merge_gap > 100) {
+			RSS_WARN("[motion] merge_gap = %d out of range (0-100), using 15",
+				 st->jzdl_merge_gap);
+			st->jzdl_merge_gap = 15;
+		}
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
@@ -599,6 +624,9 @@ static void *rvd_jzdl_thread(void *arg)
 
 		if (ret != 0)
 			continue;
+
+		/* one object boxed in pieces (a car behind a tree) becomes one box */
+		rvd_ivs_merge(&result, st->jzdl_merge_classes, st->jzdl_merge_gap);
 
 		int64_t now = rss_timestamp_us();
 		bool prev = atomic_load(&st->ivs_motion);
