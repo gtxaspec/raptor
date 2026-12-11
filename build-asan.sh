@@ -53,7 +53,7 @@ rm -f "$OUT/.build-ok"
 if [ "$1" = "clean" ]; then
     rm -f "$OUT"/*.o "$OUT"/*.a "$OUT"/rss_build_info.c
     rm -f "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric
-    rm -f "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
+    rm -f "$OUT"/rmd "$OUT"/rai "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
     rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings
     rm -rf "$OUT"/mbedtls-build "$OUT"/mbedtls-install "$OUT"/compy-build "$OUT"/srt-build "$OUT"/srt-install
     echo "Cleaned asan-out/ (deps kept — use distclean to remove)"
@@ -371,6 +371,18 @@ $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_ptz.c" -o "$OUT/rmd_ptz.o"
 $CC -o "$OUT/rmd" "$OUT/rmd_main.o" "$OUT/rmd_actions.o" "$OUT/rmd_track.o" "$OUT/rmd_tracker.o" "$OUT/rmd_ptz.o" $LIBS $LDFLAGS
 echo "  -> rmd"
 
+echo "=== RAI ==="
+# libraptor_hal_nn's portable part, no backend: a model load fails cleanly on the host
+NN_CFLAGS="$HAL_CFLAGS -I$HAL_DIR/src -ffp-contract=off"
+for f in hal_nn hal_ivs_yolo hal_log; do
+    $CC $CFLAGS $NN_CFLAGS -c "$HAL_DIR/src/$f.c" -o "$OUT/nn_$f.o"
+done
+$CC $CFLAGS $NN_CFLAGS -c "$HAL_DIR/src/ojzdl/ojzdl_resize.c" -o "$OUT/nn_ojzdl_resize.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rai/rai_main.c" -o "$OUT/rai_main.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rai/rai_state.c" -o "$OUT/rai_state.o"
+$CC -o "$OUT/rai" "$OUT/rai_main.o" "$OUT/rai_state.o" "$OUT"/nn_*.o $LIBS $LDFLAGS -lpthread -lm
+echo "  -> rai"
+
 echo "=== RTD ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_main.c" -o "$OUT/rtd_main.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_nmea.c" -o "$OUT/rtd_nmea.o"
@@ -531,4 +543,4 @@ touch "$OUT/.build-ok"
 
 echo ""
 echo "Done. All binaries in asan-out/"
-ls -1 "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwd "$OUT"/rwc "$OUT"/rsp "$OUT"/rsr "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings 2>/dev/null | while read f; do echo "  $(basename $f)"; done
+ls -1 "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric "$OUT"/rmd "$OUT"/rai "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwd "$OUT"/rwc "$OUT"/rsp "$OUT"/rsr "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings 2>/dev/null | while read f; do echo "  $(basename $f)"; done

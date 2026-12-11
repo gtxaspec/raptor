@@ -114,6 +114,29 @@ int rvd_ivs_start(rvd_state_t *st)
 	void *algo_handle = NULL;
 	st->ivs_persondet = false;
 
+	if (strcmp(algo, "ring") == 0) {
+		/* No inference in rvd: the sub stream's NV12 frames go to the "nn"
+		 * ring at the detect interval, for an NN daemon to read. Two slots:
+		 * readers want the newest frame. */
+		uint32_t fsz = (uint32_t)w * (uint32_t)h * 3 / 2;
+		int iv = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+
+		st->jzdl_interval_ms = iv;
+		st->ivs_ring = rss_ring_create(RVD_NN_RING, 2, 2 * fsz);
+		if (!st->ivs_ring) {
+			RSS_ERROR("IVS: cannot create the %s ring (%u-byte frames)", RVD_NN_RING,
+				  fsz);
+			return RSS_ERR;
+		}
+		rss_ring_set_stream_info(
+			st->ivs_ring, 1, RSS_CODEC_NV12, (uint32_t)w, (uint32_t)h,
+			iv > 0 ? 1000 : (uint32_t)st->streams[1].enc_cfg.fps_num,
+			iv > 0 ? (uint32_t)iv : (uint32_t)st->streams[1].enc_cfg.fps_den, 0, 0);
+		RSS_INFO("IVS: NV12 %dx%d to the %s ring every %d ms while it has a reader", w, h,
+			 RVD_NN_RING, iv);
+		return RSS_OK; /* skip IVS channel creation */
+	}
+
 #ifdef IVS_DETECT
 	if (strcmp(algo, "yolo") == 0) {
 		/* JZDL standalone mode — skip IVS pipeline, use FrameSource directly */
@@ -294,6 +317,14 @@ void rvd_ivs_stop(rvd_state_t *st)
 {
 	if (!atomic_load(&st->ivs_active))
 		return;
+
+	/* frame ring — no IVS channel to stop; the frame loop has joined the thread */
+	if (st->ivs_ring) {
+		rss_ring_destroy(st->ivs_ring);
+		st->ivs_ring = NULL;
+		RSS_INFO("IVS: %s ring stopped", RVD_NN_RING);
+		return;
+	}
 
 #ifdef IVS_DETECT
 	/* JZDL standalone — no IVS channel to stop */
@@ -635,11 +666,58 @@ static void *rvd_jzdl_thread(void *arg)
 }
 #endif
 
+/*
+ * [motion] algorithm = ring: every sub stream frame is taken and released at
+ * once (as the JZDL thread does: holding frames stalls the encoders); while a
+ * reader holds the ring, one per detect interval is published to it, NV12
+ * packed, w * h * 3 / 2 bytes. Without a reader nothing is copied. Frames come
+ * through the HAL, so this needs neither IVS_DETECT nor the SDK headers.
+ */
+static void *rvd_ring_thread(void *arg)
+{
+	rvd_state_t *st = arg;
+	int fs = st->ivs_fs_chn;
+	uint32_t fsz =
+		(uint32_t)st->streams[1].enc_cfg.width * st->streams[1].enc_cfg.height * 3 / 2;
+	rvd_ivs_rate_t rate;
+
+	rvd_ivs_rate_init(&rate, st->jzdl_interval_ms);
+	RSS_INFO("frame ring thread started (fs_chn=%d, interval %d ms)", fs, st->jzdl_interval_ms);
+	if (RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs, 1) != 0)
+		RSS_WARN("frame ring: set frame depth failed, no frames will reach the ring");
+
+	while (rss_running(st->running) && atomic_load(&st->ivs_active)) {
+		rss_frame_info_t info = {0};
+		void *frame = NULL;
+
+		if (RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, fs, &frame, &info) != 0 ||
+		    !frame) {
+			usleep(100000);
+			continue;
+		}
+		if (info.virt_addr) {
+			if (rvd_ivs_raw_wanted(&st->ivs_raw))
+				rvd_ivs_raw_serve(&st->ivs_raw, info.virt_addr, info.size,
+						  info.width, info.height);
+			if (info.size >= fsz &&
+			    rvd_ivs_ring_due(&rate, rss_ring_reader_count(st->ivs_ring),
+					     rss_timestamp_us()))
+				rss_ring_publish(st->ivs_ring, info.virt_addr, fsz,
+						 rss_timestamp_us(), 0, 1, RSS_SRC_SEQ_NONE);
+		}
+		RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs, frame);
+	}
+
+	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs, 0);
+	RSS_INFO("frame ring thread exiting");
+	return NULL;
+}
+
 void *rvd_ivs_thread(void *arg)
 {
 	rvd_state_t *st = arg;
 
-	switch (rvd_ivs_thread_mode(st->ivs_jzdl, st->ivs_algo_handle)) {
+	switch (rvd_ivs_thread_mode(st->ivs_jzdl, st->ivs_ring != NULL, st->ivs_algo_handle)) {
 	case RVD_IVS_THREAD_JZDL:
 #ifdef IVS_DETECT
 		/* JZDL standalone mode — different thread function */
@@ -647,6 +725,8 @@ void *rvd_ivs_thread(void *arg)
 #else
 		return NULL;
 #endif
+	case RVD_IVS_THREAD_RING:
+		return rvd_ring_thread(arg);
 	case RVD_IVS_THREAD_NONE:
 		/* rvd_ivs_start() failed: no channel to poll, so a poll loop
 		 * would only spin on ivs_poll_result errors */
@@ -680,19 +760,18 @@ void *rvd_ivs_thread(void *arg)
 	return NULL;
 }
 
-/* The JZDL thread holds a frame depth on fs_chn and calls GetFrame on it in a
- * loop. A second user that sets the depth (save raw) races it inside the SDK
- * and its depth reset tears the queue down under the thread (SIGSEGV in
- * libimp list_del_FSDepth). Such a user asks the thread for a frame instead. */
+/* The JZDL thread (or the frame ring thread) holds a frame depth on fs_chn and
+ * calls GetFrame on it in a loop. A second user that sets the depth (save raw)
+ * races it inside the SDK and its depth reset tears the queue down under the
+ * thread (SIGSEGV in libimp list_del_FSDepth). Such a user asks the thread for
+ * a frame instead. */
 bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn)
 {
+	bool thread = st->ivs_ring != NULL;
 #ifdef IVS_DETECT
-	return st->ivs_jzdl && atomic_load(&st->ivs_active) && fs_chn == st->ivs_fs_chn;
-#else
-	(void)st;
-	(void)fs_chn;
-	return false;
+	thread = thread || st->ivs_jzdl;
 #endif
+	return thread && atomic_load(&st->ivs_active) && fs_chn == st->ivs_fs_chn;
 }
 
 /* One NV12 frame of the JZDL channel, copied by the JZDL thread. 0 or -1 (timeout). */

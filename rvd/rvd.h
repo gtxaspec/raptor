@@ -14,6 +14,9 @@
 
 #include "rvd_ivs_raw.h"
 
+/* [motion] algorithm = ring: the ring rvd publishes NV12 frames on */
+#define RVD_NN_RING "nn"
+
 #include "rvd_osd_pos.h"
 
 #define RVD_MAX_SENSORS		3
@@ -212,6 +215,7 @@ struct rvd_state {
 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
 	void *jzdl_handle;  /* opaque JZDL context */
 	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
+	rss_ring_t *ivs_ring; /* [motion] algorithm = ring: the "nn" ring of NV12 frames */
 	int ivs_grid_x;	    /* move detection grid columns */
 	int ivs_grid_y;	    /* move detection grid rows */
 	int ivs_roi_count;  /* total ROI count for move detection */
