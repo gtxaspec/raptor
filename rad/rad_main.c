@@ -1160,8 +1160,13 @@ static void *ao_playback_thread(void *arg)
 			break;
 		}
 
-		uint64_t read_seq = 0;
+		/* Start after the newest frame: a ring that is attached late holds a
+		 * frame that was already played, or the last of a finished one, and
+		 * reading it from 0 parks on that newest frame and plays it again --
+		 * on every reattach after the idle close below, which is twice a
+		 * second for as long as the ring is left as it is. */
 		uint64_t last_write_seq = atomic_load(&hdr->write_seq);
+		uint64_t read_seq = last_write_seq + 1;
 		int idle_count = 0;
 		RSS_DEBUG("speaker ring connected");
 
