@@ -748,10 +748,24 @@ void ric_set_mode(ric_state_t *st, ric_mode_t mode)
 	st->cooldown_remaining = 3;
 	ric_baseline_settle_begin(st);
 	st->probe_recheck_polls = 0; /* re-armed when the baseline lands */
-	if (mode == RIC_MODE_DAY)
+	if (mode == RIC_MODE_DAY) {
 		st->night_gain_baseline = 0;
-	else
+		/* A probe ends with its day, here and not on the next poll
+		 * that finds day mode: day verification runs in the cooldown
+		 * and can revert this day before such a poll. The probe was
+		 * then still "active" in night, and once the day lockout
+		 * ended it read the IR-lit scene as if the LEDs were off and
+		 * called day on their light. The holdoff keeps a reverted
+		 * day from re-probing at once. */
+		if (st->probe_active) {
+			st->probe_active = false;
+			st->probe_polls_left = 0;
+			st->probe_holdoff_polls = st->settings.probe_holdoff_sec * 1000 /
+						  st->settings.poll_interval_ms;
+		}
+	} else {
 		st->day_on_trial = false; /* a trial ends with its day */
+	}
 }
 
 /*
@@ -1128,15 +1142,6 @@ void ric_poll_exposure(ric_state_t *st)
 		 * LEDs and let the now-trustworthy luma decide. A truly
 		 * dark night sits at its baseline and never probes; a probe
 		 * that finds darkness restores the LEDs and backs off. */
-		if (st->probe_active && st->current_mode != RIC_MODE_NIGHT) {
-			/* The probe ended in a day switch; LEDs already match
-			 * day mode. Arm the holdoff anyway: if day verification
-			 * reverts this switch, an immediate re-probe would blink
-			 * the IR again. */
-			st->probe_active = false;
-			st->probe_holdoff_polls = st->settings.probe_holdoff_sec * 1000 /
-						  st->settings.poll_interval_ms;
-		}
 		/* A running probe must reach its end whatever happened to the
 		 * baseline: gain recovering mid-probe clears gain_dead while
 		 * the baseline can still be 0, and the IR would stay off. */
