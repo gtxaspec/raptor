@@ -29,6 +29,23 @@ TEST image_parse_number_auto_and_absent(void)
 	PASS();
 }
 
+/* A number that is not an int, or INT_MIN itself, is no value: INT_MIN is
+ * RSS_ISP_AUTO, and a number past it must not become auto */
+TEST image_parse_refuses_numbers_outside_int(void)
+{
+	int v = 7;
+
+	ASSERT_FALSE(rvd_image_parse("-2147483648", &v));
+	ASSERT_FALSE(rvd_image_parse("-99999999999", &v));
+	ASSERT_FALSE(rvd_image_parse("99999999999", &v));
+	ASSERT_EQ(7, v);
+	ASSERT(rvd_image_parse("2147483647", &v));
+	ASSERT_EQ(2147483647, v);
+	ASSERT(rvd_image_parse("-2147483647", &v));
+	ASSERT_EQ(-2147483647, v);
+	PASS();
+}
+
 /* A HAL that publishes no caps (Novatek, or Ingenic's ae_comp): an unnamed
  * knob gets what rvd always wrote, so such a camera starts as it did */
 TEST image_no_caps_keeps_the_old_default(void)
@@ -84,6 +101,25 @@ TEST image_named_value_is_set(void)
 	PASS();
 }
 
+/* A number outside the caps is clamped to them, and said so: a setter may
+ * clamp silently, or (IMP's backlight_comp) not at all. With no caps it goes
+ * to the HAL as it is, as it always did */
+TEST image_named_number_outside_caps_is_clamped(void)
+{
+	rss_isp_knob_t caps = {.min = 0, .max = 10, .neutral = 0, .has_auto = false};
+	int v = -1;
+
+	ASSERT_EQ(RVD_IMAGE_CLAMPED, rvd_image_start_value(true, 50, &caps, 0, &v));
+	ASSERT_EQ(10, v);
+	ASSERT_EQ(RVD_IMAGE_CLAMPED, rvd_image_start_value(true, -5, &caps, 0, &v));
+	ASSERT_EQ(0, v);
+	ASSERT_EQ(RVD_IMAGE_SET, rvd_image_start_value(true, 10, &caps, 0, &v));
+	ASSERT_EQ(10, v);
+	ASSERT_EQ(RVD_IMAGE_SET, rvd_image_start_value(true, 300, NULL, 128, &v));
+	ASSERT_EQ(300, v);
+	PASS();
+}
+
 /* auto where the knob has no auto mode, or the HAL says nothing, never
  * reaches the HAL */
 TEST image_named_auto_without_auto_mode(void)
@@ -100,9 +136,11 @@ TEST image_named_auto_without_auto_mode(void)
 SUITE(image_suite)
 {
 	RUN_TEST(image_parse_number_auto_and_absent);
+	RUN_TEST(image_parse_refuses_numbers_outside_int);
 	RUN_TEST(image_no_caps_keeps_the_old_default);
 	RUN_TEST(image_caps_without_auto_sets_the_neutral);
 	RUN_TEST(image_caps_with_auto_leaves_it);
 	RUN_TEST(image_named_value_is_set);
+	RUN_TEST(image_named_number_outside_caps_is_clamped);
 	RUN_TEST(image_named_auto_without_auto_mode);
 }

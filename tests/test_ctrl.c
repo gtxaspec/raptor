@@ -1271,6 +1271,19 @@ TEST isp_knob_rejects_other_words(void)
 	PASS();
 }
 
+/* A number at or past INT_MIN is RSS_ISP_AUTO once parsed: refused, so the
+ * sentinel cannot reach a HAL without the caps check */
+TEST isp_knob_refuses_a_number_at_int_min(void)
+{
+	setup();
+	call("{\"cmd\":\"set-brightness\",\"value\":-99999999999}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT(strstr(resp, "out of range") != NULL);
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
 /* A knob in auto reads back as the neutral, named in "auto"; caps give the
  * range in the knob's own units */
 TEST isp_get_reports_auto_and_caps(void)
@@ -1691,6 +1704,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(isp_knob_auto_refused_without_auto_mode);
 	RUN_TEST(isp_knob_auto_refused_without_caps);
 	RUN_TEST(isp_knob_rejects_other_words);
+	RUN_TEST(isp_knob_refuses_a_number_at_int_min);
 	RUN_TEST(isp_get_reports_auto_and_caps);
 	RUN_TEST(isp_get_reports_an_overridden_knob);
 	RUN_TEST(isp_get_without_caps_has_empty_lists);

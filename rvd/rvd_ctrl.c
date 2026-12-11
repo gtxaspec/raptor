@@ -1168,8 +1168,13 @@ static const char *isp_knob_arg(rvd_state_t *st, const char *cmd_json, const cha
 	char word[8];
 	rss_isp_knob_t caps;
 
-	if (rss_json_get_int(cmd_json, "value", val) == 0)
+	if (rss_json_get_int(cmd_json, "value", val) == 0) {
+		/* A number at or past INT_MIN arrives as INT_MIN, which is
+		 * RSS_ISP_AUTO: it would reach the HAL without the caps check. */
+		if (*val == RSS_ISP_AUTO)
+			return "value out of range";
 		return NULL;
+	}
 	if (rss_json_get_str(cmd_json, "value", word, sizeof(word)) != 0)
 		return "need value";
 	if (strcasecmp(word, "auto") != 0)

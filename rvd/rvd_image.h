@@ -17,6 +17,10 @@
  *     Ingenic is the 128 (or 0) rvd always wrote;
  *   - the HAL publishes no caps for the knob: the value rvd always wrote.
  *
+ * A number the config names outside the knob's caps is clamped to them, and
+ * the caller says so: a HAL setter may clamp silently or not at all (IMP's
+ * backlight_comp takes any uint32).
+ *
  * So a camera whose HAL predates the caps, or does not publish them for a
  * knob, starts exactly as it did.
  */
@@ -24,6 +28,8 @@
 #ifndef RVD_IMAGE_H
 #define RVD_IMAGE_H
 
+#include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -32,7 +38,8 @@
 
 /*
  * A config value: true with *out set for a number or "auto" (RSS_ISP_AUTO),
- * false for an empty or non-numeric value, which is treated as absent.
+ * false for an empty or non-numeric value, or a number outside int that is
+ * not RSS_ISP_AUTO's own (INT_MIN would read as auto).
  */
 static inline bool rvd_image_parse(const char *s, int *out)
 {
@@ -45,8 +52,9 @@ static inline bool rvd_image_parse(const char *s, int *out)
 		*out = RSS_ISP_AUTO;
 		return true;
 	}
+	errno = 0;
 	v = strtol(s, &end, 0);
-	if (end == s || *end)
+	if (end == s || *end || errno == ERANGE || v <= INT_MIN || v > INT_MAX)
 		return false;
 	*out = (int)v;
 	return true;
@@ -56,6 +64,8 @@ typedef enum {
 	RVD_IMAGE_SET,	   /* set the knob to *out */
 	RVD_IMAGE_LEAVE,   /* leave it as the tuning has it */
 	RVD_IMAGE_NO_AUTO, /* the config asks for auto on a knob without one */
+	RVD_IMAGE_CLAMPED, /* the config's number is outside the caps: set *out,
+			      the nearest end of the range */
 } rvd_image_action_t;
 
 /*
@@ -67,8 +77,13 @@ static inline rvd_image_action_t
 rvd_image_start_value(bool named, int val, const rss_isp_knob_t *caps, int legacy, int *out)
 {
 	if (named) {
-		if (val == RSS_ISP_AUTO && !(caps && caps->has_auto))
-			return RVD_IMAGE_NO_AUTO;
+		if (val == RSS_ISP_AUTO) {
+			if (!(caps && caps->has_auto))
+				return RVD_IMAGE_NO_AUTO;
+		} else if (caps && (val < caps->min || val > caps->max)) {
+			*out = val < caps->min ? caps->min : caps->max;
+			return RVD_IMAGE_CLAMPED;
+		}
 		*out = val;
 		return RVD_IMAGE_SET;
 	}
