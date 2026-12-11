@@ -25,6 +25,10 @@
 #define RVD_STATS_INTERVAL_US 30000000 /* 30s */
 #define RVD_REAP_INTERVAL_US  10000000 /* 10s */
 #define RVD_UTC_INTERVAL_US   5000000  /* 5s — UTC mapping refresh */
+#define RVD_RECOVER_ERROR_COUNT 20     /* consecutive poll failures that count
+					* as a wedge */
+#define RVD_RECOVER_MIN_INTERVAL_US				       \
+	30000000LL /* wall-clock floor between recoveries of one stream */
 
 /*
  * Publish the media-clock→UTC mapping so consumers can stamp frames
@@ -252,6 +256,29 @@ void *rvd_encoder_thread(void *arg)
 			if (++poll_errors == 10)
 				RSS_WARN("stream%d: enc_poll failing (chn %d, last=%d)", idx,
 					 s->chn, ret);
+			/*
+			 * Video channel, recovery enabled, and enc_poll keeps
+			 * erroring: ask the main thread for a channel recreate.
+			 *
+			 * Timeouts and hard failures arrive here together and
+			 * cannot be told apart from inside — enc_poll collapses
+			 * both into one negative. In the known wedge the
+			 * failures are immediate, so 20 rounds of 1s timeout
+			 * put ~20s of honest timeout between the warn and the
+			 * recreate; immediate failures trip it fast. The
+			 * counter resets on any success, so the idle-timeout
+			 * noise of a healthy encoder (on-demand video stops,
+			 * sensor idle stretches) never accumulates.
+			 */
+			if (!s->is_jpeg && st->enc_recovery && poll_errors >=
+								   RVD_RECOVER_ERROR_COUNT) {
+				bool expected = false;
+				if (atomic_compare_exchange_strong(
+					    &st->enc_recovery_pending[idx], &expected, true))
+					RSS_WARN("stream%d: encoder wedged (%d consecutive "
+						 "poll failures); requesting channel recovery",
+						 idx, poll_errors);
+			}
 			continue;
 		}
 		poll_errors = 0;
@@ -595,6 +622,44 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 					 s->fs_cfg.nr_vbs);
 				s->vbs_fallback_tried = true;
 				rvd_stream_restart_vbs_fallback(st, i);
+			}
+		}
+
+		/*
+		 * Wedged-encoder recovery. The encoder threads raise
+		 * enc_recovery_pending when enc_poll fails continuously;
+		 * recreating the channel is the proven fix (same HAL steps a
+		 * stream-restart runs), and this is the only thread that may
+		 * run it — it serializes with control-socket restarts the
+		 * same way the VBS fallback above does. A stale ring is left
+		 * in place: stream-restart never destroys the ring, and rwd
+		 * reconnecting to a freshly repopulated one is exactly how
+		 * it rides through a manual restart today.
+		 */
+		if (st->enc_recovery) {
+			for (int i = 0; i < st->stream_count; i++) {
+				if (!atomic_load(&st->enc_recovery_pending[i]))
+					continue;
+				atomic_store(&st->enc_recovery_pending[i], false);
+				int64_t now_us = rss_timestamp_us();
+				/* Backstop against a chattering wedge: one
+				 * recreate per floor interval per stream. If
+				 * the channel wedges again immediately, the
+				 * encoder thread raises the flag again after
+				 * its failure count and the next pass of this
+				 * loop takes it — no faster than this floor. */
+				if (now_us - st->enc_recovery_last_us[i] <
+				    RVD_RECOVER_MIN_INTERVAL_US) {
+					RSS_TRACE("stream%d: recovery request within "
+						  "%ds of the last one; skipping",
+						  i,
+						  (int)(RVD_RECOVER_MIN_INTERVAL_US / 1000000));
+					continue;
+				}
+				RSS_WARN("stream%d: recovering wedged encoder channel", i);
+				st->enc_recovery_last_us[i] = now_us;
+				if (rvd_stream_recover(st, i) != 0)
+					RSS_ERROR("stream%d: encoder recovery failed", i);
 			}
 		}
 

@@ -1217,6 +1217,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 	int def_h = sensor_h > 0 ? sensor_h : 1080;
 	int sub_w = def_w > 640 ? 640 : def_w / 2;
 	int sub_h = def_h > 360 ? 360 : def_h / 2;
+	st->enc_recovery = rss_config_get_bool(cfg, "rvd", "enc_recovery", true);
 	st->stream_count = 0;
 	int enc_grp_counter = 0; /* sequential encoder group assignment */
 
