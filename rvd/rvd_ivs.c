@@ -31,6 +31,7 @@
 #include "rvd.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
+#include "rvd_model_conf.h"
 
 #ifdef IVS_DETECT
 /* FrameSource direct access — for JZDL standalone inference.
@@ -124,11 +125,16 @@ int rvd_ivs_start(rvd_state_t *st)
 			    sizeof(jp.model_path));
 		jp.width = w;
 		jp.height = h;
-		jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 4);
-		jp.conf_threshold =
-			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
-		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
+		rvd_model_conf_t mc;
+		rvd_model_conf_open(&mc, cfg, jp.model_path);
+		int keys_ok = rvd_model_keys(&mc, &jp, st->jzdl_names, sizeof(st->jzdl_names),
+					     st->jzdl_name);
+		rvd_model_conf_close(&mc);
+		if (keys_ok != RSS_OK)
+			return RSS_ERR;
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+		if (st->jzdl_interval_ms < 0)
+			st->jzdl_interval_ms = 0;
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {

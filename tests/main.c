@@ -49,6 +49,7 @@ extern SUITE(streams_suite);
 extern SUITE(ivs_poll_suite);
 extern SUITE(ivs_rate_suite);
 extern SUITE(ivs_raw_suite);
+extern SUITE(model_conf_suite);
 extern SUITE(rmd_track_suite);
 extern SUITE(rmd_tracker_suite);
 
@@ -106,6 +107,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(ethcam_suite);
 	RUN_SUITE(ivs_rate_suite);
 	RUN_SUITE(ivs_raw_suite);
+	RUN_SUITE(model_conf_suite);
 	RUN_SUITE(rmd_track_suite);
 	RUN_SUITE(rmd_tracker_suite);
 	GREATEST_MAIN_END();
