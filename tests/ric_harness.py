@@ -1324,6 +1324,87 @@ def scenario_probe_raise_keeps_ev(stub, watch):
     ric.stop()
 
 
+def _room_model(stub, watch, stop, scenes):
+    """Answer get-exposure from what the camera itself does: the day
+    table in day mode, the IR-lit night table with the LEDs on, and the
+    night table with the LEDs off (an ambient probe). `scenes` maps
+    "day", "ir" and "probe" to a scene and may be swapped while running."""
+    while not stop.is_set():
+        modes = stub.modes_since(0)
+        mode = modes[-1] if modes else "day"
+        led = last_value(watch.since(0), IRLED)
+        if mode == "day":
+            sc = scenes["day"]
+        else:
+            sc = scenes["ir"] if led == "1" else scenes["probe"]
+        if stub.scene != sc:
+            stub.set_scene(**sc)
+        time.sleep(0.02)
+
+
+# A dim room lit by a screen, as a T41 (Wyze Cam v4: T41NQ, OS04D10)
+# reads it: with the IR off on the night table the probe sees luma over
+# night_luma at a gain under night_gain, so it calls day; the day table
+# then reads the same room at a gain over night_gain, so day
+# verification sends it back. The IR-lit night table reads luma over
+# night_luma at a gain under half night_gain. Gains in total_gain's
+# [24.8] (256 = 1x): that firmware read them in log2 Q16, and its
+# profile's night_gain 350000 there is 10373 here.
+TWO_TABLES_CONF = (LUMA_CONF.replace("night_gain = 80000", "night_gain = 10373")
+                   + "probe_gain_pct = 95\nprobe_holdoff_sec = 1\nprobe_recheck_sec = 2\n")
+
+
+def two_tables_scenes():
+    return {
+        "day": dict(luma=52, gain=24176, ev=140000, valid_mask=63),
+        "ir": dict(luma=40, gain=860, ev=5915, valid_mask=63),
+        "probe": dict(luma=32, gain=1497, ev=10317, valid_mask=63),
+    }
+
+
+def scenario_probe_ends_with_day(stub, watch):
+    """A probe ends with the day it produces. Day verification runs in
+    the cooldown after the switch, so it can revert the day before any
+    later poll sees day mode; the probe was then still "active" in
+    night, and once the day lockout ended it read the IR-lit scene (luma
+    over night_luma with the LEDs on) as if the IR were off and called
+    day on the LEDs' light. Here the first probe's day fails, and from
+    then on the room reads dark with the IR off: no day may follow."""
+    scenes = two_tables_scenes()
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("probeendsday", TWO_TABLES_CONF)
+    try:
+        if not ric.wait_running():
+            result(False, "probe ends with day: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "probe ends with day: night entry", str(stub.modes_since(mm)))
+            return
+        ok = wait_for(lambda: "day verification failed" in ric.read_log(), 20)
+        result(ok, "probe ends with day: the probe's day fails verification",
+               ric.read_log()[-400:])
+        if not ok:
+            return
+        # From here the room is dark with the IR off.
+        scenes["probe"] = dict(luma=5, gain=17608, ev=200000, valid_mask=63)
+        if not wait_for(lambda: stub.modes_since(mm)[-1:] == ["night"], 3):
+            result(False, "probe ends with day: back in night", str(stub.modes_since(mm)))
+            return
+        mn = stub.mark()
+        # the day lockout (30 polls) and a few probes past it
+        time.sleep((30 + 20) * POLL_MS / 1000.0)
+        result("day" not in stub.modes_since(mn),
+               "probe ends with day: no day on the IR-lit scene after the lockout",
+               "modes=%s log=%s" % (stub.modes_since(mn), ric.read_log()[-600:]))
+    finally:
+        stop.set()
+        ric.stop()
+
+
 def scenario_recheck_rearm(stub, watch):
     """Shortening probe_recheck_sec at runtime must re-arm the running
     countdown: the bench sets a short interval mid-night to bound its
@@ -3965,6 +4046,7 @@ def main():
         scenario_probe_blind,
         scenario_probe_raise_keeps_ev,
         scenario_recheck_rearm,
+        scenario_probe_ends_with_day,
         scenario_ctrl,
         scenario_ctrl_extras,
         scenario_manual_gpio,
