@@ -154,6 +154,9 @@ static void load_config(ric_state_t *st)
 	c->probe_blind_sec =
 		cfg_clamp("probe_blind_sec",
 			  rss_config_get_int(cfg, "ircut", "probe_blind_sec", 300), 0, 86400);
+	c->probe_reject_sec =
+		cfg_clamp("probe_reject_sec",
+			  rss_config_get_int(cfg, "ircut", "probe_reject_sec", 7200), 0, 86400);
 
 	/* ADC thresholds (trigger=adc) */
 	c->adc_channel = rss_config_get_int(cfg, "ircut", "adc_channel", 0);
