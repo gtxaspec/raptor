@@ -792,8 +792,8 @@ static bool extra_ring_name_ok(const rvd_state_t *st, const char *name, int upto
 		    name[i] != '_')
 			return false;
 	if (strcmp(name, "main") == 0 || strcmp(name, "sub") == 0 ||
-	    strncmp(name, "jpeg", 4) == 0 || strncmp(name, "audio", 5) == 0 ||
-	    (name[0] == 's' && isdigit((unsigned char)name[1])))
+	    strcmp(name, RVD_NN_RING) == 0 || strncmp(name, "jpeg", 4) == 0 ||
+	    strncmp(name, "audio", 5) == 0 || (name[0] == 's' && isdigit((unsigned char)name[1])))
 		return false;
 	for (int i = 0; i < upto; i++)
 		if (st->streams[i].is_extra && strcmp(st->streams[i].ring_type, name) == 0)
