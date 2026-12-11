@@ -159,7 +159,8 @@ trap cleanup EXIT
 
 start_stack() { # start_stack <suffix> [preload]
     sfx="$1"; preload="$2"
-    mkdir -p /var/run/rss 2>/dev/null || true
+    mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
+    [ -w /var/run/rss ] || { echo "  FAIL  /var/run/rss is not writable: no daemon can open its socket"; exit 1; }
     rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null || true
     rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null || true
     "$OUT/create_rings" --skip-video > "$LOG/rings-$sfx.log" 2>&1 &
