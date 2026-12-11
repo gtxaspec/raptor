@@ -13,15 +13,22 @@
 #      net-fallback suite
 #   5. Leak/race detection (lifecycle soak)
 #
+# Each stage after the build belongs to exactly one group (STAGE_GROUPS
+# below; --list prints it). --group runs stages 0 and 1, then that
+# group's stages; without it every group runs, one after another, as
+# before. Run groups side by side only on separate machines (CI's
+# runners): on one host they share rings, sockets and ports.
+#
 # Usage:
 #   ./tests/test-all.sh                   # quick pass (~2 min)
 #   ./tests/test-all.sh --soak 300        # with 5-min leak soak
 #   ./tests/test-all.sh --tsan            # TSAN instead of ASAN
 #   ./tests/test-all.sh --tsan --soak 300 # full TSAN soak
+#   ./tests/test-all.sh --group ric       # one group
+#   ./tests/test-all.sh --list            # the groups and their stages
 #
-# CI:
-#   job asan:  ./tests/test-all.sh --soak 300
-#   job tsan:  ./tests/test-all.sh --tsan --soak 300
+# CI (tests.yml): one job per sanitizer and group,
+#   ./tests/test-all.sh [--tsan] --group <group> --soak 300
 #
 
 set -euo pipefail
@@ -32,19 +39,54 @@ RAPTOR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOAK=0
 SAN_MODE="asan"
 VERBOSE=""
+GROUP="all"
+LIST=0
+
+# Every stage after the build, in run order: group, stage function
+# (stage_<name>), what it is. The run and --list both read this table,
+# so a stage is in exactly one group.
+STAGE_GROUPS="
+core      siblings      sibling repo tests (raptor-ipc, raptor-common, raptor-hal)
+core      unit          unit tests
+core      integration   integration tests
+ric       ric           ric behavior suite
+media     rac           rac beep suite
+media     rcd           rcd external cameras
+media     rmr           rmr front + rear recording
+security  rsd           rsd security suite
+security  rwd           rwd security suite
+security  rhd           rhd client handling suite
+security  s31raptor     S31raptor hooks
+stress    fuzz          fuzz (pre-auth parsers)
+stress    net_fallback  net fallback (IPv6-first, IPv4 fallback)
+soak      leak          leak/race check
+"
+GROUPS_KNOWN="$(echo "$STAGE_GROUPS" | awk 'NF && !seen[$1]++ {printf "%s ", $1}')all"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --soak) SOAK="$2"; shift 2 ;;
         --tsan) SAN_MODE="tsan"; shift ;;
         --verbose|-v) VERBOSE="--verbose"; shift ;;
+        --group) GROUP="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+        --list) LIST=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [--soak <seconds>] [--tsan] [--verbose]"
+            echo "Usage: $0 [--soak <seconds>] [--tsan] [--verbose] [--group <$(echo "$GROUPS_KNOWN" | tr ' ' '|')>] [--list]"
             exit 0
             ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+if [ "$LIST" = 1 ]; then
+    echo "$STAGE_GROUPS" | awk 'NF { g = $1; s = $2; $1 = ""; $2 = ""; sub(/^ +/, ""); printf "%-9s %-13s %s\n", g, s, $0 }'
+    exit 0
+fi
+
+case " $GROUPS_KNOWN " in
+    *" $GROUP "*) ;;
+    *) echo "Unknown group: $GROUP (one of: $GROUPS_KNOWN)"; exit 1 ;;
+esac
 
 PASS=0
 FAIL=0
@@ -64,8 +106,105 @@ stage_fail() {
     echo ""
 }
 
+UNIT_SAN="address"
+if [ "$SAN_MODE" = "tsan" ]; then
+    UNIT_SAN="thread"
+fi
+
+# ── Stage 2: Sibling repo tests ──
+
+stage_siblings() {
+    echo "=== Stage 2: Sibling repo tests ==="
+    for repo in raptor-ipc raptor-common raptor-hal; do
+        REPO_DIR="$RAPTOR_DIR/../$repo"
+        if [ -d "$REPO_DIR/tests" ]; then
+            if (cd "$REPO_DIR/tests" && make clean > /dev/null 2>&1 && make tests SAN="$UNIT_SAN" > /dev/null 2>&1 && ./tests 2>/dev/null); then
+                stage_pass "$repo tests ($UNIT_SAN)"
+            else
+                stage_fail "$repo tests ($UNIT_SAN)"
+            fi
+        else
+            echo "  $repo/tests not found, skipping"
+        fi
+    done
+}
+
+# ── Stage 3: Unit tests ──
+
+stage_unit() {
+    echo "=== Stage 3: Unit tests ==="
+    if (cd "$RAPTOR_DIR/tests" && make clean > /dev/null 2>&1 && make tests SAN="$UNIT_SAN" > /dev/null 2>&1 && ./tests 2>/dev/null); then
+        stage_pass "unit tests ($UNIT_SAN)"
+    else
+        stage_fail "unit tests ($UNIT_SAN)"
+    fi
+}
+
+# ── Stage 4: Integration tests, then the daemon suites ──
+
+stage_integration() {
+    echo "=== Stage 4: Integration tests ==="
+    if "$SCRIPT_DIR/test-integration.sh"; then
+        stage_pass "integration tests"
+    else
+        stage_fail "integration tests"
+    fi
+}
+
+# A suite script, its pass/fail named as in the summary.
+run_suite() {
+    if "$SCRIPT_DIR/$1"; then
+        stage_pass "$2"
+    else
+        stage_fail "$2"
+    fi
+}
+
+stage_ric() { run_suite test-ric.sh "ric behavior suite"; }
+stage_rac() { run_suite test-rac.sh "rac beep suite"; }
+stage_rcd() { run_suite test-rcd.sh "rcd external cameras"; }
+stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
+stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
+stage_rwd() { run_suite test-rwd.sh "rwd security suite"; }
+stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }
+stage_s31raptor() { run_suite test-s31raptor.sh "S31raptor hooks"; }
+stage_fuzz() { run_suite test-fuzz.sh "fuzz (pre-auth parsers)"; }
+stage_net_fallback() { run_suite test-net-fallback.sh "net fallback (IPv6-first, IPv4 fallback)"; }
+
+# ── Stage 5: Leak / race detection ──
+
+stage_leak() {
+    echo "=== Stage 5: Leak/race detection ==="
+    LEAK_ARGS=""
+    if [ "$SAN_MODE" = "tsan" ]; then
+        LEAK_ARGS="--tsan"
+    fi
+    if [ "$SOAK" -gt 0 ]; then
+        LEAK_ARGS="$LEAK_ARGS --duration $SOAK"
+    fi
+    if [ -n "$VERBOSE" ]; then
+        LEAK_ARGS="$LEAK_ARGS $VERBOSE"
+    fi
+    # shellcheck disable=SC2086  # LEAK_ARGS is a word list
+    if "$SCRIPT_DIR/test-leak.sh" $LEAK_ARGS; then
+        stage_pass "leak/race check"
+    else
+        stage_fail "leak/race check"
+    fi
+}
+
+# Every stage function is in the table once: a new stage with no group,
+# or one listed twice, would otherwise run in no CI job or in two.
+for fn in $(declare -F | awk '$3 ~ /^stage_/ && $3 != "stage_pass" && $3 != "stage_fail" { print substr($3, 7) }'); do
+    n=$(echo "$STAGE_GROUPS" | awk -v s="$fn" '$2 == s' | wc -l)
+    if [ "$n" -ne 1 ]; then
+        echo "stage_$fn is in STAGE_GROUPS $n times, not once"
+        exit 1
+    fi
+done
+
 echo "========================================"
-echo " raptor test suite ($SAN_MODE)"
+echo " raptor test suite ($SAN_MODE, group $GROUP)"
 echo "========================================"
 echo ""
 
@@ -158,128 +297,14 @@ else
     fi
 fi
 
-# ── Stage 2: Sibling repo tests ──
+# ── The stages of the group, in table order ──
 
-echo "=== Stage 2: Sibling repo tests ==="
-
-UNIT_SAN="address"
-if [ "$SAN_MODE" = "tsan" ]; then
-    UNIT_SAN="thread"
-fi
-
-for repo in raptor-ipc raptor-common raptor-hal; do
-    REPO_DIR="$RAPTOR_DIR/../$repo"
-    if [ -d "$REPO_DIR/tests" ]; then
-        if (cd "$REPO_DIR/tests" && make clean > /dev/null 2>&1 && make tests SAN="$UNIT_SAN" > /dev/null 2>&1 && ./tests 2>/dev/null); then
-            stage_pass "$repo tests ($UNIT_SAN)"
-        else
-            stage_fail "$repo tests ($UNIT_SAN)"
-        fi
-    else
-        echo "  $repo/tests not found, skipping"
+while read -r stage_group stage_name _; do
+    [ -n "$stage_group" ] || continue
+    if [ "$GROUP" = "all" ] || [ "$GROUP" = "$stage_group" ]; then
+        "stage_$stage_name" </dev/null
     fi
-done
-
-# ── Stage 3: Unit tests ──
-
-echo "=== Stage 3: Unit tests ==="
-
-if (cd "$RAPTOR_DIR/tests" && make clean > /dev/null 2>&1 && make tests SAN="$UNIT_SAN" > /dev/null 2>&1 && ./tests 2>/dev/null); then
-    stage_pass "unit tests ($UNIT_SAN)"
-else
-    stage_fail "unit tests ($UNIT_SAN)"
-fi
-
-# ── Stage 4: Integration tests ──
-
-echo "=== Stage 4: Integration tests ==="
-
-if "$SCRIPT_DIR/test-integration.sh"; then
-    stage_pass "integration tests"
-else
-    stage_fail "integration tests"
-fi
-
-if "$SCRIPT_DIR/test-ric.sh"; then
-    stage_pass "ric behavior suite"
-else
-    stage_fail "ric behavior suite"
-fi
-
-if "$SCRIPT_DIR/test-rac.sh"; then
-    stage_pass "rac beep suite"
-else
-    stage_fail "rac beep suite"
-fi
-
-if "$SCRIPT_DIR/test-rcd.sh"; then
-    stage_pass "rcd external cameras"
-else
-    stage_fail "rcd external cameras"
-fi
-
-if "$SCRIPT_DIR/test-rmr-multi.sh"; then
-    stage_pass "rmr front + rear recording"
-else
-    stage_fail "rmr front + rear recording"
-fi
-
-if "$SCRIPT_DIR/test-rsd.sh"; then
-    stage_pass "rsd security suite"
-else
-    stage_fail "rsd security suite"
-fi
-
-if "$SCRIPT_DIR/test-rwd.sh"; then
-    stage_pass "rwd security suite"
-else
-    stage_fail "rwd security suite"
-fi
-
-if "$SCRIPT_DIR/test-rhd.sh"; then
-    stage_pass "rhd client handling suite"
-else
-    stage_fail "rhd client handling suite"
-fi
-
-if "$SCRIPT_DIR/test-s31raptor.sh"; then
-    stage_pass "S31raptor hooks"
-else
-    stage_fail "S31raptor hooks"
-fi
-
-if "$SCRIPT_DIR/test-fuzz.sh"; then
-    stage_pass "fuzz (pre-auth parsers)"
-else
-    stage_fail "fuzz (pre-auth parsers)"
-fi
-
-if "$SCRIPT_DIR/test-net-fallback.sh"; then
-    stage_pass "net fallback (IPv6-first, IPv4 fallback)"
-else
-    stage_fail "net fallback (IPv6-first, IPv4 fallback)"
-fi
-
-# ── Stage 5: Leak / race detection ──
-
-echo "=== Stage 5: Leak/race detection ==="
-
-LEAK_ARGS=""
-if [ "$SAN_MODE" = "tsan" ]; then
-    LEAK_ARGS="--tsan"
-fi
-if [ "$SOAK" -gt 0 ]; then
-    LEAK_ARGS="$LEAK_ARGS --duration $SOAK"
-fi
-if [ -n "$VERBOSE" ]; then
-    LEAK_ARGS="$LEAK_ARGS $VERBOSE"
-fi
-
-if "$SCRIPT_DIR/test-leak.sh" $LEAK_ARGS; then
-    stage_pass "leak/race check"
-else
-    stage_fail "leak/race check"
-fi
+done <<< "$STAGE_GROUPS"
 
 # ── Summary ──
 
@@ -290,6 +315,7 @@ echo "========================================"
 echo " Results: $PASS passed, $FAIL failed"
 echo " Time:    ${ELAPSED}s"
 echo " Mode:    $SAN_MODE"
+echo " Group:   $GROUP"
 if [ "$SOAK" -gt 0 ]; then
     echo " Soak:    ${SOAK}s"
 fi
