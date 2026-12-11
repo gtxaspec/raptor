@@ -1176,6 +1176,7 @@ static void *ao_playback_thread(void *arg)
 
 			uint32_t length = 0;
 			rss_ring_slot_t meta;
+			uint64_t pre_seq = read_seq;
 			int ret =
 				rss_ring_read(ring, &read_seq, buf, hdr->data_size, &length, &meta);
 			if (ret == -EAGAIN) {
@@ -1198,6 +1199,15 @@ static void *ao_playback_thread(void *arg)
 				}
 				ret = rss_ring_read(ring, &read_seq, buf, hdr->data_size, &length,
 						    &meta);
+			}
+			if (ret == RSS_EOVERFLOW && read_seq == pre_seq) {
+				/* A reader that fell behind is moved to the newest frame by
+				 * the read itself; one that did not move was refused because
+				 * the writer replaced the ring (its incarnation changed), and
+				 * the old mapping answers EOVERFLOW for good. Reopen it by
+				 * name, as rsd does; retrying here spun forever. */
+				RSS_DEBUG("speaker ring replaced, reopening");
+				break;
 			}
 			if (ret != 0) {
 				if (ret != -EAGAIN)
