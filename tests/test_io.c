@@ -48,6 +48,7 @@ int __real_fsync(int fd);
 static int sync_delay_ms;
 static int sync_fail_fd = -1;
 static int sync_count;
+static int sync_started; /* flushes begun, before their delay */
 static int sync_log_n;
 static struct {
 	char kind;
@@ -66,6 +67,7 @@ static void log_sync(char kind, int fd)
 
 int __wrap_fdatasync(int fd)
 {
+	__atomic_add_fetch(&sync_started, 1, __ATOMIC_SEQ_CST);
 	if (sync_delay_ms)
 		usleep((useconds_t)sync_delay_ms * 1000);
 	log_sync('d', fd);
@@ -93,6 +95,7 @@ static void sync_reset(int delay_ms)
 	sync_delay_ms = delay_ms;
 	sync_fail_fd = -1;
 	sync_count = 0;
+	__atomic_store_n(&sync_started, 0, __ATOMIC_SEQ_CST);
 	sync_log_n = 0;
 }
 
@@ -517,6 +520,35 @@ TEST io_close_clean_is_quiet(void)
 	PASS();
 }
 
+/* A sync queued while the same file's flush runs is run in turn: the
+ * running flush may have started before the writes it is to cover */
+TEST io_sync_during_flush_runs_again(void)
+{
+	char a[64];
+	int fd = tmp_fd(a, sizeof(a));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	sync_reset(200);
+	ASSERT_EQ(0, rmr_io_write(io, fd, "a", 1));
+	rmr_io_sync(io, fd);
+	for (int i = 0; i < 200 && !__atomic_load_n(&sync_started, __ATOMIC_SEQ_CST); i++)
+		usleep(1000);
+	ASSERTm("the flush did not start", __atomic_load_n(&sync_started, __ATOMIC_SEQ_CST));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "b", 1));
+	rmr_io_sync(io, fd);
+	rmr_io_drain(io);
+	int n = 0;
+	for (int i = 0; i < sync_log_n; i++)
+		n += sync_log[i].fd == fd && sync_log[i].kind == 'd';
+	sync_reset(0);
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	unlink(a);
+	ASSERT_EQ(2, n);
+	PASS();
+}
+
 SUITE(io_suite)
 {
 	RUN_TEST(io_room_reports_free_space);
@@ -534,4 +566,5 @@ SUITE(io_suite)
 	RUN_TEST(io_sync_error_reported);
 	RUN_TEST(io_close_fsync_failure_still_closes);
 	RUN_TEST(io_close_clean_is_quiet);
+	RUN_TEST(io_sync_during_flush_runs_again);
 }

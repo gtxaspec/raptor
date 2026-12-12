@@ -288,8 +288,10 @@ static int dio_patch(struct direct *d, struct iovec *iov, int cnt, uint64_t off)
 /* Called with the lock held */
 static void hand_to_sync(rmr_io_t *io, int fd, int kind)
 {
+	/* the entry at sq_rd is running while sync_busy: its flush may have
+	 * started before the writes this sync covers */
 	if (kind == OP_SYNC)
-		for (uint32_t i = io->sq_rd; i != io->sq_wr; i++)
+		for (uint32_t i = io->sq_rd + io->sync_busy; i != io->sq_wr; i++)
 			if (io->sq[i & (SYNC_Q - 1)].fd == fd)
 				return; /* not started yet: it covers this one too */
 	while (io->sq_wr - io->sq_rd == SYNC_Q)
