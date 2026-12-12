@@ -37,8 +37,13 @@
 #define RCD_SOCK	RSS_RUN_DIR "/rcd.sock"
 #define RCD_DHCP_CONF	RSS_RUN_DIR "/rcd-udhcpd.conf"
 #define RCD_DHCP_LEASES RSS_RUN_DIR "/rcd-udhcpd.leases"
-#define RCD_MAX_CAMS	4
-#define RCD_MAX_SLOT	2 /* consumers know s1_* and s2_* */
+/* Build-time limits; the defaults suit a camera with rear modules. */
+#ifndef RCD_MAX_CAMS
+#define RCD_MAX_CAMS 4
+#endif
+#ifndef RCD_MAX_SLOT
+#define RCD_MAX_SLOT 2 /* consumers know s1_* and s2_* */
+#endif
 #define RCD_STALL_US	3000000
 #define RCD_UTC_US	5000000
 #define RCD_RETRY_US	2000000
@@ -46,7 +51,7 @@
 
 extern char **environ;
 
-static const rcd_driver_t *const drivers[] = {&rcd_drv_ethcam};
+static const rcd_driver_t *const drivers[] = {&rcd_drv_ethcam, &rcd_drv_rtsp};
 
 enum { ST_IDLE, ST_CONNECTING, ST_STREAMING, ST_ERROR };
 static const char *const state_name[] = {"idle", "connecting", "streaming", "error"};
@@ -353,7 +358,7 @@ static void *cam_thread(void *arg)
 			if (rs.power_gpio < 0)
 				rcd_error(c, "needs a power cycle to stream again (no power_gpio)");
 			power_cycle("a camera needs a fresh boot to stream again", true);
-		} else if (failed >= RCD_POWER_AFTER) {
+		} else if (failed >= RCD_POWER_AFTER && !c->driver->network) {
 			power_cycle("a camera did not come up", true);
 			failed = 0;
 		}
@@ -430,7 +435,7 @@ static void dhcp_start(void)
 		start, end, RCD_DHCP_LEASES,
 		rss_config_get_str(rs.cfg, "cameras", "netmask", "255.255.255.0"));
 	for (int i = 0; i < rs.cam_count; i++) {
-		if (rs.cams[i].mac[0])
+		if (rs.cams[i].mac[0] && rs.cams[i].ip[0])
 			fprintf(f, "static_lease %s %s\n", rs.cams[i].mac, rs.cams[i].ip);
 	}
 	fclose(f);
@@ -515,7 +520,7 @@ static int load_camera(rcd_cam_t *c, int index)
 	}
 	rss_strlcpy(c->ip, rss_config_get_str(rs.cfg, sec, "ip", ""), sizeof(c->ip));
 	struct in_addr a;
-	if (inet_pton(AF_INET, c->ip, &a) != 1) {
+	if ((c->ip[0] || !c->driver->network) && inet_pton(AF_INET, c->ip, &a) != 1) {
 		RSS_ERROR("%s: bad ip '%s'", sec, c->ip);
 		return -1;
 	}

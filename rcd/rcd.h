@@ -41,6 +41,10 @@ typedef struct {
 	/* The camera streams once per power-up (Novatek EthCam): after a
 	 * session that streamed, the core power-cycles it before the next. */
 	bool one_session_per_boot;
+	/* The camera is reached over the network by a URL, not on the camera
+	 * link: its ip key may be left out, and the core never power-cycles the
+	 * link's supply for it (that supply feeds the link's cameras). */
+	bool network;
 } rcd_driver_t;
 
 typedef struct {
@@ -119,5 +123,6 @@ int rcd_send_all(int fd, const void *data, size_t len, int timeout_ms);
 /* ── Drivers ── */
 
 extern const rcd_driver_t rcd_drv_ethcam;
+extern const rcd_driver_t rcd_drv_rtsp;
 
 #endif
