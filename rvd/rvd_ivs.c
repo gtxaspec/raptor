@@ -31,7 +31,6 @@
 #include "rvd.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
-#include "rvd_model_conf.h"
 
 #ifdef IVS_DETECT
 /* FrameSource direct access — for JZDL standalone inference.
@@ -125,13 +124,20 @@ int rvd_ivs_start(rvd_state_t *st)
 			    sizeof(jp.model_path));
 		jp.width = w;
 		jp.height = h;
-		rvd_model_conf_t mc;
-		rvd_model_conf_open(&mc, cfg, jp.model_path);
-		int keys_ok = rvd_model_keys(&mc, &jp, st->jzdl_names, sizeof(st->jzdl_names),
-					     st->jzdl_name);
-		rvd_model_conf_close(&mc);
-		if (keys_ok != RSS_OK)
+		/* model keys from raptor.conf and the model's own conf (raptor-common) */
+		rss_model_keys_t mk;
+		if (rss_model_keys_load(&mk, cfg, jp.model_path) != 0)
 			return RSS_ERR;
+		_Static_assert(RSS_MODEL_MAX_CLASSES == RSS_IVS_MAX_CLASSES, "class count");
+		_Static_assert(sizeof(mk.anchors) == sizeof(jp.anchors), "anchor layout");
+		jp.num_classes = mk.num_classes;
+		jp.conf_threshold = mk.conf_threshold;
+		jp.nms_threshold = mk.nms_threshold;
+		memcpy(jp.class_threshold, mk.class_threshold, sizeof(jp.class_threshold));
+		memcpy(jp.anchors, mk.anchors, sizeof(jp.anchors));
+		jp.preprocess = mk.preprocess == RSS_MODEL_LETTERBOX ? RSS_IVS_PREPROCESS_LETTERBOX
+								     : RSS_IVS_PREPROCESS_STRETCH;
+		st->jzdl_keys = mk; /* class names for ivs-detections */
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
 		if (st->jzdl_interval_ms < 0)
 			st->jzdl_interval_ms = 0;
