@@ -561,6 +561,19 @@ check_contains "get-wb" "mode" "$OUT/raptorctl" rvd get-wb
 check_contains "get-exposure" "total_gain" "$OUT/raptorctl" rvd get-exposure
 check_contains "get-exposure validity" "valid_mask" "$OUT/raptorctl" rvd get-exposure
 check_contains "set-brightness" "ok" "$OUT/raptorctl" rvd set-brightness 200
+# raptorctl sends a knob value that is not a number as a word, for rvd to
+# take ("auto") or refuse: through strtol a typo arrived as 0, a valid value
+check_contains "set-contrast with a word is refused" "value must be a number or auto" \
+    "$OUT/raptorctl" rvd set-contrast bright
+check_contains "set-brightness auto refused with no caps" "no auto mode" \
+    "$OUT/raptorctl" rvd set-brightness auto
+check_contains "set-ae-comp takes a negative number" "ok" "$OUT/raptorctl" rvd set-ae-comp -5
+check_contains "get-isp reports caps" '"caps"' "$OUT/raptorctl" rvd get-isp
+check_contains "set-brightness at INT_MIN is not auto" "value out of range" \
+    "$OUT/raptorctl" rvd set-brightness -99999999999
+# an [image] knob the config leaves out is listed with the value rvd starts it at
+check_contains "rvd lists an unset [image] knob" '"sharpness":"128"' \
+    "$OUT/raptorctl" -j '{"daemon":"rvd","cmd":"config-get-section","section":"image"}'
 
 # Config
 check_contains "config-show" "config" "$OUT/raptorctl" rvd config

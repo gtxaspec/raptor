@@ -1116,6 +1116,76 @@ static int handle_encoder_advanced_cmd(const char *cmd, const char *cmd_json, rv
 
 /* ── ISP commands ── */
 
+/*
+ * get-isp's knob report. A knob the ISP runs from the tuning's curve reads back
+ * RSS_ISP_AUTO: its value becomes the tuning's neutral, which is what the
+ * picture is near, and its name goes in "auto", so the reply's values stay
+ * numbers for every reader. "caps" gives each knob's range in its own units,
+ * where the HAL publishes it.
+ */
+struct isp_knob_val {
+	const char *name;
+	int *val;
+};
+
+static void isp_knobs_report(rvd_state_t *st, cJSON *r, const struct isp_knob_val *k)
+{
+	cJSON *autos = cJSON_CreateArray();
+	cJSON *caps_obj = cJSON_CreateObject();
+
+	for (; k->name; k++) {
+		rss_isp_knob_t caps;
+		bool have = st->ops->isp_get_knob_caps &&
+			    st->ops->isp_get_knob_caps(st->hal_ctx, k->name, &caps) == RSS_OK;
+		if (*k->val == RSS_ISP_AUTO) {
+			*k->val = have ? caps.neutral : 0;
+			cJSON_AddItemToArray(autos, cJSON_CreateString(k->name));
+		}
+		if (have) {
+			cJSON *c = cJSON_CreateObject();
+			cJSON_AddNumberToObject(c, "min", (double)caps.min);
+			cJSON_AddNumberToObject(c, "max", (double)caps.max);
+			cJSON_AddNumberToObject(c, "neutral", (double)caps.neutral);
+			cJSON_AddBoolToObject(c, "auto", caps.has_auto);
+			cJSON_AddBoolToObject(c, "enabled", caps.enabled);
+			cJSON_AddBoolToObject(c, "overridden", caps.overridden);
+			cJSON_AddItemToObject(caps_obj, k->name, c);
+		}
+	}
+	cJSON_AddItemToObject(r, "auto", autos);
+	cJSON_AddItemToObject(r, "caps", caps_obj);
+}
+
+/*
+ * The value of a set-<knob>: a number in the knob's own units, or the word
+ * "auto". Auto reaches the HAL only where its caps say the knob has an auto
+ * mode; a HAL that publishes no caps never sees RSS_ISP_AUTO, since its
+ * setters predate the sentinel and would take it for a number.
+ * 0 with *val set, or an error message.
+ */
+static const char *isp_knob_arg(rvd_state_t *st, const char *cmd_json, const char *knob, int *val)
+{
+	char word[8];
+	rss_isp_knob_t caps;
+
+	if (rss_json_get_int(cmd_json, "value", val) == 0) {
+		/* A number at or past INT_MIN arrives as INT_MIN, which is
+		 * RSS_ISP_AUTO: it would reach the HAL without the caps check. */
+		if (*val == RSS_ISP_AUTO)
+			return "value out of range";
+		return NULL;
+	}
+	if (rss_json_get_str(cmd_json, "value", word, sizeof(word)) != 0)
+		return "need value";
+	if (strcasecmp(word, "auto") != 0)
+		return "value must be a number or auto";
+	if (!st->ops->isp_get_knob_caps ||
+	    st->ops->isp_get_knob_caps(st->hal_ctx, knob, &caps) != RSS_OK || !caps.has_auto)
+		return "this knob has no auto mode";
+	*val = RSS_ISP_AUTO;
+	return NULL;
+}
+
 static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
 			  int resp_size)
 {
@@ -1137,6 +1207,29 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_error(resp, resp_size, "need value");                         \
 	}
 
+/* ISP_KNOB_N / ISP_KNOB: an image knob, which also takes "auto" */
+#define ISP_KNOB_N(name, knob, fn)                                                                 \
+	if (strcmp(cmd, name) == 0) {                                                              \
+		const char *err = isp_knob_arg(st, cmd_json, knob, &val);                          \
+		int ret;                                                                           \
+		if (err)                                                                           \
+			return rss_ctrl_resp_error(resp, resp_size, err);                          \
+		if (sensor_idx >= 0)                                                               \
+			ret = RSS_HAL_CALL(st->ops, fn##_n, st->hal_ctx, sensor_idx, val);         \
+		else                                                                               \
+			ret = RSS_HAL_CALL(st->ops, fn, st->hal_ctx, val);                         \
+		return fmt_hal_result(resp, resp_size, ret);                                       \
+	}
+
+#define ISP_KNOB(name, knob, fn)                                                                   \
+	if (strcmp(cmd, name) == 0) {                                                              \
+		const char *err = isp_knob_arg(st, cmd_json, knob, &val);                          \
+		if (err)                                                                           \
+			return rss_ctrl_resp_error(resp, resp_size, err);                          \
+		return fmt_hal_result(resp, resp_size,                                             \
+				      RSS_HAL_CALL(st->ops, fn, st->hal_ctx, val));                \
+	}
+
 /* ISP_SET: single-sensor only (no _n variant) */
 #define ISP_SET(name, fn)                                                                          \
 	if (strcmp(cmd, name) == 0) {                                                              \
@@ -1147,19 +1240,19 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_error(resp, resp_size, "need value");                         \
 	}
 
-	ISP_SET_N("set-brightness", isp_set_brightness)
-	ISP_SET_N("set-contrast", isp_set_contrast)
-	ISP_SET_N("set-saturation", isp_set_saturation)
-	ISP_SET_N("set-sharpness", isp_set_sharpness)
-	ISP_SET_N("set-hue", isp_set_hue)
-	ISP_SET_N("set-sinter", isp_set_sinter_strength)
-	ISP_SET_N("set-temper", isp_set_temper_strength)
-	ISP_SET("set-dpc", isp_set_dpc_strength)
-	ISP_SET("set-drc", isp_set_drc_strength)
-	ISP_SET("set-highlight-depress", isp_set_highlight_depress)
-	ISP_SET("set-backlight-comp", isp_set_backlight_comp)
-	ISP_SET("set-defog-strength", isp_set_defog_strength)
-	ISP_SET_N("set-ae-comp", isp_set_ae_comp)
+	ISP_KNOB_N("set-brightness", "brightness", isp_set_brightness)
+	ISP_KNOB_N("set-contrast", "contrast", isp_set_contrast)
+	ISP_KNOB_N("set-saturation", "saturation", isp_set_saturation)
+	ISP_KNOB_N("set-sharpness", "sharpness", isp_set_sharpness)
+	ISP_KNOB_N("set-hue", "hue", isp_set_hue)
+	ISP_KNOB_N("set-sinter", "sinter", isp_set_sinter_strength)
+	ISP_KNOB_N("set-temper", "temper", isp_set_temper_strength)
+	ISP_KNOB("set-dpc", "dpc_strength", isp_set_dpc_strength)
+	ISP_KNOB("set-drc", "drc_strength", isp_set_drc_strength)
+	ISP_KNOB("set-highlight-depress", "highlight_depress", isp_set_highlight_depress)
+	ISP_KNOB("set-backlight-comp", "backlight_comp", isp_set_backlight_comp)
+	ISP_KNOB("set-defog-strength", "defog_strength", isp_set_defog_strength)
+	ISP_KNOB_N("set-ae-comp", "ae_comp", isp_set_ae_comp)
 	ISP_SET_N("set-max-again", isp_set_max_again)
 	ISP_SET_N("set-max-dgain", isp_set_max_dgain)
 	ISP_SET_N("set-hflip", isp_set_hflip)
@@ -1168,6 +1261,8 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 	ISP_SET("set-wdr", isp_wdr_enable)
 	ISP_SET_N("set-antiflicker", isp_set_antiflicker)
 
+#undef ISP_KNOB_N
+#undef ISP_KNOB
 #undef ISP_SET_N
 #undef ISP_SET
 
@@ -1255,8 +1350,8 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 	}
 
 	if (strcmp(cmd, "get-isp") == 0) {
-		uint8_t bri = 0, con = 0, sat = 0, shp = 0, hue = 0, sin = 0, tem = 0;
-		uint8_t dpc = 0, drc = 0, hld = 0, blc = 0, dfg = 0;
+		int bri = 0, con = 0, sat = 0, shp = 0, hue = 0, sin = 0, tem = 0;
+		int dpc = 0, drc = 0, hld = 0, blc = 0, dfg = 0;
 		int hf = 0, vf = 0, ae = 0;
 		uint32_t again = 0, dgain = 0;
 		RSS_HAL_CALL(st->ops, isp_get_brightness, st->hal_ctx, &bri);
@@ -1281,6 +1376,23 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
+		isp_knobs_report(st, r,
+				 (struct isp_knob_val[]){
+					 {"brightness", &bri},
+					 {"contrast", &con},
+					 {"saturation", &sat},
+					 {"sharpness", &shp},
+					 {"hue", &hue},
+					 {"sinter", &sin},
+					 {"temper", &tem},
+					 {"ae_comp", &ae},
+					 {"dpc_strength", &dpc},
+					 {"drc_strength", &drc},
+					 {"highlight_depress", &hld},
+					 {"backlight_comp", &blc},
+					 {"defog_strength", &dfg},
+					 {NULL, NULL},
+				 });
 		cJSON_AddNumberToObject(r, "brightness", (double)bri);
 		cJSON_AddNumberToObject(r, "contrast", (double)con);
 		cJSON_AddNumberToObject(r, "saturation", (double)sat);
