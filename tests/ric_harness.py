@@ -1324,6 +1324,419 @@ def scenario_probe_raise_keeps_ev(stub, watch):
     ric.stop()
 
 
+def _room_model(stub, watch, stop, scenes):
+    """Answer get-exposure from what the camera itself does: the day
+    table in day mode, the IR-lit night table with the LEDs on, and the
+    night table with the LEDs off (an ambient probe). `scenes` maps
+    "day", "ir" and "probe" to a scene and may be swapped while running."""
+    while not stop.is_set():
+        modes = stub.modes_since(0)
+        mode = modes[-1] if modes else "day"
+        led = last_value(watch.since(0), IRLED)
+        if mode == "day":
+            sc = scenes["day"]
+        else:
+            sc = scenes["ir"] if led == "1" else scenes["probe"]
+        if stub.scene != sc:
+            stub.set_scene(**sc)
+        time.sleep(0.02)
+
+
+# A dim room lit by a screen, as a T41 (Wyze Cam v4: T41NQ, OS04D10)
+# reads it: with the IR off on the night table the probe sees luma over
+# night_luma at a gain under night_gain, so it calls day; the day table
+# then reads the same room at a gain over night_gain, so day
+# verification sends it back. The IR-lit night table reads luma over
+# night_luma at a gain under half night_gain. Gains in total_gain's
+# [24.8] (256 = 1x): that firmware read them in log2 Q16, and its
+# profile's night_gain 350000 there is 10373 here.
+TWO_TABLES_CONF = (LUMA_CONF.replace("night_gain = 80000", "night_gain = 10373")
+                   + "probe_gain_pct = 95\nprobe_holdoff_sec = 1\nprobe_recheck_sec = 2\n")
+
+
+def two_tables_scenes():
+    return {
+        "day": dict(luma=52, gain=24176, ev=140000, valid_mask=63),
+        "ir": dict(luma=40, gain=860, ev=5915, valid_mask=63),
+        "probe": dict(luma=32, gain=1497, ev=10317, valid_mask=63),
+    }
+
+
+def scenario_probe_ends_with_day(stub, watch):
+    """A probe ends with the day it produces. Day verification runs in
+    the cooldown after the switch, so it can revert the day before any
+    later poll sees day mode; the probe was then still "active" in
+    night, and once the day lockout ended it read the IR-lit scene (luma
+    over night_luma with the LEDs on) as if the IR were off and called
+    day on the LEDs' light. Here the first probe's day fails, and from
+    then on the room reads dark with the IR off: no day may follow."""
+    scenes = two_tables_scenes()
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("probeendsday", TWO_TABLES_CONF)
+    try:
+        if not ric.wait_running():
+            result(False, "probe ends with day: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "probe ends with day: night entry", str(stub.modes_since(mm)))
+            return
+        ok = wait_for(lambda: "day verification failed" in ric.read_log(), 20)
+        result(ok, "probe ends with day: the probe's day fails verification",
+               ric.read_log()[-400:])
+        if not ok:
+            return
+        # From here the room is dark with the IR off.
+        scenes["probe"] = dict(luma=5, gain=17608, ev=200000, valid_mask=63)
+        if not wait_for(lambda: stub.modes_since(mm)[-1:] == ["night"], 3):
+            result(False, "probe ends with day: back in night", str(stub.modes_since(mm)))
+            return
+        mn = stub.mark()
+        # the day lockout (30 polls) and a few probes past it
+        time.sleep((30 + 20) * POLL_MS / 1000.0)
+        result("day" not in stub.modes_since(mn),
+               "probe ends with day: no day on the IR-lit scene after the lockout",
+               "modes=%s log=%s" % (stub.modes_since(mn), ric.read_log()[-600:]))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_two_tables(stub, watch):
+    """The TWO_TABLES room: the probe calls day, verification sends it
+    back, and nothing changes. After one failed day a probe may switch
+    again only when the room is clearly brighter than that probe saw.
+    Readings are a Wyze Cam v4's (T41NQ, OS04D10)."""
+    scenes = two_tables_scenes()
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("twotables", TWO_TABLES_CONF)
+    try:
+        if not ric.wait_running():
+            result(False, "two tables: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "two tables: night entry", str(stub.modes_since(mm)))
+            return
+        mn = stub.mark()
+        time.sleep(40)
+        days = stub.modes_since(mn).count("day")
+        result(days <= 1,
+               "two tables: one failed day, then no more day switches in 40 s",
+               "day switches=%d log=%s" % (days, ric.read_log()[-600:]))
+        result("is no brighter than the failed day's" in ric.read_log(),
+               "two tables: later probes are held to the failed day's reading",
+               ric.read_log()[-600:])
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(waits and max(waits) == 8,
+               "two tables: the rechecks back off to 4x probe_recheck_sec and no further",
+               "waits=%s" % waits)
+        st = ric_status()
+        result(st is not None and st.get("state") == "night",
+               "two tables: the room holds night", str(st))
+        # Dawn: the probe now reads clearly brighter than the rejected
+        # one, and the day table clears night_gain: a day that sticks.
+        md = stub.mark()
+        scenes["probe"] = dict(luma=70, gain=911, ev=4000, valid_mask=63)
+        scenes["day"] = dict(luma=80, gain=2123, ev=30000, valid_mask=63)
+        scenes["ir"] = dict(luma=75, gain=737, ev=3500, valid_mask=63)
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 90)
+        result(ok, "two tables: a clearly brighter room still reaches day",
+               ric.read_log()[-400:])
+        if ok:
+            time.sleep(3)
+            result(stub.modes_since(md)[-1] == "day",
+                   "two tables: that day sticks", str(stub.modes_since(md)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_no_ev_dawn(stub, watch):
+    """The same guard where the HAL reports no EV (SigmaStar: valid_mask
+    without the EV bit). At first light a probe calls day, and the day
+    table, with the filter back in, reads a gain over night_gain, so the
+    day fails. Later the sun is up: AE has cut gain and exposure by two
+    orders of magnitude but holds luma near its target, so luma is not
+    "clearly brighter" than the failed probe's. Gain x exposure is, and
+    the camera must reach a day that sticks. Readings are an SSC377D
+    bullet camera's (GC4653), from a morning when a luma-only test kept
+    five units in night until a forced day, with its gains brought to
+    total_gain's [24.8] (256 = 1x; that HAL reported 1024 = 1x)."""
+    conf = (LUMA_CONF.replace("night_gain = 80000", "night_gain = 10000")
+            + "probe_gain_pct = 95\nprobe_holdoff_sec = 1\nprobe_recheck_sec = 2\n")
+    no_ev = 55  # gain, time, luma, wb: no EV
+    scenes = {
+        "day": dict(luma=80, gain=11250, exposure_us=33000, valid_mask=no_ev),
+        "ir": dict(luma=85, gain=5000, exposure_us=33000, valid_mask=no_ev),
+        "probe": dict(luma=82, gain=4600, exposure_us=33000, valid_mask=no_ev),
+    }
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("noevdawn", conf)
+    try:
+        if not ric.wait_running():
+            result(False, "no-EV dawn: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "no-EV dawn: night entry", str(stub.modes_since(mm)))
+            return
+        mf = stub.mark()
+        ok = wait_for(lambda: "probe's day failed" in ric.read_log(), 40)
+        result(ok, "no-EV dawn: the first-light day fails", ric.read_log()[-400:])
+        if not ok:
+            return
+        time.sleep(3)
+        result(stub.modes_since(mf)[-1:] == ["night"],
+               "no-EV dawn: back in night after the failed day", str(stub.modes_since(mf)))
+        # Morning comes in steps of half the gain. Each step dips the
+        # IR-lit gain under probe_gain_pct of the baseline, so a probe
+        # runs, and the baseline is resampled after it, as on the
+        # cameras: the day ratio (25 % of the baseline) never fires. AE
+        # holds luma at its target the whole way, so only gain x
+        # exposure shows the room getting brighter.
+        steps = [
+            (2500, 2300, 7500, 33000),
+            (1250, 1150, 3750, 33000),
+            (625, 575, 1875, 33000),
+            (312, 287, 750, 8000),
+            (260, 265, 257, 1100),
+        ]
+        md = stub.mark()
+        for ir_g, probe_g, day_g, exp in steps:
+            scenes["ir"] = dict(luma=87, gain=ir_g, exposure_us=exp, valid_mask=no_ev)
+            scenes["probe"] = dict(luma=84, gain=probe_g, exposure_us=exp, valid_mask=no_ev)
+            scenes["day"] = dict(luma=88, gain=day_g, exposure_us=exp, valid_mask=no_ev)
+            if wait_for(lambda: "day" in stub.modes_since(md), 15):
+                break
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 30)
+        result(ok, "no-EV dawn: daylight reaches day on gain x exposure",
+               ric.read_log()[-600:])
+        if ok:
+            time.sleep(5)
+            result(stub.modes_since(md)[-1] == "day",
+                   "no-EV dawn: that day sticks", str(stub.modes_since(md)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+# IR washes the room to the AE floor with the filter out (gain 1x, ev 1),
+# so no dip can show daylight and only the blind probe ends the night:
+# the case where a reading that can never be beaten would hold night all
+# day. The day table reads the room dark until daylight comes.
+BLIND_CONF = LUMA_CONF + "probe_blind_sec = 2\nprobe_holdoff_sec = 1\n"
+DARK = dict(luma=6, gain=8192, ev=50000000)
+
+
+def _transient_then_daylight(stub, watch, name, conf, transient, daylight, ir=None,
+                             dark_probes=0):
+    """Night on an IR-washed floor baseline; a probe sees `transient`
+    (headlights) and calls a day that fails, since the day table reads
+    the room dark; then daylight comes, with the IR off reading
+    `daylight` on both tables. `dark_probes` probes find the room dark
+    before the transient. Returns (ric, stop, the mode mark at the
+    failure, scenes) for the caller to judge, or None after reporting a
+    setup failure."""
+    scenes = {"day": dict(luma=120, gain=500, ev=4000),
+              "ir": ir or dict(luma=72, gain=256, ev=1),
+              "probe": dict(DARK)}
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric(name, conf)
+    if not ric.wait_running():
+        result(False, "%s: ric start" % name, "no 'ric running'")
+        stop.set()
+        ric.stop()
+        return None
+    time.sleep(0.5)
+    mm = stub.mark()
+    scenes["day"] = dict(DARK)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "%s: night entry" % name, str(stub.modes_since(mm)))
+        stop.set()
+        ric.stop()
+        return None
+    if not wait_for(lambda: "AE floor" in ric.read_log(), 4):
+        result(False, "%s: a floor baseline" % name, ric.read_log()[-300:])
+        stop.set()
+        ric.stop()
+        return None
+    if not wait_for(lambda: ric.read_log().count("probe found darkness") >= dark_probes,
+                    4 + 4 * dark_probes):
+        result(False, "%s: dark probes before the transient" % name, ric.read_log()[-300:])
+        stop.set()
+        ric.stop()
+        return None
+    scenes["probe"] = dict(transient)
+    ok = wait_for(lambda: "day verification failed" in ric.read_log(), 10)
+    result(ok, "%s: the transient's day fails" % name, ric.read_log()[-400:])
+    if not ok:
+        stop.set()
+        ric.stop()
+        return None
+    mf = stub.mark()
+    scenes["probe"] = dict(daylight)
+    scenes["day"] = dict(daylight)
+    return ric, stop, mf, scenes
+
+
+def scenario_probe_floor_transient(stub, watch):
+    """Headlights reach a probe: the room reads at the AE floor (gain 1x,
+    ev 1, luma high), the probe calls day, and the day table, the lights
+    gone, sends it back. Kept as the reading to beat, that floor could
+    never be beaten, and a camera whose only way back is the probe would
+    hold night through the day. A failed day at the floor keeps nothing:
+    the daylight that follows reaches day. Once with EV, once where only
+    gain and exposure are reported (gain 1x). And with no EV, a transient
+    just over the floor (gain 300 at 100 us) is kept, while the daylight
+    after it reads gain 1x at a longer exposure: no less gain x exposure
+    and no more luma, but AE at its floor is as bright as AE can tell,
+    so it is brighter than any kept reading: day, not the expiry."""
+    legs = [
+        ("floor-ev", dict(luma=200, gain=256, ev=1), dict(luma=120, gain=256, ev=1)),
+        ("floor-gain",
+         dict(luma=200, gain=256, exposure_us=100, valid_mask=55),
+         dict(luma=120, gain=256, exposure_us=150, valid_mask=55)),
+        ("floor-daylight",
+         dict(luma=200, gain=300, exposure_us=100, valid_mask=55),
+         dict(luma=120, gain=256, exposure_us=150, valid_mask=55)),
+    ]
+    for name, transient, daylight in legs:
+        ir = None if name == "floor-ev" else dict(luma=72, gain=256, exposure_us=20000,
+                                                  valid_mask=55)
+        r = _transient_then_daylight(stub, watch, name, BLIND_CONF, transient, daylight, ir)
+        if r is None:
+            continue
+        ric, stop, mf, _ = r
+        try:
+            if name == "floor-daylight":
+                result("a probe needs a room brighter than ev 0 gx 30000" in ric.read_log(),
+                       "%s: a failed day just over the floor is kept" % name,
+                       ric.read_log()[-400:])
+            else:
+                result("at the AE floor" in ric.read_log()
+                       and "a probe needs" not in ric.read_log(),
+                       "%s: a failed day at the AE floor keeps no reading" % name,
+                       ric.read_log()[-400:])
+            # the day lockout (30 polls), then a blind probe (2 s)
+            ok = wait_for(lambda: "day" in stub.modes_since(mf), 15)
+            result(ok, "%s: daylight after the transient reaches day" % name,
+                   ric.read_log()[-500:])
+            if ok:
+                time.sleep(3)
+                result(stub.modes_since(mf)[-1] == "day",
+                       "%s: that day sticks" % name, str(stub.modes_since(mf)))
+        finally:
+            stop.set()
+            ric.stop()
+
+
+def scenario_probe_reject_expires(stub, watch):
+    """A transient near the floor (gain just over 1x, ev 2) is kept as
+    the reading to beat, and the daylight after it reads no brighter:
+    the reading binds for probe_reject_sec and no longer, so the day
+    comes once it expires."""
+    conf = BLIND_CONF + "probe_reject_sec = 20\n"
+    r = _transient_then_daylight(stub, watch, "rejectexpiry", conf,
+                                 dict(luma=200, gain=300, ev=2),
+                                 dict(luma=120, gain=300, ev=2))
+    if r is None:
+        return
+    ric, stop, mf, _ = r
+    try:
+        result("for 20s a probe needs a room brighter than ev 2" in ric.read_log(),
+               "reject expiry: the failed day's reading is kept",
+               ric.read_log()[-400:])
+        ok = wait_for(lambda: "expired after 20s" in ric.read_log(), 24)
+        result(ok, "reject expiry: the reading expires after probe_reject_sec",
+               ric.read_log()[-500:])
+        if not ok:
+            return
+        log = ric.read_log()
+        before = log[:log.index("expired after 20s")]
+        held = before[before.index("day verification failed"):]
+        result("is no brighter than the failed day's" in held,
+               "reject expiry: until then the daylight probes are held to it",
+               held[-600:])
+        days_before = stub.modes_since(mf).count("day")
+        result(days_before == 0, "reject expiry: no day before the expiry",
+               str(stub.modes_since(mf)))
+        ok = wait_for(lambda: "day" in stub.modes_since(mf), 8)
+        result(ok, "reject expiry: daylight reaches day once it expires",
+               ric.read_log()[-500:])
+        if ok:
+            time.sleep(3)
+            result(stub.modes_since(mf)[-1] == "day",
+                   "reject expiry: that day sticks", str(stub.modes_since(mf)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_dawn_latency(stub, watch):
+    """How long a dawn waits after one failed day, at worst. While no
+    day has failed, a dark recheck keeps its interval. After one, the
+    interval recheck doubles its wait each time the room reads no
+    brighter, up to 4x: daylight that comes just after a dark recheck
+    waits 4 x probe_blind_sec for the next one (with the default 300 s,
+    20 minutes), plus the probe itself. Here probe_blind_sec is 2 s."""
+    r = _transient_then_daylight(stub, watch, "dawnlatency", BLIND_CONF,
+                                 dict(luma=60, gain=2000, ev=500), dict(DARK),
+                                 dark_probes=2)
+    if r is None:
+        return
+    ric, stop, mf, scenes = r
+    try:
+        log = ric.read_log()
+        early = log[:log.index("day verification failed")]
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", early)]
+        result(waits and set(waits) == {2},
+               "dawn latency: before a failed day, dark rechecks keep their interval",
+               "waits=%s" % waits)
+        ok = wait_for(lambda: len(re.findall(r"next recheck in 8s", ric.read_log())) >= 2, 40)
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(ok and max(waits) == 8,
+               "dawn latency: after it, the rechecks back off to 4x and no further",
+               "waits=%s" % waits)
+        if not ok:
+            return
+        # Daylight right after a dark recheck: the worst case.
+        n = len(re.findall(r"probe found darkness", ric.read_log()))
+        if not wait_for(lambda: len(re.findall(r"probe found darkness", ric.read_log())) > n, 12):
+            result(False, "dawn latency: a dark recheck to start from", ric.read_log()[-400:])
+            return
+        md = stub.mark()
+        t0 = time.monotonic()
+        daylight = dict(luma=120, gain=300, ev=2)
+        scenes["probe"] = daylight
+        scenes["day"] = daylight
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 20)
+        dt = time.monotonic() - t0
+        # 4 x 2 s from the baseline after the dark recheck (the restored
+        # IR's cooldown and settling, about 6 polls), then the probe:
+        # settle, hysteresis and the switch (8 polls)
+        bound = 8 + (6 + 8) * POLL_MS / 1000.0 + 3.5
+        result(ok and dt <= bound,
+               "dawn latency: daylight after a dark recheck reaches day within "
+               "4x probe_blind_sec and the probe (%.1f s, bound %.1f s)" % (dt, bound),
+               ric.read_log()[-500:])
+    finally:
+        stop.set()
+        ric.stop()
+
+
 def scenario_recheck_rearm(stub, watch):
     """Shortening probe_recheck_sec at runtime must re-arm the running
     countdown: the bench sets a short interval mid-night to bound its
@@ -1466,7 +1879,9 @@ def scenario_zero_exposure(stub, watch):
         ric.stop()
         return
     mm = stub.mark()
-    time.sleep(2.5)
+    # ric warns after ten empty polls (2 s here), then never again
+    wait_for(lambda: "no valid gain, luma or ev" in ric.read_log(), 5)
+    time.sleep(1.0)
     modes = stub.modes_since(mm)
     result(
         "night" not in modes,
@@ -1481,6 +1896,46 @@ def scenario_zero_exposure(stub, watch):
     ok = r is not None and r.get("state") == "night"
     ev_ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "1", 3)
     result(ok and ev_ok, "zero exposure: manual override still actuates", str(r))
+    ric.stop()
+
+
+def scenario_readback_late(stub, watch):
+    """A HAL that answers nothing until its first frame (Infinity6C says
+    "busy" until its 3A runs) is not a HAL without a readback: a few
+    empty polls at start must not be reported as one, and the dark scene
+    that follows must still drive night. A readback that does go missing
+    long enough to be reported is reported back when it returns."""
+    dark = dict(luma=3, gain=1000, ev=0, valid_mask=EXPOSURE_VALID_AE_LUMA)
+    empty = dict(luma=0, gain=0, ev=0, valid_mask=0)
+    stub.set_scene_sequence([empty] * 3 + [dark])
+    ric = Ric("readback-late", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-late: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 6)
+    result(ok, "readback late by 3 polls: the dark scene drives night",
+           str(stub.modes_since(mm)))
+    result("no valid gain, luma or ev" not in ric.read_log(),
+           "readback late by 3 polls is not reported missing",
+           ric.read_log()[-300:])
+    ric.stop()
+
+    stub.set_scene_sequence([empty] * 15 + [dark])
+    ric = Ric("readback-back", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-back: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 8)
+    log = ric.read_log()
+    warned = "no valid gain, luma or ev" in log
+    back = "exposure readback from rvd is back" in log
+    result(ok and warned and back,
+           "readback missing 15 polls: warned, said it is back, then night",
+           "night=%s warned=%s back=%s" % (ok, warned, back))
     ric.stop()
 
 
@@ -3923,6 +4378,12 @@ def main():
         scenario_probe_blind,
         scenario_probe_raise_keeps_ev,
         scenario_recheck_rearm,
+        scenario_probe_ends_with_day,
+        scenario_probe_two_tables,
+        scenario_probe_no_ev_dawn,
+        scenario_probe_floor_transient,
+        scenario_probe_reject_expires,
+        scenario_probe_dawn_latency,
         scenario_ctrl,
         scenario_ctrl_extras,
         scenario_manual_gpio,
@@ -3941,6 +4402,7 @@ def main():
         scenario_photo_interference,
         scenario_photo_no_ev,
         scenario_zero_exposure,
+        scenario_readback_late,
         scenario_valid_zero_luma,
         scenario_partial_fields,
         scenario_adc,
