@@ -4,9 +4,6 @@
 
 #include "rai_state.h"
 
-#include <errno.h>
-#include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 void rai_state_init(rai_state_t *s)
@@ -102,50 +99,4 @@ cJSON *rai_state_detections_json(rai_state_t *s)
 		cJSON_AddItemToArray(arr, item);
 	}
 	return r;
-}
-
-const char *rai_motion_key(rss_config_t *cfg, rss_config_t *model, const char *key, const char *def)
-{
-	const char *own = rss_config_get_str(cfg, "motion", key, NULL);
-	const char *side = model ? rss_config_get_str(model, "motion", key, NULL) : NULL;
-
-	if (own && *own)
-		return own;
-	if (side && *side)
-		return side;
-	return def;
-}
-
-int rai_parse_floats(const char *text, float *out, int max)
-{
-	const char *p = text;
-	int n = 0;
-
-	if (!text)
-		return -1;
-	while (*p == ' ')
-		p++;
-	if (!*p)
-		return 0;
-	for (;;) {
-		char *end;
-		float v;
-
-		errno = 0;
-		v = strtof(p, &end);
-		if (end == p || errno || !isfinite(v))
-			return -1;
-		if (n < max)
-			out[n] = v;
-		n++;
-		p = end;
-		while (*p == ' ')
-			p++;
-		if (!*p)
-			break;
-		if (*p != ',')
-			return -1;
-		p++;
-	}
-	return n > max ? max : n;
 }

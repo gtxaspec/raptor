@@ -46,14 +46,4 @@ void rai_state_update(rai_state_t *s, const rss_ivs_detect_result_t *r, int64_t 
 cJSON *rai_state_status_json(rai_state_t *s);
 cJSON *rai_state_detections_json(rai_state_t *s);
 
-/* A [motion] key: raptor.conf's value, else the model's own conf's (model, may
- * be NULL), else def. An empty value counts as unset (the web UI writes empty
- * fields), so a model's facts reach rai unless the camera sets them. */
-const char *rai_motion_key(rss_config_t *cfg, rss_config_t *model, const char *key,
-			   const char *def);
-
-/* "a,b,c" into out[0..max-1]; returns how many numbers were read, or -1 if
- * the text is not a plain comma-separated list of numbers. */
-int rai_parse_floats(const char *text, float *out, int max);
-
 #endif /* RAI_STATE_H */

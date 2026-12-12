@@ -9,12 +9,11 @@
  * core pinning and a model crash stay out of the stream path.
  *
  * Config: [rai] enabled (off by default; S31raptor starts it), and the model
- * keys rvd's yolo mode reads from [motion]: model, num_classes,
- * conf_threshold, nms_threshold (percent), and optionally class_thresholds
- * (percent per class, comma-separated) and anchors_8 / anchors_16 /
- * anchors_32 (3 w,h pairs each, model input pixels). A model's own conf
- * (X.conf or X.bin.conf beside model = X.bin, its [motion] section) supplies
- * the keys raptor.conf leaves unset or empty.
+ * keys rvd's yolo mode reads from [motion] (model, num_classes, thresholds,
+ * class_thresholds, anchors_8/16/32, preprocess), read through
+ * raptor-common's rss_model_keys_load(): a model's own conf (X.conf or
+ * X.bin.conf beside model = X.bin) supplies the keys raptor.conf leaves unset
+ * or empty. An unknown preprocess stops rai.
  */
 
 #include <errno.h>
@@ -29,6 +28,7 @@
 #include <raptor_hal_nn.h>
 #include <rss_common.h>
 #include <rss_ipc.h>
+#include <rss_model_conf.h>
 
 #include "rai_state.h"
 
@@ -84,61 +84,30 @@ static double now_ms(void)
 	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
-/* the model's own conf: X.conf, else X.bin.conf, beside model = X.bin (NULL if none) */
-static rss_config_t *model_conf_load(const char *model, char *path, size_t n)
+/* the [motion] model keys through raptor-common's parser (the same one rvd's
+ * in-process detector uses); -1 on an unknown preprocess */
+static int load_param(rai_ctx_t *ctx)
 {
-	size_t len = strlen(model);
-	rss_config_t *mc = NULL;
-
-	if (len > 4 && strcmp(model + len - 4, ".bin") == 0) {
-		snprintf(path, n, "%.*s.conf", (int)(len - 4), model);
-		mc = rss_config_load(path);
-	}
-	if (!mc) {
-		snprintf(path, n, "%s.conf", model);
-		mc = rss_config_load(path);
-	}
-	return mc;
-}
-
-static void load_param(rai_ctx_t *ctx)
-{
-	rss_config_t *cfg = ctx->cfg, *mc;
 	rss_ivs_jzdl_param_t *p = &ctx->param;
-	char mpath[300];
-	float t[RSS_IVS_MAX_CLASSES];
-	int n;
+	rss_model_keys_t mk;
 
 	memset(p, 0, sizeof(*p));
 	rss_strlcpy(p->model_path,
-		    rss_config_get_str(cfg, "motion", "model",
+		    rss_config_get_str(ctx->cfg, "motion", "model",
 				       "/usr/share/models/magik_model_yolov5.bin"),
 		    sizeof(p->model_path));
-	mc = model_conf_load(p->model_path, mpath, sizeof(mpath));
-	if (mc)
-		RSS_INFO("model conf %s: defaults for [motion] keys left unset", mpath);
-	p->num_classes = atoi(rai_motion_key(cfg, mc, "num_classes", "4"));
-	p->conf_threshold = atoi(rai_motion_key(cfg, mc, "conf_threshold", "40")) / 100.0f;
-	p->nms_threshold = atoi(rai_motion_key(cfg, mc, "nms_threshold", "50")) / 100.0f;
-	n = rai_parse_floats(rai_motion_key(cfg, mc, "class_thresholds", ""), t,
-			     RSS_IVS_MAX_CLASSES);
-	if (n < 0)
-		RSS_WARN("[motion] class_thresholds is not a list of numbers: ignored");
-	for (int i = 0; i < n; i++)
-		p->class_threshold[i] = t[i] / 100.0f;
-	for (int si = 0; si < 3; si++) {
-		char key[16];
-		float a[6];
-
-		snprintf(key, sizeof(key), "anchors_%d", 8 << si);
-		n = rai_parse_floats(rai_motion_key(cfg, mc, key, ""), a, 6);
-		if (n == 6)
-			memcpy(p->anchors[si], a, sizeof(a));
-		else if (n != 0)
-			RSS_WARN("[motion] %s needs 3 w,h pairs: ignored", key);
-	}
-	if (mc)
-		rss_config_free(mc);
+	if (rss_model_keys_load(&mk, ctx->cfg, p->model_path) != 0)
+		return -1;
+	_Static_assert(RSS_MODEL_MAX_CLASSES == RSS_IVS_MAX_CLASSES, "class count");
+	_Static_assert(sizeof(mk.anchors) == sizeof(p->anchors), "anchor layout");
+	p->num_classes = mk.num_classes;
+	p->conf_threshold = mk.conf_threshold;
+	p->nms_threshold = mk.nms_threshold;
+	memcpy(p->class_threshold, mk.class_threshold, sizeof(p->class_threshold));
+	memcpy(p->anchors, mk.anchors, sizeof(p->anchors));
+	p->preprocess = mk.preprocess == RSS_MODEL_LETTERBOX ? RSS_IVS_PREPROCESS_LETTERBOX
+							     : RSS_IVS_PREPROCESS_STRETCH;
+	return 0;
 }
 
 static void model_free(rai_ctx_t *ctx)
@@ -365,7 +334,8 @@ int main(int argc, char **argv)
 	ctx.cfg = dctx.cfg;
 	ctx.config_path = dctx.config_path;
 	ctx.running = dctx.running;
-	load_param(&ctx);
+	if (load_param(&ctx) != 0)
+		goto cleanup; /* the message says which key */
 
 	rss_mkdir_p(RSS_RUN_DIR);
 	ctx.ctrl = rss_ctrl_listen(RSS_RUN_DIR "/rai.sock");

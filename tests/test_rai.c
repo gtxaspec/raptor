@@ -1,10 +1,9 @@
 /*
- * test_rai.c -- rai's detection state: rvd's replies and hold, and the config lists
+ * test_rai.c -- rai's detection state: rvd's replies and hold
  */
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 #include "greatest.h"
 #include "../rai/rai_state.h"
@@ -117,73 +116,10 @@ TEST rai_inactive_drops_detections(void)
 	PASS();
 }
 
-TEST rai_parse_floats_lists(void)
-{
-	float v[6];
-
-	ASSERT_EQ(3, rai_parse_floats("40,30,40", v, 6));
-	ASSERT_IN_RANGE(30.0f, v[1], 1e-6f);
-	ASSERT_EQ(6, rai_parse_floats(" 10, 13 ,16,30, 33,23 ", v, 6));
-	ASSERT_IN_RANGE(23.0f, v[5], 1e-6f);
-	ASSERT_EQ(0, rai_parse_floats("", v, 6));
-	ASSERT_EQ(0, rai_parse_floats("   ", v, 6));
-	ASSERT_EQ(-1, rai_parse_floats("a,b", v, 6));
-	ASSERT_EQ(-1, rai_parse_floats("1,,2", v, 6));
-	ASSERT_EQ(-1, rai_parse_floats("1,2,", v, 6));
-	ASSERT_EQ(-1, rai_parse_floats("1e999", v, 6));
-	ASSERT_EQ(-1, rai_parse_floats(NULL, v, 6));
-	/* more numbers than room: the first max are kept */
-	ASSERT_EQ(2, rai_parse_floats("1,2,3", v, 2));
-	ASSERT_IN_RANGE(2.0f, v[1], 1e-6f);
-	PASS();
-}
-
-static rss_config_t *conf_of(const char *text)
-{
-	char path[] = "/tmp/rai_conf_XXXXXX";
-	int fd = mkstemp(path);
-	rss_config_t *c;
-
-	if (fd < 0)
-		return NULL;
-	if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
-		close(fd);
-		unlink(path);
-		return NULL;
-	}
-	close(fd);
-	c = rss_config_load(path);
-	unlink(path);
-	return c;
-}
-
-/* raptor.conf wins; an empty value there falls through to the model's conf;
- * then the default. (The camera's web UI writes empty fields.) */
-TEST rai_motion_key_raptor_then_model_then_default(void)
-{
-	rss_config_t *cfg = conf_of("[motion]\nnum_classes =\nconf_threshold = 55\n");
-	rss_config_t *mc = conf_of("[motion]\nnum_classes = 3\nconf_threshold = 40\n"
-				   "class_thresholds = 40,30,40\n");
-
-	ASSERT(cfg && mc);
-	ASSERT_STR_EQ("3", rai_motion_key(cfg, mc, "num_classes", "4"));
-	ASSERT_STR_EQ("55", rai_motion_key(cfg, mc, "conf_threshold", "40"));
-	ASSERT_STR_EQ("40,30,40", rai_motion_key(cfg, mc, "class_thresholds", ""));
-	ASSERT_STR_EQ("50", rai_motion_key(cfg, mc, "nms_threshold", "50"));
-	/* no model conf: raptor.conf, else the default */
-	ASSERT_STR_EQ("4", rai_motion_key(cfg, NULL, "num_classes", "4"));
-	ASSERT_STR_EQ("55", rai_motion_key(cfg, NULL, "conf_threshold", "40"));
-	rss_config_free(mc);
-	rss_config_free(cfg);
-	PASS();
-}
-
 SUITE(rai_suite)
 {
 	RUN_TEST(rai_not_active_reports_nothing);
 	RUN_TEST(rai_detections_as_rvd);
 	RUN_TEST(rai_holds_detections_for_two_seconds);
 	RUN_TEST(rai_inactive_drops_detections);
-	RUN_TEST(rai_parse_floats_lists);
-	RUN_TEST(rai_motion_key_raptor_then_model_then_default);
 }
