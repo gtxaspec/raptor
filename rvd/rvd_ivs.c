@@ -31,6 +31,7 @@
 #include "rvd.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
+#include "rvd_model.h"
 
 #ifdef IVS_DETECT
 /* FrameSource direct access — for JZDL standalone inference.
@@ -118,10 +119,22 @@ int rvd_ivs_start(rvd_state_t *st)
 	if (strcmp(algo, "yolo") == 0) {
 		/* JZDL standalone mode — skip IVS pipeline, use FrameSource directly */
 		rss_ivs_jzdl_param_t jp = {0};
-		rss_strlcpy(jp.model_path,
-			    rss_config_get_str(cfg, "motion", "model",
-					       "/usr/share/models/magik_model_yolov5.bin"),
-			    sizeof(jp.model_path));
+		const char *model = rss_config_get_str(cfg, "motion", "model",
+						       "/usr/share/models/magik_model_yolov5.bin");
+		const char *search_s = rss_config_get_str(cfg, "rai", "model_search", "image");
+		rvd_model_search_t search;
+
+		if (rvd_model_search_parse(search_s, &search) != 0) {
+			RSS_WARN("IVS: [rai] model_search = %s is not image, card or card-any: "
+				 "no card searched",
+				 search_s);
+			search = RVD_MODEL_SEARCH_IMAGE;
+		}
+		if (rvd_model_resolve(model, search,
+				      rss_config_get_str(cfg, "motion", "model_sha256", ""),
+				      RVD_MODEL_IMAGE_DIR, RVD_MODEL_CARD_DIRS, jp.model_path,
+				      sizeof(jp.model_path)) != 0)
+			return RSS_ERR;
 		jp.width = w;
 		jp.height = h;
 		jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 4);
