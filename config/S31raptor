@@ -18,8 +18,8 @@ if [ "$1" != watch ] && [ -z "$S31RAPTOR_LOCKED" ] && command -v flock >/dev/nul
 	S31RAPTOR_LOCKED=1 exec flock "$RUNDIR/.lock" "$0" "$@"
 fi
 
-# Environment the daemons read at start, set per camera (for example
-# RSS_SCL_RING_DIV for the Infinity6C HAL). Every assignment is exported.
+# Environment the daemons read at start, set per camera (for example the
+# Infinity6C HAL's RSS_I6C_* settings). Every assignment is exported.
 if [ -r /etc/default/raptor ]; then
 	set -a
 	. /etc/default/raptor
