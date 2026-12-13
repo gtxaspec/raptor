@@ -96,6 +96,9 @@ cJSON *rai_state_detections_json(rai_state_t *s)
 		cJSON_AddNumberToObject(item, "y1", (double)d->box.p1_y);
 		cJSON_AddNumberToObject(item, "confidence", (double)d->confidence);
 		cJSON_AddNumberToObject(item, "class", (double)d->class_id);
+		if (s->label && d->class_id >= 0 && d->class_id < RSS_IVS_MAX_CLASSES &&
+		    s->label[d->class_id])
+			cJSON_AddStringToObject(item, "label", s->label[d->class_id]);
 		cJSON_AddItemToArray(arr, item);
 	}
 	return r;

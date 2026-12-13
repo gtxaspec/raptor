@@ -14,6 +14,13 @@
  * raptor-common's rss_model_keys_load(): a model's own conf (X.conf or
  * X.bin.conf beside model = X.bin) supplies the keys raptor.conf leaves unset
  * or empty. An unknown preprocess stops rai.
+ *
+ * The model file comes from raptor-common's rss_model_find() (raptor-docs
+ * 32-nn-pipeline-design.md, section 5), the same rules as rvd's: a file name
+ * alone is /usr/share/models/<name>; a card (/mnt/<device>/models) is
+ * searched only with [rai] model_search = card, and a card's model loads only
+ * when its SHA-256 is [motion] model_sha256 (model_search = card-any: loaded
+ * unchecked, with a warning at every load). No model that may load stops rai.
  */
 
 #include <errno.h>
@@ -29,6 +36,7 @@
 #include <rss_common.h>
 #include <rss_ipc.h>
 #include <rss_model_conf.h>
+#include <rss_model_find.h>
 
 #include "rai_state.h"
 
@@ -42,6 +50,8 @@ typedef struct {
 	const char *config_path;
 	volatile sig_atomic_t *running;
 	rss_ivs_jzdl_param_t param; /* [motion] model keys; width/height = the ring's frames */
+	rss_model_keys_t keys;	    /* the same keys as read, for the class names */
+	const char *label[RSS_IVS_MAX_CLASSES]; /* class names, into keys */
 	rai_state_t st;
 	rss_ctrl_t *ctrl;
 	char backend[16];
@@ -89,24 +99,26 @@ static double now_ms(void)
 static int load_param(rai_ctx_t *ctx)
 {
 	rss_ivs_jzdl_param_t *p = &ctx->param;
-	rss_model_keys_t mk;
+	rss_model_keys_t *mk = &ctx->keys;
 
 	memset(p, 0, sizeof(*p));
-	rss_strlcpy(p->model_path,
-		    rss_config_get_str(ctx->cfg, "motion", "model",
-				       "/usr/share/models/magik_model_yolov5.bin"),
-		    sizeof(p->model_path));
-	if (rss_model_keys_load(&mk, ctx->cfg, p->model_path) != 0)
+	if (rss_model_find(ctx->cfg, p->model_path, sizeof(p->model_path)) != 0)
+		return -1; /* rss_model_find says why */
+	if (rss_model_keys_load(mk, ctx->cfg, p->model_path) != 0)
 		return -1;
 	_Static_assert(RSS_MODEL_MAX_CLASSES == RSS_IVS_MAX_CLASSES, "class count");
-	_Static_assert(sizeof(mk.anchors) == sizeof(p->anchors), "anchor layout");
-	p->num_classes = mk.num_classes;
-	p->conf_threshold = mk.conf_threshold;
-	p->nms_threshold = mk.nms_threshold;
-	memcpy(p->class_threshold, mk.class_threshold, sizeof(p->class_threshold));
-	memcpy(p->anchors, mk.anchors, sizeof(p->anchors));
-	p->preprocess = mk.preprocess == RSS_MODEL_LETTERBOX ? RSS_IVS_PREPROCESS_LETTERBOX
-							     : RSS_IVS_PREPROCESS_STRETCH;
+	_Static_assert(sizeof(mk->anchors) == sizeof(p->anchors), "anchor layout");
+	p->num_classes = mk->num_classes;
+	p->conf_threshold = mk->conf_threshold;
+	p->nms_threshold = mk->nms_threshold;
+	memcpy(p->class_threshold, mk->class_threshold, sizeof(p->class_threshold));
+	memcpy(p->anchors, mk->anchors, sizeof(p->anchors));
+	p->preprocess = mk->preprocess == RSS_MODEL_LETTERBOX ? RSS_IVS_PREPROCESS_LETTERBOX
+							      : RSS_IVS_PREPROCESS_STRETCH;
+	/* ivs-detections labels its boxes as rvd's does ([motion] class_names) */
+	for (int i = 0; i < RSS_IVS_MAX_CLASSES; i++)
+		ctx->label[i] = rss_model_class_name(mk, i);
+	ctx->st.label = ctx->label;
 	return 0;
 }
 
@@ -299,7 +311,7 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
 	cJSON_AddStringToObject(r, "status", "ok");
 	cJSON_AddBoolToObject(r, "active", ctx->st.active);
 	cJSON_AddStringToObject(r, "model", ctx->param.model_path);
-	cJSON_AddStringToObject(r, "backend", ctx->backend);
+	cJSON_AddStringToObject(r, "engine", ctx->backend);
 	cJSON_AddNumberToObject(r, "runs", (double)ctx->st.runs);
 	cJSON_AddNumberToObject(r, "last_ms", ctx->st.last_ms);
 	cJSON_AddNumberToObject(r, "mean_ms", ctx->st.runs ? ctx->st.sum_ms / ctx->st.runs : 0.0);

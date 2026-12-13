@@ -28,6 +28,8 @@ typedef struct {
 	int64_t motion_ts;	     /* last run that detected something, us */
 	rss_ivs_detect_result_t det; /* the last positive run's detections */
 	uint32_t runs;		     /* inferences so far */
+	const char *const *label;    /* per class id (RSS_IVS_MAX_CLASSES), NULL = none: the
+					"label" of a box, as rvd gives it; set before the first run */
 	double last_ms, sum_ms;	     /* inference time: last, total */
 } rai_state_t;
 

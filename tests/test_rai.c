@@ -116,10 +116,39 @@ TEST rai_inactive_drops_detections(void)
 	PASS();
 }
 
+/* class labels as rvd gives them ([motion] class_names): only for a named class */
+TEST rai_detections_carry_labels(void)
+{
+	static const char *const label[RSS_IVS_MAX_CLASSES] = {"person", NULL, "vehicle"};
+	rai_state_t s;
+	rss_ivs_detect_result_t r = {0};
+
+	rai_state_init(&s);
+	s.label = label;
+	rai_state_set_active(&s, true, 640, 360);
+	r.count = 3;
+	r.detections[0].class_id = 0;
+	r.detections[1].class_id = 1;
+	r.detections[2].class_id = 2;
+	rai_state_update(&s, &r, 1000000, 10.0);
+	cJSON *j = rai_state_detections_json(&s);
+	cJSON *arr = cJSON_GetObjectItem(j, "detections");
+	ASSERT_EQ(3, cJSON_GetArraySize(arr));
+	ASSERT_STR_EQ("person", cJSON_GetStringValue(
+					cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 0), "label")));
+	ASSERT_EQ(NULL, cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 1), "label"));
+	ASSERT_STR_EQ("vehicle", cJSON_GetStringValue(
+					 cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 2), "label")));
+	cJSON_Delete(j);
+	rai_state_destroy(&s);
+	PASS();
+}
+
 SUITE(rai_suite)
 {
 	RUN_TEST(rai_not_active_reports_nothing);
 	RUN_TEST(rai_detections_as_rvd);
 	RUN_TEST(rai_holds_detections_for_two_seconds);
 	RUN_TEST(rai_inactive_drops_detections);
+	RUN_TEST(rai_detections_carry_labels);
 }
