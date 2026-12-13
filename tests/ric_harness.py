@@ -1685,6 +1685,51 @@ def scenario_probe_reject_expires(stub, watch):
         ric.stop()
 
 
+def scenario_probe_reject_live(stub, watch):
+    """probe_blind_sec and probe_reject_sec are live thresholds:
+    get-thresholds lists them, set-threshold range-checks them, and
+    probe_reject_sec 0 drops a kept reading on the next poll instead of
+    leaving the daylight to wait out the old expiry."""
+    conf = BLIND_CONF + "probe_reject_sec = 600\n"
+    r = _transient_then_daylight(stub, watch, "rejectlive", conf,
+                                 dict(luma=200, gain=300, ev=2),
+                                 dict(luma=120, gain=300, ev=2))
+    if r is None:
+        return
+    ric, stop, mf, _ = r
+    sock = RUN_DIR + "/ric.sock"
+    try:
+        result("for 600s a probe needs a room brighter than ev 2" in ric.read_log(),
+               "reject live: the failed day's reading is kept", ric.read_log()[-400:])
+        t = ctrl_cmd(sock, {"cmd": "get-thresholds"}) or {}
+        result(t.get("probe_reject_sec") == 600 and "probe_blind_sec" in t,
+               "reject live: get-thresholds lists probe_reject_sec and probe_blind_sec",
+               str(t))
+        for key in ("probe_reject_sec", "probe_blind_sec"):
+            r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": key, "value": 86401})
+            result(r is not None and r.get("status") == "error",
+                   "reject live: %s out of range is refused" % key, str(r))
+        r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": "probe_blind_sec", "value": 3})
+        t = ctrl_cmd(sock, {"cmd": "get-thresholds"}) or {}
+        result(r is not None and r.get("status") == "ok" and t.get("probe_blind_sec") == 3,
+               "reject live: probe_blind_sec is set live", "%s %s" % (r, t))
+        days = stub.modes_since(mf).count("day")
+        result(days == 0, "reject live: no day while the reading binds",
+               str(stub.modes_since(mf)))
+        r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": "probe_reject_sec", "value": 0})
+        result(r is not None and r.get("status") == "ok",
+               "reject live: probe_reject_sec 0 accepted", str(r))
+        ok = wait_for(lambda: "expired after 0s" in ric.read_log(), 4)
+        result(ok, "reject live: 0 drops the kept reading on the next poll",
+               ric.read_log()[-500:])
+        ok = wait_for(lambda: "day" in stub.modes_since(mf), 12)
+        result(ok, "reject live: daylight then reaches day without the 600 s wait",
+               ric.read_log()[-500:])
+    finally:
+        stop.set()
+        ric.stop()
+
+
 def scenario_probe_dawn_latency(stub, watch):
     """How long a dawn waits after one failed day, at worst. While no
     day has failed, a dark recheck keeps its interval. After one, the
@@ -4383,6 +4428,7 @@ def main():
         scenario_probe_no_ev_dawn,
         scenario_probe_floor_transient,
         scenario_probe_reject_expires,
+        scenario_probe_reject_live,
         scenario_probe_dawn_latency,
         scenario_ctrl,
         scenario_ctrl_extras,
