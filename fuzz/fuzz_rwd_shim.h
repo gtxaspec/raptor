@@ -19,7 +19,10 @@ typedef struct {
 	char fingerprint[256];
 	char setup[16];
 	int video_pt;
+	int video_h265_pt;
+	bool video_h265;
 	char video_fmtp[256];
+	char video_h265_fmtp[256];
 	int audio_pt;
 	bool has_pcmu;
 	bool has_pcma;
@@ -41,10 +44,17 @@ typedef enum {
 	RWD_SDP_ERR_SYNTAX,
 	RWD_SDP_ERR_ICE_CREDENTIALS,
 	RWD_SDP_ERR_NO_FINGERPRINT,
-	RWD_SDP_ERR_NO_H264,
+	RWD_SDP_ERR_NO_VIDEO_CODEC,
+	RWD_SDP_ERR_CODEC_MISMATCH,
 	RWD_SDP_ERR_NO_LOCAL_IP,
 	RWD_SDP_ERR_UNKNOWN
 } rwd_sdp_reject_t;
+
+#define RWD_RING_CODEC_UNKNOWN 0xFF
+
+rwd_sdp_reject_t rwd_sdp_select_codec(rwd_sdp_offer_t *offer, uint32_t ring_codec);
+
+bool rwd_sdp_offer_accepts_codec(const rwd_sdp_offer_t *offer, uint32_t codec);
 
 int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer);
 rwd_sdp_reject_t rwd_sdp_parse_offer_r(const char *sdp, rwd_sdp_offer_t *offer);
@@ -56,5 +66,11 @@ typedef struct rwd_server rwd_server_t;
 #define RWD_CODEC_PCMU 0
 #define RWD_CODEC_PCMA 8
 #define RWD_CODEC_OPUS 111
+
+/* rss_codec_t comes from the real raptor-hal header — a second copy of the
+ * enum here would drift against it. The build provides the include path
+ * (-I../raptor-hal/include in fuzz/Makefile; CI clones raptor-hal as a
+ * sibling repo). */
+#include <raptor_hal.h>
 
 #endif

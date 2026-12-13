@@ -2,7 +2,8 @@ CC     := clang
 # compy's cmake deps (interface99, slice99, etc.) live in build/_deps/
 COMPY_DEPS := $(wildcard ../../compy/build/_deps/*-src) \
               $(wildcard ../../compy/build/_deps/*-src/include)
-CFLAGS := -g -fsanitize=fuzzer,address -I../rwd -I../../raptor-common/include \
+CFLAGS := -g -fsanitize=fuzzer,address -I../rwd -I../../raptor-hal/include \
+          -I../../raptor-common/include \
           -I../../raptor-ipc/include -I../../compy/include \
           $(addprefix -I,$(COMPY_DEPS)) -I.
 LDFLAGS := -fsanitize=fuzzer,address -lm
