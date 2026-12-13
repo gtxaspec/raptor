@@ -331,7 +331,8 @@ void rwd_signaling_handle(rwd_server_t *srv, int client_fd,
 void rwd_signaling_dispatch(rwd_server_t *srv, int client_fd,
 			    const struct sockaddr_storage *local_addr);
 void rwd_signaling_cleanup(void);
-bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx, char *sdp_answer,
+bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx,
+			   const struct sockaddr_storage *local_addr, char *sdp_answer,
 			   size_t sdp_answer_size, rwd_sdp_reject_t *reject,
 			   char session_id_out[RWD_SESSION_ID_LEN * 2 + 1]);
 int rwd_session_punch(rwd_server_t *srv, const char *session_id);
@@ -350,6 +351,9 @@ void *rwd_audio_reader_thread(void *arg);
 /* ── Utility (rwd_main.c) ── */
 
 int rwd_get_local_ip(char *buf, size_t buflen);
+/* Local address for an SDP answer taken from the accepted connection, or 0 if
+ * none (see rwd_main.c: usable here == usable as an SDP connection address). */
+int rwd_conn_local_ip(const struct sockaddr_storage *local_addr, char *buf, size_t buflen);
 void rwd_generate_ice_credentials(char *ufrag, size_t ufrag_len, char *pwd, size_t pwd_len);
 void rwd_hmac_sha1(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len,
 		   uint8_t out[20]);
