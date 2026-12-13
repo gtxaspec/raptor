@@ -1476,7 +1476,7 @@ static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		int persons = st->ivs_persondet ? atomic_load(&st->ivs_person_count) : -1;
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
-		cJSON_AddBoolToObject(r, "active", atomic_load(&st->ivs_active));
+		cJSON_AddBoolToObject(r, "active", atomic_load(&st->ivs_active) || st->ivs_self);
 		cJSON_AddBoolToObject(r, "motion", motion);
 		cJSON_AddBoolToObject(r, "persondet", st->ivs_persondet);
 		cJSON_AddNumberToObject(r, "persons", (double)persons);
@@ -1485,7 +1485,7 @@ static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 	}
 
 	if (strcmp(cmd, "ivs-detections") == 0) {
-		if (!atomic_load(&st->ivs_active)) {
+		if (!atomic_load(&st->ivs_active) && !st->ivs_self) {
 			return rss_ctrl_resp_error(resp, resp_size, "ivs not active");
 		}
 		rss_ivs_detect_result_t snap;
@@ -2011,7 +2011,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		int jpeg = find_jpeg_for_video_ctrl(st, chn);
 		bool has_ivs = (st->streams[chn].fs_chn == st->ivs_fs_chn && st->ivs_enabled &&
-				!atomic_load(&st->ivs_active));
+				!st->ivs_self && !atomic_load(&st->ivs_active));
 
 		RSS_INFO("stream-start: channel %d (jpeg=%d ivs=%d)", chn, jpeg, has_ivs);
 
@@ -2126,7 +2126,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		 * start leaves set and stream-stop clears while the object stays.
 		 */
 		bool vendor_ivs = st->streams[chn].fs_chn == st->ivs_fs_chn &&
-				  (st->ivs_algo_handle || st->jzdl_handle);
+				  (st->ivs_algo_handle || st->jzdl_handle || st->ivs_self);
 		if (vendor_ivs)
 			return rss_ctrl_resp_error(
 				resp, resp_size,

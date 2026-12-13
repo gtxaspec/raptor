@@ -31,10 +31,14 @@
 #include "rvd.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
+#if defined(IVS_DETECT) && defined(RVD_NO_IMP_FRAMES)
+#include "rss_model_find.h"
+#endif
 
-#ifdef IVS_DETECT
-/* FrameSource direct access — for JZDL standalone inference.
- * Struct layout from imp_common.h, declared here to avoid SDK header dep. */
+#if defined(IVS_DETECT) && !defined(RVD_NO_IMP_FRAMES)
+/* FrameSource direct access — for JZDL standalone inference on Ingenic.
+ * Struct layout from imp_common.h, declared here to avoid SDK header dep.
+ * SigmaStar builds define RVD_NO_IMP_FRAMES: their engine reads its own port. */
 typedef struct {
 	int index;
 	int pool_idx;
@@ -78,6 +82,18 @@ int rvd_ivs_init(rvd_state_t *st)
 	pthread_mutex_init(&st->ivs_det_lock, NULL);
 	if (rvd_ivs_raw_init(&st->ivs_raw) != 0)
 		RSS_WARN("IVS: save raw on the JZDL channel unavailable");
+
+#if defined(IVS_DETECT) && defined(RVD_NO_IMP_FRAMES)
+	/* A hal with no IVS group (SigmaStar) runs the one detector that fits it,
+	 * the IPU engine, on its own SCL port: no group, bind or channel here. */
+	if (!st->ops->ivs_create_group &&
+	    strcmp(rss_config_get_str(st->cfg, "motion", "algorithm", "move"), "yolo") == 0) {
+		st->ivs_self = true;
+		st->ivs_persondet = true; /* a model: report the person count */
+		RSS_INFO("IVS: no IVS group on this hal; the IPU engine reads its own port");
+		return RSS_OK;
+	}
+#endif
 
 	int ret = RSS_HAL_CALL(st->ops, ivs_create_group, st->hal_ctx, IVS_GRP);
 	if (ret != 0) {
@@ -536,6 +552,147 @@ static void ivs_process_persondet_result(rvd_state_t *st, void *result)
 }
 
 #ifdef IVS_DETECT
+/*
+ * One inference's result into the shared state the motion queries read: a
+ * detection sets the motion flags; two seconds without one clears them.
+ * Both JZDL threads (Ingenic's FrameSource one, the self-fed SigmaStar one)
+ * publish through here.
+ */
+static void rvd_jzdl_publish(rvd_state_t *st, const rss_ivs_detect_result_t *result)
+{
+	int64_t now = rss_timestamp_us();
+	bool prev = atomic_load(&st->ivs_motion);
+
+	if (result->count > 0) {
+		atomic_store(&st->ivs_motion, true);
+		atomic_store(&st->ivs_person_count, result->count);
+		atomic_store(&st->ivs_motion_ts, now);
+
+		pthread_mutex_lock(&st->ivs_det_lock);
+		st->ivs_detections = *result;
+		st->ivs_detections.timestamp = now;
+		pthread_mutex_unlock(&st->ivs_det_lock);
+
+		if (!prev)
+			RSS_DEBUG("JZDL: %d detection(s)", result->count);
+	} else {
+		int64_t last = atomic_load(&st->ivs_motion_ts);
+		if (prev && (now - last) > 2000000) {
+			atomic_store(&st->ivs_motion, false);
+			atomic_store(&st->ivs_person_count, 0);
+			pthread_mutex_lock(&st->ivs_det_lock);
+			st->ivs_detections.count = 0;
+			pthread_mutex_unlock(&st->ivs_det_lock);
+			RSS_DEBUG("JZDL: detections cleared");
+		}
+	}
+}
+
+#ifdef RVD_NO_IMP_FRAMES
+/* Wait in short slices: the thread is joined at shutdown, which the init
+ * script gives only a few seconds. */
+static void rvd_ivs_self_nap(rvd_state_t *st, int ms)
+{
+	for (; ms > 0 && rss_running(st->running) && st->ivs_self; ms -= 100)
+		usleep(100000);
+}
+
+/*
+ * SigmaStar: the engine reads its own SCL port (hal_jzdl_detect_next), so
+ * there is no IVS group, channel or FrameSource here. The engine is created
+ * on this thread, after the pipeline is up, and reopened when its port goes
+ * (raptor restarted a stream).
+ */
+static void *rvd_ivs_self_thread(rvd_state_t *st)
+{
+	rss_config_t *cfg = st->cfg;
+	rss_ivs_jzdl_param_t jp = {0};
+	void *h = NULL;
+
+	/* The model keys of rss_model_find(), with this engine's default.
+	 * Copied here, so the retries below do not read the configuration; the
+	 * strings are read with no default, which stores nothing in it. A model
+	 * too long for jp.model_path is refused by the lookup. */
+	char model[2 * sizeof(jp.model_path)], sha256[80];
+	const char *search_s = rss_config_get_str(cfg, "rai", "model_search", NULL);
+	rss_model_search_t search;
+
+	if (rss_model_search_parse(search_s, &search) != 0) {
+		RSS_WARN("IVS: [rai] model_search = %s is not image, card or card-any: "
+			 "no card searched",
+			 search_s);
+		search = RSS_MODEL_SEARCH_IMAGE;
+	}
+	const char *s = rss_config_get_str(cfg, "motion", "model", NULL);
+	rss_strlcpy(model, s && *s ? s : "/usr/share/models/ipu_model.img", sizeof(model));
+	s = rss_config_get_str(cfg, "motion", "model_sha256", NULL);
+	rss_strlcpy(sha256, s ? s : "", sizeof(sha256));
+	jp.width = st->streams[1].enc_cfg.width;
+	jp.height = st->streams[1].enc_cfg.height;
+	jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 2);
+	jp.conf_threshold = rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
+	jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
+	jp.preprocess = RSS_IVS_PREPROCESS_STRETCH;
+	st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+
+	pthread_mutex_lock(&st->ivs_det_lock);
+	st->ivs_w = jp.width;
+	st->ivs_h = jp.height;
+	pthread_mutex_unlock(&st->ivs_det_lock);
+	RSS_INFO("IVS: IPU engine on its own port (interval %d ms)", st->jzdl_interval_ms);
+	/* the last inference; with none for this long past the interval, an old
+	 * detection times out as it would on a scene with nothing in it */
+	int64_t last_ok = rss_timestamp_us();
+	const int64_t stale_us = 2000000 + (int64_t)st->jzdl_interval_ms * 1000;
+	/* no open before this; the loop keeps running, so stale results time out */
+	int64_t open_at = 0;
+	while (rss_running(st->running) && st->ivs_self) {
+		rss_ivs_detect_result_t result = {0};
+		int ret;
+
+		if (rss_timestamp_us() - last_ok > stale_us) {
+			rss_ivs_detect_result_t none = {0};
+			rvd_jzdl_publish(st, &none);
+		}
+		if (!h) {
+			if (rss_timestamp_us() < open_at) {
+				rvd_ivs_self_nap(st, 500);
+				continue;
+			}
+			/* again at each try: a card may be mounted late */
+			if (rss_model_resolve(model, search, sha256, RSS_MODEL_IMAGE_DIR,
+					      RSS_MODEL_CARD_DIRS, jp.model_path,
+					      sizeof(jp.model_path)) != 0) {
+				open_at = rss_timestamp_us() + 30000000;
+				continue;
+			}
+			h = hal_jzdl_create(&jp);
+			if (!h) {
+				RSS_ERROR("IVS: IPU engine create failed, retrying in 5 s");
+				open_at = rss_timestamp_us() + 5000000;
+				continue;
+			}
+		}
+		ret = hal_jzdl_detect_next(h, st->jzdl_interval_ms, 1000, &result);
+		if (ret == RSS_ERR) {
+			RSS_WARN("IVS: IPU engine lost its port, reopening");
+			hal_jzdl_destroy(h);
+			h = NULL;
+			rvd_ivs_self_nap(st, 1000);
+			continue;
+		}
+		if (ret == RSS_OK) {
+			last_ok = rss_timestamp_us();
+			rvd_jzdl_publish(st, &result);
+		}
+	}
+	if (h)
+		hal_jzdl_destroy(h);
+	RSS_INFO("IPU engine thread exiting");
+	return NULL;
+}
+
+#else  /* Ingenic: frames from the IMP FrameSource */
 /* A pending save raw on this channel: copy the frame for it (rvd_ivs_grab_raw) */
 static void rvd_ivs_raw_serve_frame(rvd_state_t *st, const IMPFrameInfo *frame)
 {
@@ -600,32 +757,7 @@ static void *rvd_jzdl_thread(void *arg)
 		if (ret != 0)
 			continue;
 
-		int64_t now = rss_timestamp_us();
-		bool prev = atomic_load(&st->ivs_motion);
-
-		if (result.count > 0) {
-			atomic_store(&st->ivs_motion, true);
-			atomic_store(&st->ivs_person_count, result.count);
-			atomic_store(&st->ivs_motion_ts, now);
-
-			pthread_mutex_lock(&st->ivs_det_lock);
-			st->ivs_detections = result;
-			st->ivs_detections.timestamp = now;
-			pthread_mutex_unlock(&st->ivs_det_lock);
-
-			if (!prev)
-				RSS_DEBUG("JZDL: %d detection(s)", result.count);
-		} else {
-			int64_t last = atomic_load(&st->ivs_motion_ts);
-			if (prev && (now - last) > 2000000) {
-				atomic_store(&st->ivs_motion, false);
-				atomic_store(&st->ivs_person_count, 0);
-				pthread_mutex_lock(&st->ivs_det_lock);
-				st->ivs_detections.count = 0;
-				pthread_mutex_unlock(&st->ivs_det_lock);
-				RSS_DEBUG("JZDL: detections cleared");
-			}
-		}
+		rvd_jzdl_publish(st, &result);
 	}
 
 	free(copy);
@@ -633,15 +765,21 @@ static void *rvd_jzdl_thread(void *arg)
 	RSS_INFO("JZDL inference thread exiting");
 	return NULL;
 }
-#endif
+#endif /* RVD_NO_IMP_FRAMES */
+#endif /* IVS_DETECT */
 
 void *rvd_ivs_thread(void *arg)
 {
 	rvd_state_t *st = arg;
 
+#if defined(IVS_DETECT) && defined(RVD_NO_IMP_FRAMES)
+	if (st->ivs_self)
+		return rvd_ivs_self_thread(st);
+#endif
+
 	switch (rvd_ivs_thread_mode(st->ivs_jzdl, st->ivs_algo_handle)) {
 	case RVD_IVS_THREAD_JZDL:
-#ifdef IVS_DETECT
+#if defined(IVS_DETECT) && !defined(RVD_NO_IMP_FRAMES)
 		/* JZDL standalone mode — different thread function */
 		return rvd_jzdl_thread(arg);
 #else

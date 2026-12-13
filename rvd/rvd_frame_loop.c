@@ -532,8 +532,8 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 		pthread_attr_destroy(&osd_attr);
 	}
 
-	/* IVS poll thread */
-	if (st->ivs_active) {
+	/* IVS poll thread (or the self-fed IPU engine's thread) */
+	if (st->ivs_active || st->ivs_self) {
 		pthread_attr_t ivs_attr;
 		pthread_attr_init(&ivs_attr);
 		pthread_attr_setstacksize(&ivs_attr, 64 * 1024);
@@ -541,6 +541,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 			RSS_ERROR("IVS thread create failed");
 			st->ivs_tid = 0;
 			atomic_store(&st->ivs_active, false);
+			st->ivs_self = false;
 		}
 		pthread_attr_destroy(&ivs_attr);
 	}
