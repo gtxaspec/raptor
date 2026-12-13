@@ -49,6 +49,7 @@ typedef struct {
 	rss_config_t *cfg;
 	const char *config_path;
 	volatile sig_atomic_t *running;
+	rss_model_file_t model;	    /* the model file (rss_model_find): open for every load */
 	rss_ivs_jzdl_param_t param; /* [motion] model keys; width/height = the ring's frames */
 	rss_model_keys_t keys;	    /* the same keys as read, for the class names */
 	const char *label[RSS_IVS_MAX_CLASSES]; /* class names, into keys */
@@ -102,9 +103,13 @@ static int load_param(rai_ctx_t *ctx)
 	rss_model_keys_t *mk = &ctx->keys;
 
 	memset(p, 0, sizeof(*p));
-	if (rss_model_find(ctx->cfg, p->model_path, sizeof(p->model_path)) != 0)
+	rss_model_close(&ctx->model);
+	if (rss_model_find(ctx->cfg, &ctx->model) != 0)
 		return -1; /* rss_model_find says why */
-	if (rss_model_keys_load(mk, ctx->cfg, p->model_path) != 0)
+	/* the engine opens load (the checked file's descriptor when it was checked); the
+	 * conf beside the model is found from its path */
+	rss_strlcpy(p->model_path, ctx->model.load, sizeof(p->model_path));
+	if (rss_model_keys_load(mk, ctx->cfg, ctx->model.path) != 0)
 		return -1;
 	_Static_assert(RSS_MODEL_MAX_CLASSES == RSS_IVS_MAX_CLASSES, "class count");
 	_Static_assert(sizeof(mk->anchors) == sizeof(p->anchors), "anchor layout");
@@ -148,7 +153,7 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 	ctx->nn = hal_nn_load(p.model_path);
 	if (!ctx->nn || hal_nn_inputs(ctx->nn, &in, 1) != 1 || in.dtype != RSS_NN_U8 ||
 	    (nheads = hal_nn_outputs(ctx->nn, heads, 3)) < 1 || nheads > 3) {
-		RSS_ERROR("cannot load model %s", p.model_path);
+		RSS_ERROR("cannot load model %s", ctx->model.path);
 		model_free(ctx);
 		return -1;
 	}
@@ -167,15 +172,16 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 	ctx->rs = hal_nn_resize_create(w, h, in.dims[1], in.dims[0]);
 	ctx->rgb = malloc(in.bytes);
 	if (!ctx->yolo || !ctx->rs || !ctx->rgb) {
-		RSS_ERROR("model %s: setup for %dx%d frames failed", p.model_path, w, h);
+		RSS_ERROR("model %s: setup for %dx%d frames failed", ctx->model.path, w, h);
 		model_free(ctx);
 		return -1;
 	}
 	ctx->frame_w = w;
 	ctx->frame_h = h;
 	rss_strlcpy(ctx->backend, hal_nn_backend(ctx->nn), sizeof(ctx->backend));
-	RSS_INFO("model %s on %s: %dx%d frames -> %dx%d input, %d heads, %d classes", p.model_path,
-		 ctx->backend, w, h, in.dims[1], in.dims[0], nheads, p.num_classes);
+	RSS_INFO("model %s on %s: %dx%d frames -> %dx%d input, %d heads, %d classes",
+		 ctx->model.path, ctx->backend, w, h, in.dims[1], in.dims[0], nheads,
+		 p.num_classes);
 	return 0;
 }
 
@@ -310,7 +316,7 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
 	pthread_mutex_lock(&ctx->st.lock);
 	cJSON_AddStringToObject(r, "status", "ok");
 	cJSON_AddBoolToObject(r, "active", ctx->st.active);
-	cJSON_AddStringToObject(r, "model", ctx->param.model_path);
+	cJSON_AddStringToObject(r, "model", ctx->model.path);
 	cJSON_AddStringToObject(r, "engine", ctx->backend);
 	cJSON_AddNumberToObject(r, "runs", (double)ctx->st.runs);
 	cJSON_AddNumberToObject(r, "last_ms", ctx->st.last_ms);
@@ -334,6 +340,7 @@ int main(int argc, char **argv)
 	int epoll_fd = -1, ctrl_fd = -1;
 	const char *algo = rss_config_get_str(dctx.cfg, "motion", "algorithm", "move");
 
+	ctx.model.fd = -1;
 	rai_state_init(&ctx.st);
 	if (!rss_config_get_bool(dctx.cfg, "rai", "enabled", false)) {
 		RSS_INFO("rai disabled in config");
@@ -366,7 +373,7 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 	thread = true;
-	RSS_INFO("rai running (model %s)", ctx.param.model_path);
+	RSS_INFO("rai running (model %s)", ctx.model.path);
 
 	while (rss_running(ctx.running)) {
 		if (epoll_fd >= 0) {
@@ -389,6 +396,7 @@ cleanup:
 		rss_ctrl_destroy(ctx.ctrl);
 	if (epoll_fd >= 0)
 		close(epoll_fd);
+	rss_model_close(&ctx.model); /* after the thread: no load can follow */
 	rai_state_destroy(&ctx.st);
 	rss_config_free(dctx.cfg);
 	rss_daemon_cleanup("rai");
