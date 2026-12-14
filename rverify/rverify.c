@@ -516,7 +516,8 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
 				uint8_t chain[128];
 				memcpy(chain, box + 36, 64);
 				memcpy(chain + 64, prev_sig, 64);
-				sig_ok = crypto_ed25519_check(box + 100, pub, chain, sizeof(chain)) == 0;
+				sig_ok = crypto_ed25519_check(box + 100, pub, chain,
+							      sizeof(chain)) == 0;
 			}
 			if (pending >= 0 && hash_ok && sig_ok)
 				signed_count = pending;
@@ -714,23 +715,23 @@ int main(int argc, char **argv)
 			 * and whose span does not match is not a verified close:
 			 * a missing mfra and a rewritten span look the same. A
 			 * signature that does not check is still a failure. */
-			bool incomplete = !hash_ok && sig_ok && (flags & RMR_SIGN_FLAG_FINAL) &&
-					  after == len;
-			const char *verdict = incomplete      ? "note — final box has no mfra"
-					      : (!hash_ok)    ? "FAIL — span hash mismatch"
-					      : (!sig_ok)     ? "FAIL — bad signature"
-					      : (have_key)    ? "OK"
-							      : "hash ok (no key)";
+			bool incomplete =
+				!hash_ok && sig_ok && (flags & RMR_SIGN_FLAG_FINAL) && after == len;
+			const char *verdict = incomplete   ? "note — final box has no mfra"
+					      : (!hash_ok) ? "FAIL — span hash mismatch"
+					      : (!sig_ok)  ? "FAIL — bad signature"
+					      : (have_key) ? "OK"
+							   : "hash ok (no key)";
 			printf("box %2u @ %8zu: span %8zu bytes  v%u%s  %s\n", box_count, pos,
 			       (pos - span_start) + (used_mfra ? tlen : 0), version,
 			       (flags & RMR_SIGN_FLAG_FINAL) ? " final" : "", verdict);
 			if (!incomplete && (!hash_ok || !sig_ok))
 				failures++;
 			span_add(span_start, pos,
-				 incomplete	     ? GPS_UNSIGNED
+				 incomplete	       ? GPS_UNSIGNED
 				 : !hash_ok || !sig_ok ? GPS_FAILED
-				 : have_key	     ? GPS_SIGNED
-						     : GPS_HASH_OK);
+				 : have_key	       ? GPS_SIGNED
+						       : GPS_HASH_OK);
 			if (used_mfra)
 				saw_mfra = true;
 			if (incomplete)
