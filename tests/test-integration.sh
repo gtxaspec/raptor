@@ -1424,36 +1424,20 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
     else
         pass "raised sidx count still rejected"
     fi
-    # A count appended after the last signature must not hide a reserved-slot
-    # edit. The closed file's final flag would fail any trailing bytes, so
-    # clear that flag: a clean append still verifies, and the edit has to
-    # fail as a span hash mismatch.
+    # A count appended after mfra must not hide a reserved-slot edit.
+    # The final flag stays set. A clean append still verifies. The edit
+    # has to fail as a span hash mismatch.
     python3 - "$REC_FILE" "$LOG_DIR" <<'PY'
 import sys
 rec, log = sys.argv[1], sys.argv[2]
-uuid = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
-              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
 base = bytearray(open(rec, "rb").read())
-pos = 0
-last = -1
-while pos + 8 <= len(base):
-    size = int.from_bytes(base[pos:pos + 4], "big")
-    if size < 8 or pos + size > len(base):
-        break
-    if (base[pos + 4:pos + 8] == b"uuid" and size == 164 and
-            base[pos + 8:pos + 24] == uuid):
-        last = pos
-    pos += size
-if last < 0:
-    sys.exit("no signature box")
-base[last + 25] &= ~1
 extra = bytearray(16)
 extra[3] = 16
 extra[4:8] = b"free"
 extra[8:12] = b"RMR1"
 extra[12] = 0xff
 extra[13] = 0xff
-open(log + "/tailcount-clean.mp4", "wb").write(base + extra)
+open(log + "/tailcount-clean.mp4", "wb").write(bytes(base + extra))
 i = base.find(b"sidx") - 4
 base[i + int.from_bytes(base[i:i + 4], "big") - 1] ^= 0xA5
 open(log + "/tailcount-dirty.mp4", "wb").write(base + extra)

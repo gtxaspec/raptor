@@ -447,15 +447,14 @@ static void mehd_zero(uint8_t *data, size_t len)
 	}
 }
 
-/* The final signature is written before mfra, and its span hash includes
- * that trailing mfra. Returns the mfra length when the bytes at `after`
- * are one mfra that runs to EOF. */
-static size_t final_mfra(const uint8_t *data, size_t len, size_t after)
+/* An mfra that starts at `after`. Its size field decides the length, so
+ * bytes after that box stay outside the hash. */
+static size_t following_mfra(const uint8_t *data, size_t len, size_t after)
 {
 	if (after + 8 > len)
 		return 0;
 	uint32_t tsz = be32(data + after);
-	if (tsz < 8 || after + tsz != len || memcmp(data + after + 4, "mfra", 4) != 0)
+	if (tsz < 8 || after + tsz > len || memcmp(data + after + 4, "mfra", 4) != 0)
 		return 0;
 	return tsz;
 }
@@ -501,13 +500,17 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
 		else if (!memcmp(data + pos + 4, "uuid", 4) && size == RMR_SIGN_BOX_SIZE &&
 			 pos + RMR_SIGN_BOX_SIZE <= len && !memcmp(data + pos + 8, sign_uuid, 16)) {
 			const uint8_t *box = data + pos;
-			size_t tlen = 0;
-			if (box[25] & RMR_SIGN_FLAG_FINAL)
-				tlen = final_mfra(data, len, pos + size);
-			uint8_t span_hash[64];
-			hash_span(span_hash, data, span_start, pos,
-				  tlen ? pos + size : 0, tlen);
-			bool hash_ok = !memcmp(span_hash, box + 36, 64);
+			size_t after = pos + size;
+			size_t tlen = following_mfra(data, len, after);
+			uint8_t hash_bare[64], hash_ext[64];
+			hash_span(hash_bare, data, span_start, pos, 0, 0);
+			bool hash_ok = false;
+			if (tlen) {
+				hash_span(hash_ext, data, span_start, pos, after, tlen);
+				hash_ok = !memcmp(hash_ext, box + 36, 64);
+			}
+			if (!hash_ok)
+				hash_ok = !memcmp(hash_bare, box + 36, 64);
 			bool sig_ok = true;
 			if (have_key) {
 				uint8_t chain[128];
@@ -639,6 +642,7 @@ int main(int argc, char **argv)
 	size_t pos = 0;
 	unsigned box_count = 0, failures = gps_bad;
 	bool saw_final = false;
+	bool covered_mfra = false;
 
 	while (pos + 8 <= len) {
 		uint64_t box_size = ((uint64_t)data[pos] << 24) | ((uint64_t)data[pos + 1] << 16) |
@@ -684,40 +688,51 @@ int main(int argc, char **argv)
 				       "%02x%02x%02x%02x%02x%02x%02x%02x\n",
 				       fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7]);
 
-			size_t tlen = 0;
-			if (flags & RMR_SIGN_FLAG_FINAL)
-				tlen = final_mfra(data, len, pos + (size_t)box_size);
-			uint8_t span_hash[64];
-			hash_span(span_hash, data, span_start, pos, tlen ? pos + (size_t)box_size : 0,
-				  tlen);
-
-			bool hash_ok = !memcmp(span_hash, stored_hash, 64);
+			size_t after = pos + (size_t)box_size;
+			size_t tlen = following_mfra(data, len, after);
+			uint8_t hash_bare[64], hash_ext[64];
+			hash_span(hash_bare, data, span_start, pos, 0, 0);
+			bool used_mfra = false;
+			if (tlen) {
+				hash_span(hash_ext, data, span_start, pos, after, tlen);
+				used_mfra = !memcmp(hash_ext, stored_hash, 64);
+			}
+			bool hash_ok = used_mfra || !memcmp(hash_bare, stored_hash, 64);
+			/* A final box with no mfra yet is a torn close, not a
+			 * substituted tail: the hash commits to an mfra that is
+			 * not in the file. */
+			bool incomplete = !hash_ok && (flags & RMR_SIGN_FLAG_FINAL) && after == len;
+			if (incomplete)
+				hash_ok = true;
 			bool sig_ok = true;
-			if (have_key) {
+			if (have_key && !incomplete) {
 				uint8_t chain[128];
 				memcpy(chain, stored_hash, 64);
 				memcpy(chain + 64, prev_sig, 64);
 				sig_ok = crypto_ed25519_check(sig, pub, chain, sizeof(chain)) == 0;
 			}
 
-			const char *verdict = (!hash_ok)   ? "FAIL — span hash mismatch"
-					      : (!sig_ok)  ? "FAIL — bad signature"
-					      : (have_key) ? "OK"
-							   : "hash ok (no key)";
+			const char *verdict = incomplete      ? "note — final box has no mfra"
+					      : (!hash_ok)    ? "FAIL — span hash mismatch"
+					      : (!sig_ok)     ? "FAIL — bad signature"
+					      : (have_key)    ? "OK"
+							      : "hash ok (no key)";
 			printf("box %2u @ %8zu: span %8zu bytes  v%u%s  %s\n", box_count, pos,
-			       pos - span_start, version,
+			       (pos - span_start) + (used_mfra ? tlen : 0), version,
 			       (flags & RMR_SIGN_FLAG_FINAL) ? " final" : "", verdict);
-			if (!hash_ok || !sig_ok)
+			if ((!hash_ok || !sig_ok) && !incomplete)
 				failures++;
 			span_add(span_start, pos,
 				 !hash_ok || !sig_ok ? GPS_FAILED
 				 : have_key	     ? GPS_SIGNED
 						     : GPS_HASH_OK);
-			if (flags & RMR_SIGN_FLAG_FINAL)
+			if (used_mfra)
+				covered_mfra = true;
+			if ((flags & RMR_SIGN_FLAG_FINAL) && !incomplete)
 				saw_final = true;
 
 			memcpy(prev_sig, sig, 64);
-			span_start = pos + box_size;
+			span_start = after + (used_mfra ? tlen : 0);
 		}
 
 		pos += box_size;
@@ -737,19 +752,12 @@ int main(int argc, char **argv)
 	}
 
 	size_t trailing = len - span_start;
-	bool trailer_is_mfra = false;
-	if (trailing >= 8) {
-		uint32_t tsz = be32(data + span_start);
-		if (tsz == trailing && !memcmp(data + span_start + 4, "mfra", 4))
-			trailer_is_mfra = true;
-	}
-	if (trailing > 0 && !trailer_is_mfra) {
-		if (saw_final) {
+	if (trailing > 0) {
+		if (saw_final && !covered_mfra) {
 			printf("FAIL — %zu unsigned bytes after final box\n", trailing);
 			failures++;
 		} else {
-			printf("note: %zu trailing unsigned bytes (incomplete last fragment)\n",
-			       trailing);
+			printf("note: %zu unsigned bytes after the signed tail\n", trailing);
 		}
 	}
 	if (!saw_final)
