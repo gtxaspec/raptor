@@ -158,6 +158,14 @@ struct rvd_state {
 	rvd_enc_thread_arg_t enc_args[RVD_MAX_STREAMS];
 	_Atomic bool stream_active[RVD_MAX_STREAMS]; /* per-stream run flag */
 
+	/* Wedged-encoder recovery: the encoder thread raises
+	 * enc_recovery_pending[idx] after enc_poll fails continuously; the
+	 * frame-loop main thread consumes it and recreates the channel.
+	 * enc_recovery_last_us is touched only by the main thread. */
+	_Atomic bool enc_recovery_pending[RVD_MAX_STREAMS];
+	int64_t enc_recovery_last_us[RVD_MAX_STREAMS];
+	bool enc_recovery; /* [rvd] enc_recovery, default on */
+
 	/* OSD */
 	bool osd_enabled;
 	bool use_isp_osd;   /* true = ISP OSD (no bind chain), false = IPU OSD */
@@ -253,6 +261,7 @@ int rvd_stream_restart_vbs_fallback(rvd_state_t *st, int chn);
 int rvd_stream_start(rvd_state_t *st, int idx);
 void rvd_apply_flip(rvd_state_t *st);
 void rvd_stream_stop(rvd_state_t *st, int idx);
+int rvd_stream_recover(rvd_state_t *st, int idx);
 
 /* Extra streams: rvd_extra_attach builds every configured extra stream not
  * yet attached, in config order, skipping any that doesn't fit; it returns
