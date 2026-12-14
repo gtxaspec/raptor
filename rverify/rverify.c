@@ -448,8 +448,10 @@ static void mehd_zero(uint8_t *data, size_t len)
 }
 
 /* rmr patches the sidx fragment index after signing (rmr_mux_sidx_index), as
- * it does the GPS index: zero the first top-level sidx's payload, which the
- * writer left zero when the span was hashed. */
+ * it does the GPS index: zero what it patches in the first top-level sidx,
+ * which the writer left zero when the span was hashed. That is the header
+ * and the references the box counts (version 1: 40 bytes plus 12 each);
+ * the reserved slots after them stay as written, so a change there fails. */
 static void sidx_zero(uint8_t *data, size_t len)
 {
 	size_t pos = 0;
@@ -458,7 +460,13 @@ static void sidx_zero(uint8_t *data, size_t len)
 		if (size < 8 || size > len - pos)
 			return;
 		if (!memcmp(data + pos + 4, "sidx", 4)) {
-			memset(data + pos + 8, 0, size - 8);
+			size_t used = size;
+			if (size >= 40) {
+				size_t refs = (size_t)data[pos + 38] << 8 | data[pos + 39];
+				if (40 + 12 * refs < used)
+					used = 40 + 12 * refs;
+			}
+			memset(data + pos + 8, 0, used - 8);
 			return;
 		}
 		pos += size;

@@ -1394,12 +1394,24 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
         fail "recording carries ST 0604 SEI" "none found"
     # One flipped byte inside the first fragment must break the chain
     cp "$REC_FILE" "$LOG_DIR/tampered.mp4"
-    printf '\xff' | dd of="$LOG_DIR/tampered.mp4" bs=1 seek=2000 conv=notrunc 2>/dev/null
+    # found by name: the moov and the sidx ahead of it vary in size
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[b.find(b"moof") + 96] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered.mp4"
     if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered.mp4" \
         > "$LOG_DIR/rverify-tamper.log" 2>&1; then
         fail "tampered recording rejected" "rverify passed a tampered file"
     else
         pass "tampered recording rejected"
+    fi
+    # The sidx's unused reserved slots are signed as written
+    cp "$REC_FILE" "$LOG_DIR/tampered-index.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-index.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-index.mp4" \
+        > "$LOG_DIR/rverify-tamper-index.log" 2>&1; then
+        fail "tampered index reservation rejected" "rverify passed a tampered file"
+    else
+        pass "tampered index reservation rejected"
     fi
 else
     skip "signed recording verification" "no recording or rverify missing"
