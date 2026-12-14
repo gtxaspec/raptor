@@ -76,6 +76,8 @@ static const char *codec_str(uint32_t codec)
 		return "JPEG";
 	case 3:
 		return "MJPEG";
+	case 4:
+		return "NV12";
 	default:
 		return "unknown";
 	}
