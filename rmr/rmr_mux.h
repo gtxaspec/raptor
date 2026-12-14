@@ -124,7 +124,7 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
  * start at each sync and at finalize, as with the GPS index: until then
  * the box is zeros and reads as an empty index.
  */
-int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_fragments);
+int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
 int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
 
 /*

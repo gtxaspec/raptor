@@ -128,15 +128,17 @@ static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 	}
 }
 
-/* sidx entries for a file of sec seconds: room for a flush every 4 frames at
- * up to 30 fps (rmr flushes every 10 frames and at each keyframe). A file
- * with more flushes ends its index early; the frames past it are still
- * readable, by walking. */
+/* sidx references are about SIDX_GROUP_MS each (a keyframe at or after that),
+ * so a file of sec seconds needs about sec / 2 of them; sec + 64 leaves room
+ * for keyframes spaced closer than the group length. A file that outruns the
+ * reservation ends its index early; the frames past it are still readable,
+ * by walking. */
+#define SIDX_GROUP_MS 2000
 static uint32_t index_capacity(int sec)
 {
 	if (sec <= 0 || sec > 3600)
 		sec = 3600;
-	return (uint32_t)sec * 30 / 4 + 64;
+	return (uint32_t)sec + 64;
 }
 
 static uint32_t gps_capacity(int sec)
@@ -329,7 +331,7 @@ static int start_segment(rmr_track_t *t)
 	}
 
 	setup_mux_tracks(t->mux, t);
-	rmr_mux_enable_index(t->mux, index_capacity(seg_len));
+	rmr_mux_enable_index(t->mux, index_capacity(seg_len), SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
@@ -421,7 +423,8 @@ static int open_clip(rmr_track_t *t)
 	t->clip_bytes = 0;
 
 	setup_mux_tracks(t->clip_mux, t);
-	rmr_mux_enable_index(t->clip_mux, index_capacity(st->clip_length_sec + st->prebuffer_sec));
+	rmr_mux_enable_index(t->clip_mux, index_capacity(st->clip_length_sec + st->prebuffer_sec),
+			     SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->clip_mux,
 				   gps_capacity(st->clip_length_sec + st->prebuffer_sec));

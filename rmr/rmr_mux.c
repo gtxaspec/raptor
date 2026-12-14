@@ -103,7 +103,10 @@ struct rmr_mux {
 	uint32_t sidx_cap;
 	uint32_t sidx_count;
 	uint64_t sidx_box_off;
-	int64_t sidx_ept; /* first fragment's base decode time */
+	int64_t sidx_ept;	   /* first fragment's base decode time */
+	uint64_t sidx_group_ticks; /* reference length, 0 = one per fragment */
+	uint64_t sidx_open_dur;	   /* duration in the open reference */
+	bool sidx_done;		   /* the index has ended */
 	struct {
 		uint32_t size;	   /* moof + mdat bytes */
 		uint32_t duration; /* in the reference track's timescale */
@@ -830,6 +833,58 @@ static void sidx_fill(const rmr_mux_t *m, uint8_t *p, uint32_t count)
 	}
 }
 
+/* Add one fragment (its moof through mdat, `ref_size` bytes, `dur` on the
+ * reference track's clock) to the index. A reference covers a run of
+ * fragments: a new one starts on a sync sample once the open one holds
+ * sidx_group_ticks, so each reference begins at a keyframe. With no group
+ * length every fragment is its own reference. A fragment that the 31-bit
+ * size or the 32-bit duration cannot describe, or that would need a
+ * reference beyond the reservation, ends the index here. */
+static void sidx_add_fragment(rmr_mux_t *m, uint64_t ref_size, uint64_t dur, bool sap)
+{
+	if (ref_size > 0x7FFFFFFFu || dur > UINT32_MAX) {
+		m->sidx_done = true;
+		return;
+	}
+	bool start = m->sidx_count == 0 || m->sidx_group_ticks == 0 ||
+		     (sap && m->sidx_open_dur >= m->sidx_group_ticks);
+	if (!start) {
+		uint64_t sz = m->sidx_refs[m->sidx_count - 1].size + ref_size;
+		uint64_t d = m->sidx_refs[m->sidx_count - 1].duration + dur;
+		if (sz > 0x7FFFFFFFu || d > UINT32_MAX) {
+			if (!sap) {
+				m->sidx_done = true;
+				return;
+			}
+			start = true;
+		}
+	}
+	if (start) {
+		if (m->sidx_count >= m->sidx_cap) {
+			m->sidx_done = true;
+			return;
+		}
+		if (m->sidx_count == 0) {
+			if (m->has_video && m->v_count > 0)
+				m->sidx_ept = m->v_base_dts;
+			else if (m->has_video)
+				m->sidx_ept = (int64_t)((uint64_t)m->a_base_dts *
+							m->video.timescale / m->audio.sample_rate);
+			else
+				m->sidx_ept = m->a_base_dts;
+		}
+		m->sidx_refs[m->sidx_count].size = (uint32_t)ref_size;
+		m->sidx_refs[m->sidx_count].duration = (uint32_t)dur;
+		m->sidx_refs[m->sidx_count].sap = sap;
+		m->sidx_count++;
+		m->sidx_open_dur = dur;
+	} else {
+		m->sidx_refs[m->sidx_count - 1].size += (uint32_t)ref_size;
+		m->sidx_refs[m->sidx_count - 1].duration += (uint32_t)dur;
+		m->sidx_open_dur += dur;
+	}
+}
+
 static int write_fragment(rmr_mux_t *m)
 {
 	if (m->v_count == 0 && m->a_count == 0)
@@ -941,7 +996,7 @@ static int write_fragment(rmr_mux_t *m)
 	 * is video; an audio-only fragment is converted to it). A fragment the
 	 * 31-bit size or the 32-bit duration cannot describe ends the index
 	 * here, so the entries stay contiguous. */
-	if (m->sidx_refs && m->sidx_count < m->sidx_cap) {
+	if (m->sidx_refs && !m->sidx_done) {
 		uint64_t ref_size =
 			(uint64_t)moof_size + mdat_header + m->v_data_len + m->a_data_len;
 		uint64_t dur = 0;
@@ -958,24 +1013,7 @@ static int write_fragment(rmr_mux_t *m)
 			for (uint32_t i = 0; i < m->a_count; i++)
 				dur += m->a_samples[i].duration;
 		}
-		if (ref_size > 0x7FFFFFFFu || dur > UINT32_MAX) {
-			m->sidx_count = m->sidx_cap;
-		} else {
-			if (m->sidx_count == 0) {
-				if (m->has_video && m->v_count > 0)
-					m->sidx_ept = m->v_base_dts;
-				else if (m->has_video)
-					m->sidx_ept = (int64_t)((uint64_t)m->a_base_dts *
-								m->video.timescale /
-								m->audio.sample_rate);
-				else
-					m->sidx_ept = m->a_base_dts;
-			}
-			m->sidx_refs[m->sidx_count].size = (uint32_t)ref_size;
-			m->sidx_refs[m->sidx_count].duration = (uint32_t)dur;
-			m->sidx_refs[m->sidx_count].sap = sap;
-			m->sidx_count++;
-		}
+		sidx_add_fragment(m, ref_size, dur, sap);
 	}
 
 	/* Write moof */
@@ -1287,14 +1325,16 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
 	return 0;
 }
 
-int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_fragments)
+int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms)
 {
-	if (!mux || !max_fragments || max_fragments > SIDX_MAX_REFS || mux->sidx_refs)
+	if (!mux || !max_refs || max_refs > SIDX_MAX_REFS || mux->sidx_refs)
 		return -1;
-	mux->sidx_refs = calloc(max_fragments, sizeof(*mux->sidx_refs));
+	mux->sidx_refs = calloc(max_refs, sizeof(*mux->sidx_refs));
 	if (!mux->sidx_refs)
 		return -1;
-	mux->sidx_cap = max_fragments;
+	mux->sidx_cap = max_refs;
+	uint32_t ts = mux->has_video ? mux->video.timescale : mux->audio.sample_rate;
+	mux->sidx_group_ticks = (uint64_t)group_ms * ts / 1000;
 	return 0;
 }
 

@@ -988,7 +988,7 @@ TEST mux_sidx_mehd_video(void)
 		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
 	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
 			  0);
-	rmr_mux_enable_index(mux, 8);
+	rmr_mux_enable_index(mux, 8, 0);
 	rmr_mux_start(mux);
 
 	/* three GOPs of three frames, 25 fps on the 90 kHz clock */
@@ -1074,7 +1074,7 @@ TEST mux_sidx_audio_only(void)
 	rmr_audio_params_t ap = {
 		.codec = RMR_AUDIO_PCMU, .sample_rate = 8000, .channels = 1, .bits_per_sample = 8};
 	rmr_mux_set_audio(mux, &ap);
-	rmr_mux_enable_index(mux, 4);
+	rmr_mux_enable_index(mux, 4, 0);
 	rmr_mux_start(mux);
 
 	uint8_t audio[160];
