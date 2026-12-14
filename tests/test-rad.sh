@@ -71,13 +71,13 @@ cleanup() {
 trap cleanup EXIT
 
 start_rad() {
-    rm -f "$COUNT_FILE"
+    rm -f "$COUNT_FILE" "$RAD_LOG"
     RAPTOR_MOCK_AO_COUNT_FILE="$COUNT_FILE" \
         "$OUT/rad" -c "$WORK/rad.conf" -f -d > "$RAD_LOG" 2>&1 &
     rad_pid=$!
 }
 
-# start_producer <once|recreate>
+# start_producer <once|finished|recreate>
 start_producer() {
     "$OUT/ao_producer" "$1" "$FRAMES" > "$PRODUCER_LOG" 2>&1 &
     producer_pid=$!
@@ -146,8 +146,8 @@ fi
 
 end_leg
 
-# A ring whose producer has stopped is left in place: rad closes and reopens
-# it every 500 ms, and must not play its last frame again each time.
+# A ring whose producer has stopped is left in place: rad stays attached to
+# it, neither reopening it nor playing its last frame again.
 
 echo "=== rad playback: finished speaker ring left alone ==="
 
@@ -162,8 +162,10 @@ fi
 
 sleep 0.3
 first=$(played)
+connects=$(grep -c "speaker ring connected" "$RAD_LOG") || true
 sleep 3
 later=$(played)
+reconnects=$(($(grep -c "speaker ring connected" "$RAD_LOG") - connects))
 
 # The producer waits for rad to attach, so every frame is played, once
 if [ "$first" -le "$FRAMES" ] && [ "$first" -gt 0 ]; then
@@ -176,6 +178,59 @@ if [ "$later" = "$first" ]; then
     ok "nothing played from the idle ring ($later after 3 s)"
 else
     bad "idle ring replays ($first, 3 s later $later)"
+fi
+
+# One ring, one attach: not one every 500 ms
+if [ "$connects" -eq 1 ] && [ "$reconnects" -eq 0 ]; then
+    ok "rad stayed attached to the quiet ring"
+else
+    bad "rad reattached to the quiet ring ($connects attaches, $reconnects more in 3 s)"
+fi
+
+# Staying attached must end with the ring: its producer goes (and unlinks
+# it), a new one creates the next
+kill "$producer_pid"
+wait "$producer_pid" || true
+start_producer once
+if wait_producer_log "first ring: published" && grep -q "^first ring: reader" "$PRODUCER_LOG"; then
+    ok "rad left the unlinked ring for the new one"
+else
+    bad "rad left the unlinked ring for the new one"
+fi
+sleep 0.5
+n=$(played)
+if [ "$n" -ge $((2 * FRAMES)) ]; then
+    ok "the new ring was played ($n in all)"
+else
+    bad "the new ring was played ($n of $((2 * FRAMES)) in all)"
+fi
+
+end_leg
+
+# -- A ring that finished before rad came --
+#
+# Its newest frame is old audio: rad must not start with it.
+
+echo "=== rad playback: speaker ring finished before rad started ==="
+
+start_producer finished
+if wait_producer_log "first ring: published"; then
+    ok "producer published $FRAMES frames with no reader"
+else
+    bad "producer published $FRAMES frames with no reader"
+fi
+start_rad
+i=0
+while ! grep -q "speaker ring connected" "$RAD_LOG" && [ "$i" -lt 100 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+sleep 1
+n=$(played)
+if grep -q "speaker ring connected" "$RAD_LOG" && [ "$n" -eq 0 ]; then
+    ok "nothing played from the finished ring"
+else
+    bad "old audio played from the finished ring ($n frames)"
 fi
 
 end_leg
