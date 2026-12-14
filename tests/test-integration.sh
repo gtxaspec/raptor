@@ -1444,9 +1444,13 @@ open(log + "/tailcount-dirty.mp4", "wb").write(base + extra)
 PY
     if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-clean.mp4" \
         > "$LOG_DIR/rverify-tailcount-clean.log" 2>&1; then
-        pass "trailing count with a clean tail verifies"
+        fail "trailing count is unsigned" "rverify accepted bytes after mfra"
+    elif grep -q 'span hash mismatch' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        fail "trailing count is unsigned" "a clean suffix broke a span hash"
+    elif grep -q 'unsigned bytes after final box' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        pass "trailing count is unsigned"
     else
-        fail "trailing count with a clean tail verifies" "see rverify-tailcount-clean.log"
+        fail "trailing count is unsigned" "see rverify-tailcount-clean.log"
     fi
     if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-dirty.mp4" \
         > "$LOG_DIR/rverify-tailcount-dirty.log" 2>&1; then

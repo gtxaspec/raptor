@@ -642,7 +642,7 @@ int main(int argc, char **argv)
 	size_t pos = 0;
 	unsigned box_count = 0, failures = gps_bad;
 	bool saw_final = false;
-	bool covered_mfra = false;
+	bool saw_incomplete = false;
 
 	while (pos + 8 <= len) {
 		uint64_t box_size = ((uint64_t)data[pos] << 24) | ((uint64_t)data[pos + 1] << 16) |
@@ -698,20 +698,19 @@ int main(int argc, char **argv)
 				used_mfra = !memcmp(hash_ext, stored_hash, 64);
 			}
 			bool hash_ok = used_mfra || !memcmp(hash_bare, stored_hash, 64);
-			/* A final box with no mfra yet is a torn close, not a
-			 * substituted tail: the hash commits to an mfra that is
-			 * not in the file. */
-			bool incomplete = !hash_ok && (flags & RMR_SIGN_FLAG_FINAL) && after == len;
-			if (incomplete)
-				hash_ok = true;
 			bool sig_ok = true;
-			if (have_key && !incomplete) {
+			if (have_key) {
 				uint8_t chain[128];
 				memcpy(chain, stored_hash, 64);
 				memcpy(chain + 64, prev_sig, 64);
 				sig_ok = crypto_ed25519_check(sig, pub, chain, sizeof(chain)) == 0;
 			}
-
+			/* The flag is not signed. A final box that ends the file
+			 * and whose span does not match is not a verified close:
+			 * a missing mfra and a rewritten span look the same. A
+			 * signature that does not check is still a failure. */
+			bool incomplete = !hash_ok && sig_ok && (flags & RMR_SIGN_FLAG_FINAL) &&
+					  after == len;
 			const char *verdict = incomplete      ? "note — final box has no mfra"
 					      : (!hash_ok)    ? "FAIL — span hash mismatch"
 					      : (!sig_ok)     ? "FAIL — bad signature"
@@ -720,15 +719,16 @@ int main(int argc, char **argv)
 			printf("box %2u @ %8zu: span %8zu bytes  v%u%s  %s\n", box_count, pos,
 			       (pos - span_start) + (used_mfra ? tlen : 0), version,
 			       (flags & RMR_SIGN_FLAG_FINAL) ? " final" : "", verdict);
-			if ((!hash_ok || !sig_ok) && !incomplete)
+			if (!incomplete && (!hash_ok || !sig_ok))
 				failures++;
 			span_add(span_start, pos,
-				 !hash_ok || !sig_ok ? GPS_FAILED
+				 incomplete	     ? GPS_UNSIGNED
+				 : !hash_ok || !sig_ok ? GPS_FAILED
 				 : have_key	     ? GPS_SIGNED
 						     : GPS_HASH_OK);
-			if (used_mfra)
-				covered_mfra = true;
-			if ((flags & RMR_SIGN_FLAG_FINAL) && !incomplete)
+			if (incomplete)
+				saw_incomplete = true;
+			else if (flags & RMR_SIGN_FLAG_FINAL)
 				saw_final = true;
 
 			memcpy(prev_sig, sig, 64);
@@ -753,7 +753,7 @@ int main(int argc, char **argv)
 
 	size_t trailing = len - span_start;
 	if (trailing > 0) {
-		if (saw_final && !covered_mfra) {
+		if (saw_final) {
 			printf("FAIL — %zu unsigned bytes after final box\n", trailing);
 			failures++;
 		} else {
@@ -769,6 +769,11 @@ int main(int argc, char **argv)
 	if (failures) {
 		printf("RESULT: TAMPERED (%u failure%s, %u box%s)\n", failures,
 		       failures == 1 ? "" : "s", box_count, box_count == 1 ? "" : "es");
+		free(data);
+		return 1;
+	}
+	if (saw_incomplete) {
+		printf("RESULT: INCOMPLETE (final box has no mfra)\n");
 		free(data);
 		return 1;
 	}
