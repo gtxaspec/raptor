@@ -90,6 +90,36 @@ static int tl_write(const void *buf, uint32_t len, void *ctx)
 	return queue_write(st, st->tl_fd, buf, len, &st->tl_bytes, &st->sign_tl);
 }
 
+/* The same writers for bytes that are not the muxer's own (a GPS record, a
+ * signature box): the index must cover them, so they are noted after a
+ * successful write. */
+static int direct_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = direct_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->mux, len);
+	return ret;
+}
+
+static int clip_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = clip_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->clip_mux, len);
+	return ret;
+}
+
+static int tl_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_state_t *st = ctx;
+	int ret = tl_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(st->tl_mux, len);
+	return ret;
+}
+
 /* ── GPS records ── */
 
 #define TELE_RETRY_US 5000000
@@ -189,9 +219,9 @@ static void telematics_poll(rmr_state_t *st)
 		for (int i = 0; i < st->track_count; i++) {
 			rmr_track_t *t = &st->tracks[i];
 			if (t->mux)
-				gps_write(t->mux, direct_write, &t->segment_bytes, t, &r);
+				gps_write(t->mux, direct_write_extra, &t->segment_bytes, t, &r);
 			if (t->clip_mux)
-				gps_write(t->clip_mux, clip_write, &t->clip_bytes, t, &r);
+				gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t, &r);
 		}
 	}
 }
@@ -324,7 +354,7 @@ static int start_segment(rmr_track_t *t)
 	if (fd < 0)
 		return -1;
 
-	t->mux = rmr_mux_create(direct_write, t);
+	t->mux = rmr_mux_create(direct_write_extra, t);
 	if (!t->mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
@@ -342,7 +372,7 @@ static int start_segment(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_seg, &st->sign_key);
 	rmr_mux_start(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	t->segment_start_rt_us = now_rt;
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
@@ -369,7 +399,7 @@ static void close_segment_inner(rmr_track_t *t)
 	if (t->mux) {
 		rmr_mux_finalize(t->mux);
 		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_seg, true, direct_write, t);
+			rmr_sign_stream_emit(&t->sign_seg, true, direct_write_extra, t);
 		if (t->segment_fd >= 0)
 			moov_patch_index(st, t->mux, t->segment_fd);
 		rmr_mux_destroy(t->mux);
@@ -407,7 +437,7 @@ static int open_clip(rmr_track_t *t)
 	if (fd < 0)
 		return -1;
 
-	t->clip_mux = rmr_mux_create(clip_write, t);
+	t->clip_mux = rmr_mux_create(clip_write_extra, t);
 	if (!t->clip_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
@@ -432,13 +462,13 @@ static int open_clip(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_clip, &st->sign_key);
 	rmr_mux_start(t->clip_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+		rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 
 	int64_t since = t->clip_start_us - ((int64_t)st->prebuffer_sec + 1) * 1000000;
 	unsigned n = st->tele_hist_n < 8 ? st->tele_hist_n : 8;
 	for (unsigned i = st->tele_hist_n - n; i < st->tele_hist_n; i++)
 		if (st->tele_hist[i % 8].ts_us >= since)
-			gps_write(t->clip_mux, clip_write, &t->clip_bytes, t,
+			gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t,
 				  &st->tele_hist[i % 8]);
 
 	RSS_INFO("motion clip started: %s", t->clip_path);
@@ -456,7 +486,7 @@ static void close_clip(rmr_track_t *t)
 	if (t->clip_mux) {
 		rmr_mux_finalize(t->clip_mux);
 		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, true, clip_write, t);
+			rmr_sign_stream_emit(&t->sign_clip, true, clip_write_extra, t);
 		if (t->clip_fd >= 0)
 			moov_patch_index(st, t->clip_mux, t->clip_fd);
 		rmr_mux_destroy(t->clip_mux);
@@ -489,7 +519,7 @@ static void close_timelapse(rmr_state_t *st)
 	if (st->tl_mux) {
 		rmr_mux_finalize(st->tl_mux);
 		if (st->sign_enabled)
-			rmr_sign_stream_emit(&st->sign_tl, true, tl_write, st);
+			rmr_sign_stream_emit(&st->sign_tl, true, tl_write_extra, st);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
 	}
@@ -519,7 +549,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		return -1;
 	}
 
-	st->tl_mux = rmr_mux_create(tl_write, st);
+	st->tl_mux = rmr_mux_create(tl_write_extra, st);
 	if (!st->tl_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
@@ -536,7 +566,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		rmr_sign_stream_begin(&st->sign_tl, &st->sign_key);
 	rmr_mux_start(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	rmr_tl_file_opened(&st->tl, day);
 	RSS_INFO("timelapse file: %s (1 frame per %llds, %u fps playback)", st->tl_path,
@@ -562,7 +592,7 @@ static void timelapse_write_sample(rmr_state_t *st, const uint8_t *data, uint32_
 	 * sample, mirroring the per-GOP pattern of the other writers. */
 	rmr_mux_flush_fragment(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	int64_t dts = rmr_tl_sample_dts90(&st->tl);
 	rmr_video_sample_t vs = {
@@ -598,7 +628,7 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 	if (is_key) {
 		rmr_mux_flush_fragment(t->clip_mux);
 		if (t->st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+			rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 	}
 	rmr_mux_write_video(t->clip_mux, &vs);
 }
@@ -1309,7 +1339,7 @@ static bool segment_flush(rmr_track_t *t)
 	t->last_frag_bytes = need;
 	rmr_mux_flush_fragment(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	return true;
 }
 

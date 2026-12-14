@@ -103,7 +103,8 @@ struct rmr_mux {
 	uint32_t sidx_cap;
 	uint32_t sidx_count;
 	uint64_t sidx_box_off;
-	int64_t sidx_ept;	   /* first fragment's base decode time */
+	int64_t sidx_ept;	   /* first fragment's first presentation time */
+	uint64_t sidx_first_off;   /* bytes between the sidx and its first reference */
 	uint64_t sidx_group_ticks; /* reference length, 0 = one per fragment */
 	uint64_t sidx_open_dur;	   /* duration in the open reference */
 	bool sidx_done;		   /* the index has ended */
@@ -820,7 +821,7 @@ static void sidx_fill(const rmr_mux_t *m, uint8_t *p, uint32_t count)
 	w32(p + 12, ref_id);
 	w32(p + 16, timescale);
 	w64(p + 20, (uint64_t)m->sidx_ept); /* earliest_presentation_time */
-	w64(p + 28, 0);			    /* first_offset */
+	w64(p + 28, m->sidx_first_off);	    /* first_offset */
 	w16(p + 36, 0);			    /* reserved */
 	w16(p + 38, (uint16_t)count);	    /* reference_count */
 	for (uint32_t i = 0; i < count; i++) {
@@ -865,8 +866,9 @@ static void sidx_add_fragment(rmr_mux_t *m, uint64_t ref_size, uint64_t dur, boo
 			return;
 		}
 		if (m->sidx_count == 0) {
+			/* earliest presentation time: the first sample's pts */
 			if (m->has_video && m->v_count > 0)
-				m->sidx_ept = m->v_base_dts;
+				m->sidx_ept = m->v_base_dts + m->v_samples[0].cts_offset;
 			else if (m->has_video)
 				m->sidx_ept = (int64_t)((uint64_t)m->a_base_dts *
 							m->video.timescale / m->audio.sample_rate);
@@ -991,31 +993,6 @@ static int write_fragment(rmr_mux_t *m)
 		w32(m->box_buf + a_trun_data_offset_pos, (uint32_t)a_offset);
 	}
 
-	/* Index entry for this fragment: from its moof to the end of its mdat,
-	 * with its duration on the reference track's clock (video's when there
-	 * is video; an audio-only fragment is converted to it). A fragment the
-	 * 31-bit size or the 32-bit duration cannot describe ends the index
-	 * here, so the entries stay contiguous. */
-	if (m->sidx_refs && !m->sidx_done) {
-		uint64_t ref_size =
-			(uint64_t)moof_size + mdat_header + m->v_data_len + m->a_data_len;
-		uint64_t dur = 0;
-		bool sap = true; /* every audio sample is a sync sample */
-		if (m->has_video && m->v_count > 0) {
-			for (uint32_t i = 0; i < m->v_count; i++)
-				dur += m->v_samples[i].duration;
-			sap = m->v_samples[0].flags == 0x02000000;
-		} else if (m->has_video) {
-			for (uint32_t i = 0; i < m->a_count; i++)
-				dur += m->a_samples[i].duration;
-			dur = dur * m->video.timescale / m->audio.sample_rate;
-		} else {
-			for (uint32_t i = 0; i < m->a_count; i++)
-				dur += m->a_samples[i].duration;
-		}
-		sidx_add_fragment(m, ref_size, dur, sap);
-	}
-
 	/* Write moof */
 	if (bb_flush(m) < 0)
 		return -1;
@@ -1051,6 +1028,33 @@ static int write_fragment(rmr_mux_t *m)
 			return -1;
 		m->bytes_written += chunk;
 		off += chunk;
+	}
+
+	/* Index entry for this fragment, recorded only now that its bytes are
+	 * written: from its moof to the end of its mdat, with its duration on the
+	 * reference track's clock (video's when there is video; an audio-only
+	 * fragment is converted to it, and is no sync sample for the video
+	 * track). A fragment the 31-bit size or the 32-bit duration cannot
+	 * describe ends the index here, so the entries stay contiguous. */
+	if (m->sidx_refs && !m->sidx_done) {
+		uint64_t ref_size =
+			(uint64_t)moof_size + mdat_header + m->v_data_len + m->a_data_len;
+		uint64_t dur = 0;
+		bool sap = true; /* every audio sample is a sync sample */
+		if (m->has_video && m->v_count > 0) {
+			for (uint32_t i = 0; i < m->v_count; i++)
+				dur += m->v_samples[i].duration;
+			sap = m->v_samples[0].flags == 0x02000000;
+		} else if (m->has_video) {
+			for (uint32_t i = 0; i < m->a_count; i++)
+				dur += m->a_samples[i].duration;
+			dur = dur * m->video.timescale / m->audio.sample_rate;
+			sap = false;
+		} else {
+			for (uint32_t i = 0; i < m->a_count; i++)
+				dur += m->a_samples[i].duration;
+		}
+		sidx_add_fragment(m, ref_size, dur, sap);
 	}
 
 	/* Update running durations */
@@ -1286,6 +1290,10 @@ int rmr_mux_finalize(rmr_mux_t *mux)
 			return -1;
 	}
 
+	/* The fragments end here: the index covers no byte after them, so the
+	 * caller's writes after finalize (signature boxes) are not referenced. */
+	mux->sidx_done = true;
+
 	/* Write mfra (movie fragment random access) — optional but helps seeking */
 	bb_reset(mux);
 	uint32_t mfra_off = bb_box_begin(mux, "mfra");
@@ -1325,9 +1333,31 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
 	return 0;
 }
 
+/* Bytes written to the file by the caller between fragments (a GPS record, a
+ * signature box): they sit where the index says the fragments are, so the
+ * last reference (or, before the first, first_offset) covers them. */
+void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len)
+{
+	if (!mux)
+		return;
+	mux->bytes_written += len;
+	if (!mux->sidx_refs || mux->sidx_done)
+		return;
+	if (mux->sidx_count == 0) {
+		mux->sidx_first_off += len;
+		return;
+	}
+	uint64_t sz = (uint64_t)mux->sidx_refs[mux->sidx_count - 1].size + len;
+	if (sz > 0x7FFFFFFFu)
+		mux->sidx_done = true;
+	else
+		mux->sidx_refs[mux->sidx_count - 1].size = (uint32_t)sz;
+}
+
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms)
 {
-	if (!mux || !max_refs || max_refs > SIDX_MAX_REFS || mux->sidx_refs)
+	/* the reservation goes right after moov: only before rmr_mux_start */
+	if (!mux || !max_refs || max_refs > SIDX_MAX_REFS || mux->sidx_refs || mux->bytes_written)
 		return -1;
 	mux->sidx_refs = calloc(max_refs, sizeof(*mux->sidx_refs));
 	if (!mux->sidx_refs)

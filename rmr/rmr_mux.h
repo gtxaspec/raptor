@@ -125,6 +125,13 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
  * the box is zeros and reads as an empty index.
  */
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
+
+/*
+ * The caller wrote `len` bytes to the file itself, between fragments (a GPS
+ * record, a signature box). Call it after the write succeeds, so the index
+ * covers the bytes.
+ */
+void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len);
 int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
 
 /*
