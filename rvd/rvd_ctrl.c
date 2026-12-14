@@ -1512,6 +1512,11 @@ static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 			cJSON_AddNumberToObject(item, "y1", (double)d->box.p1_y);
 			cJSON_AddNumberToObject(item, "confidence", (double)d->confidence);
 			cJSON_AddNumberToObject(item, "class", (double)d->class_id);
+#ifdef IVS_DETECT
+			const char *label = rss_model_class_name(&st->jzdl_keys, d->class_id);
+			if (st->ivs_jzdl && label)
+				cJSON_AddStringToObject(item, "label", label);
+#endif
 			cJSON_AddItemToArray(arr, item);
 		}
 		return rss_ctrl_resp_json(resp, resp_size, r);

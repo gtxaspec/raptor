@@ -9,6 +9,7 @@
 #include <raptor_hal.h>
 #include <rss_ipc.h>
 #include <rss_common.h>
+#include <rss_model_conf.h>
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -211,7 +212,8 @@ struct rvd_state {
 	bool ivs_base_move; /* true = base_move algo (vs move) */
 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
 	void *jzdl_handle;  /* opaque JZDL context */
-	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
+	int jzdl_interval_ms;	    /* min time between two inferences, 0 = every frame */
+	rss_model_keys_t jzdl_keys; /* [motion] model keys; class names for ivs-detections */
 	int ivs_grid_x;	    /* move detection grid columns */
 	int ivs_grid_y;	    /* move detection grid rows */
 	int ivs_roi_count;  /* total ROI count for move detection */
