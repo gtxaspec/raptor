@@ -410,6 +410,61 @@ static int gps_index(uint8_t *data, size_t len, bool collect)
 	return 0;
 }
 
+/* rmr patches the mehd duration into moov after signing (rmr_mux_mehd_index),
+ * as it does the GPS index: zero the payload so the genesis span hashes as
+ * signed. */
+static void mehd_zero(uint8_t *data, size_t len)
+{
+	size_t pos = 0;
+	while (pos + 8 <= len) {
+		uint32_t size = be32(data + pos);
+		if (size < 8 || size > len - pos)
+			return;
+		if (!memcmp(data + pos + 4, "moov", 4))
+			break;
+		pos += size;
+	}
+	if (pos + 8 > len)
+		return;
+	size_t end = pos + be32(data + pos);
+	for (size_t c = pos + 8; c + 8 <= end;) {
+		uint32_t size = be32(data + c);
+		if (size < 8 || size > end - c)
+			return;
+		if (!memcmp(data + c + 4, "mvex", 4)) {
+			size_t mend = c + size;
+			for (size_t m = c + 8; m + 8 <= mend;) {
+				uint32_t msz = be32(data + m);
+				if (msz < 8 || msz > mend - m)
+					return;
+				if (!memcmp(data + m + 4, "mehd", 4) && msz >= 12)
+					memset(data + m + 12, 0, msz - 12);
+				m += msz;
+			}
+			return;
+		}
+		c += size;
+	}
+}
+
+/* rmr patches the sidx fragment index after signing (rmr_mux_sidx_index), as
+ * it does the GPS index: zero the first top-level sidx's payload, which the
+ * writer left zero when the span was hashed. */
+static void sidx_zero(uint8_t *data, size_t len)
+{
+	size_t pos = 0;
+	while (pos + 8 <= len) {
+		uint32_t size = be32(data + pos);
+		if (size < 8 || size > len - pos)
+			return;
+		if (!memcmp(data + pos + 4, "sidx", 4)) {
+			memset(data + pos + 8, 0, size - 8);
+			return;
+		}
+		pos += size;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *key_arg = NULL;
@@ -484,6 +539,8 @@ int main(int argc, char **argv)
 	}
 
 	unsigned gps_bad = (unsigned)gps_index(data, len, show_gps);
+	mehd_zero(data, len);
+	sidx_zero(data, len);
 
 	/* Walk top-level boxes, verifying each signed span */
 	uint8_t prev_sig[64] = {0};
