@@ -447,14 +447,17 @@ static void mehd_zero(uint8_t *data, size_t len)
 	}
 }
 
-/* The last RMR1 count that a signature box follows. A count written after
- * the last signature is not in any span, so it does not set the window.
- * Returns -1 when no signed count is present. */
-static int sidx_signed_count(const uint8_t *data, size_t len)
+/* A count is kept only when the signature box that follows it checks out.
+ * The span of that box does not include the sidx, so the hash is taken on
+ * the buffer before sidx_zero. With a key, the Ed25519 signature has to
+ * pass too: a forged trailing box must not widen the window. */
+static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
 {
 	size_t pos = 0;
+	size_t span_start = 0;
 	int pending = -1;
 	int signed_count = -1;
+	uint8_t prev_sig[64] = {0};
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
 		if (size < 8 || size > len - pos)
@@ -464,9 +467,22 @@ static int sidx_signed_count(const uint8_t *data, size_t len)
 			pending = (data[pos + 12] << 8) | data[pos + 13];
 		else if (!memcmp(data + pos + 4, "uuid", 4) && size == RMR_SIGN_BOX_SIZE &&
 			 pos + RMR_SIGN_BOX_SIZE <= len && !memcmp(data + pos + 8, sign_uuid, 16)) {
-			if (pending >= 0)
+			const uint8_t *box = data + pos;
+			uint8_t span_hash[64];
+			crypto_sha512(span_hash, data + span_start, pos - span_start);
+			bool hash_ok = !memcmp(span_hash, box + 36, 64);
+			bool sig_ok = true;
+			if (have_key) {
+				uint8_t chain[128];
+				memcpy(chain, box + 36, 64);
+				memcpy(chain + 64, prev_sig, 64);
+				sig_ok = crypto_ed25519_check(box + 100, pub, chain, sizeof(chain)) == 0;
+			}
+			if (pending >= 0 && hash_ok && sig_ok)
 				signed_count = pending;
 			pending = -1;
+			memcpy(prev_sig, box + 100, 64);
+			span_start = pos + size;
 		}
 		pos += size;
 	}
@@ -478,9 +494,9 @@ static int sidx_signed_count(const uint8_t *data, size_t len)
  * plus 12 each). The reserved slots stay as written. With no signed count,
  * zero only the 40-byte header: the reference slots were hashed as written
  * and the header count cannot be trusted. */
-static void sidx_zero(uint8_t *data, size_t len)
+static void sidx_zero(uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
 {
-	int authed = sidx_signed_count(data, len);
+	int authed = sidx_signed_count(data, len, pub, have_key);
 	size_t pos = 0;
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
@@ -578,7 +594,7 @@ int main(int argc, char **argv)
 
 	unsigned gps_bad = (unsigned)gps_index(data, len, show_gps);
 	mehd_zero(data, len);
-	sidx_zero(data, len);
+	sidx_zero(data, len, have_key ? pub : NULL, have_key);
 
 	/* Walk top-level boxes, verifying each signed span */
 	uint8_t prev_sig[64] = {0};
@@ -680,7 +696,13 @@ int main(int argc, char **argv)
 	}
 
 	size_t trailing = len - span_start;
-	if (trailing > 0) {
+	bool trailer_is_mfra = false;
+	if (trailing >= 8) {
+		uint32_t tsz = be32(data + span_start);
+		if (tsz == trailing && !memcmp(data + span_start + 4, "mfra", 4))
+			trailer_is_mfra = true;
+	}
+	if (trailing > 0 && !trailer_is_mfra) {
 		if (saw_final) {
 			printf("FAIL — %zu unsigned bytes after final box\n", trailing);
 			failures++;

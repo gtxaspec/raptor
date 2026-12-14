@@ -727,11 +727,15 @@ static void write_mvex(rmr_mux_t *m)
 {
 	uint32_t mvex_off = bb_box_begin(m, "mvex");
 
-	/* mehd: fragment_duration is zero until rmr_mux_mehd_index() */
-	m->mehd_box_off = m->bytes_written + m->box_len;
-	uint32_t mehd_off = bb_fullbox_begin(m, "mehd", 1, 0);
-	bb_w64(m, 0);
-	bb_box_end(m, mehd_off);
+	/* mehd only with the fragment index. A zero mehd that is never patched
+	 * reports duration 0 to a reader that honors it. Timelapse does not
+	 * enable the index and does not get one. */
+	if (m->sidx_refs) {
+		m->mehd_box_off = m->bytes_written + m->box_len;
+		uint32_t mehd_off = bb_fullbox_begin(m, "mehd", 1, 0);
+		bb_w64(m, 0);
+		bb_box_end(m, mehd_off);
+	}
 
 	/* Video trex */
 	if (m->has_video) {
@@ -794,12 +798,14 @@ static int write_moov(rmr_mux_t *m)
 /* ── Fragment writing (sidx + moof + mdat) ── */
 
 /* sidx (ISO 14496-12), version 1 so decode times are 64-bit (a 24 h
- * recording at 90 kHz overflows 32 bits). One box after moov, referencing
- * the fragments that follow it: each reference is one moof+mdat, and the
- * first fragment starts right after the box (first_offset 0). The box is
- * reserved at its full size when the file starts, as zeros after its size
- * and type, so its size never changes; rmr_mux_sidx_index() gives the
- * header and the references written so far for the caller to pwrite. */
+ * recording at 90 kHz overflows 32 bits). One box after moov. The first
+ * fragment starts at first_offset past the box (0 until a caller write
+ * before that fragment moves it). The box is reserved at its full size
+ * when the file starts, as zeros after its size and type, so its size
+ * never changes; rmr_mux_sidx_index() gives the header and the references
+ * written so far for the caller to pwrite. The last reference runs through
+ * the final count box and the final signature, and the file ends with mfra,
+ * so the indexed bytes end where mfra starts. */
 #define SIDX_HDR_SIZE 40 /* box header and version 1 fields, before the references */
 #define SIDX_REF_SIZE 12
 #define SIDX_MAX_REFS 65535 /* reference_count is 16 bits */
@@ -1307,40 +1313,46 @@ int rmr_mux_write_sidx_count(rmr_mux_t *mux)
 	return bb_flush(mux) < 0 ? -1 : 1;
 }
 
-int rmr_mux_finalize(rmr_mux_t *mux)
+int rmr_mux_prepare_end(rmr_mux_t *mux)
 {
 	if (!mux)
 		return -1;
-
-	/* Flush any remaining samples */
 	if (mux->v_count > 0 || mux->a_count > 0) {
 		if (rmr_mux_flush_fragment(mux) < 0)
 			return -1;
 	}
-
-	/* The fragments end here: the index covers no byte after them, so the
-	 * caller's writes after finalize (signature boxes) are not referenced. */
-	mux->sidx_done = true;
+	/* Count box while the index is still open, so the last reference
+	 * includes it. The caller may then note the final signature. mfra
+	 * comes after that and is not indexed. */
 	if (rmr_mux_write_sidx_count(mux) < 0)
 		return -1;
+	return 0;
+}
 
-	/* Write mfra (movie fragment random access) — optional but helps seeking */
+int rmr_mux_write_mfra(rmr_mux_t *mux)
+{
+	if (!mux)
+		return -1;
+	/* Nothing after this call is an index reference. */
+	mux->sidx_done = true;
+
 	bb_reset(mux);
 	uint32_t mfra_off = bb_box_begin(mux, "mfra");
-
-	/* mfro — points back to mfra start */
 	uint32_t mfro_off = bb_fullbox_begin(mux, "mfro", 0, 0);
-	bb_w32(mux, 0); /* size placeholder — patched after mfra_end */
+	bb_w32(mux, 0);
 	bb_box_end(mux, mfro_off);
-
 	bb_box_end(mux, mfra_off);
 
-	/* Patch mfro's size field (the last 4 bytes; the 4 before it are the
-	 * version and flags) with the mfra box size */
 	uint32_t mfra_size = mux->box_len;
 	w32(mux->box_buf + mux->box_len - 4, mfra_size);
-
 	return bb_flush(mux);
+}
+
+int rmr_mux_finalize(rmr_mux_t *mux)
+{
+	if (rmr_mux_prepare_end(mux) < 0)
+		return -1;
+	return rmr_mux_write_mfra(mux);
 }
 
 /* mehd payload: the presentation duration in the movie timescale (the

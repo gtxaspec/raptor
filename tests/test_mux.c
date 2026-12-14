@@ -952,6 +952,8 @@ static int check_sidx_index(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, ui
 		uint32_t mdat_off = off + moof_size;
 		ASSERT(memcmp(g_buf + mdat_off + 4, "mdat", 4) == 0);
 		uint32_t span = moof_size + rd32(g_buf + mdat_off);
+		if (g + 1 == frags)
+			span += 16; /* the count box, inside the last reference */
 
 		/* media reference, the whole moof + mdat, starts on a sync sample */
 		ASSERT_EQ(0u, rd32(r) >> 31);
@@ -1161,6 +1163,8 @@ static int check_sidx_groups(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, u
 			ept += dur_per_frag[g];
 			off = mdat_off + mdat_size;
 		}
+		if (r + 1 == refs)
+			rsize += 16; /* the count box, inside the last reference */
 		ASSERT_EQ(rsize, rd32(ref) & 0x7FFFFFFFu);
 		ASSERT_EQ(rdur, rd32(ref + 4));
 	}
@@ -1291,7 +1295,7 @@ TEST mux_sidx_gap(void)
 	ASSERT(memcmp(g_buf + m1 + 4, "moof", 4) == 0);
 	uint32_t m1s = rd32(g_buf + m1);
 	uint32_t d1 = rd32(g_buf + m1 + m1s);
-	ASSERT_EQ(m1s + d1, rd32(s + 52) & 0x7FFFFFFFu);
+	ASSERT_EQ(m1s + d1 + 16u, rd32(s + 52) & 0x7FFFFFFFu);
 	uint32_t tail = m1 + m1s + d1;
 	ASSERT(memcmp(g_buf + tail + 4, "free", 4) == 0);
 	ASSERT(memcmp(g_buf + tail + 8, "RMR1", 4) == 0);

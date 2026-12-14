@@ -3,7 +3,8 @@
  *
  * Standalone fMP4 writer for H.264/H.265 video + PCM/G.711 audio.
  * Output via write callback (no file I/O). Each flush emits one
- * self-contained sidx+moof+mdat fragment — crash-safe by design.
+ * moof+mdat fragment. One sidx after moov indexes those fragments.
+ * Crash-safe by design.
  *
  * Usage:
  *   mux = rmr_mux_create(write_fn, ctx);
@@ -108,6 +109,12 @@ uint32_t rmr_mux_discard_fragment(rmr_mux_t *mux);
 
 /* Write mfra box for random access (optional, call before destroy). */
 int rmr_mux_finalize(rmr_mux_t *mux);
+
+/* Flush any open fragment and write the count box into the open reference.
+ * The caller may then note the final signature. rmr_mux_write_mfra ends the
+ * index and writes mfra, which is the last box in the file. */
+int rmr_mux_prepare_end(rmr_mux_t *mux);
+int rmr_mux_write_mfra(rmr_mux_t *mux);
 
 /*
  * mehd (movie fragment duration) in mvex. moov carries it as zero; the

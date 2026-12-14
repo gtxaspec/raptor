@@ -413,9 +413,11 @@ static void close_segment_inner(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	if (t->mux) {
-		int fin = rmr_mux_finalize(t->mux);
+		int fin = rmr_mux_prepare_end(t->mux);
 		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_seg, true, direct_write_extra, t);
+		if (fin == 0)
+			fin = rmr_mux_write_mfra(t->mux);
 		if (fin == 0 && t->segment_fd >= 0)
 			moov_patch_index(st, t->mux, t->segment_fd);
 		rmr_mux_destroy(t->mux);
@@ -500,9 +502,11 @@ static void close_clip(rmr_track_t *t)
 		clip_replay_step(t, true);
 	t->replaying = false;
 	if (t->clip_mux) {
-		int fin = rmr_mux_finalize(t->clip_mux);
+		int fin = rmr_mux_prepare_end(t->clip_mux);
 		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_clip, true, clip_write_extra, t);
+		if (fin == 0)
+			fin = rmr_mux_write_mfra(t->clip_mux);
 		if (fin == 0 && t->clip_fd >= 0)
 			moov_patch_index(st, t->clip_mux, t->clip_fd);
 		rmr_mux_destroy(t->clip_mux);
@@ -533,9 +537,11 @@ static int32_t rmr_local_day(void)
 static void close_timelapse(rmr_state_t *st)
 {
 	if (st->tl_mux) {
-		int fin = rmr_mux_finalize(st->tl_mux);
+		int fin = rmr_mux_prepare_end(st->tl_mux);
 		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&st->sign_tl, true, tl_write_extra, st);
+		if (fin == 0)
+			rmr_mux_write_mfra(st->tl_mux);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
 	}
