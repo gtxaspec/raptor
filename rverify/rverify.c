@@ -447,10 +447,43 @@ static void mehd_zero(uint8_t *data, size_t len)
 	}
 }
 
+/* The final signature is written before mfra, and its span hash includes
+ * that trailing mfra. Returns the mfra length when the bytes at `after`
+ * are one mfra that runs to EOF. */
+static size_t final_mfra(const uint8_t *data, size_t len, size_t after)
+{
+	if (after + 8 > len)
+		return 0;
+	uint32_t tsz = be32(data + after);
+	if (tsz < 8 || after + tsz != len || memcmp(data + after + 4, "mfra", 4) != 0)
+		return 0;
+	return tsz;
+}
+
+static void hash_span(uint8_t out[64], const uint8_t *data, size_t start, size_t end,
+		      size_t trailer, size_t tlen)
+{
+	if (tlen == 0) {
+		crypto_sha512(out, data + start, end - start);
+		return;
+	}
+	size_t n = (end - start) + tlen;
+	uint8_t *buf = malloc(n);
+	if (!buf) {
+		memset(out, 0, 64);
+		return;
+	}
+	memcpy(buf, data + start, end - start);
+	memcpy(buf + (end - start), data + trailer, tlen);
+	crypto_sha512(out, buf, n);
+	free(buf);
+}
+
 /* A count is kept only when the signature box that follows it checks out.
  * The span of that box does not include the sidx, so the hash is taken on
  * the buffer before sidx_zero. With a key, the Ed25519 signature has to
- * pass too: a forged trailing box must not widen the window. */
+ * pass too: a forged trailing box must not widen the window. The final
+ * signature's hash also covers the trailing mfra. */
 static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
 {
 	size_t pos = 0;
@@ -468,8 +501,12 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
 		else if (!memcmp(data + pos + 4, "uuid", 4) && size == RMR_SIGN_BOX_SIZE &&
 			 pos + RMR_SIGN_BOX_SIZE <= len && !memcmp(data + pos + 8, sign_uuid, 16)) {
 			const uint8_t *box = data + pos;
+			size_t tlen = 0;
+			if (box[25] & RMR_SIGN_FLAG_FINAL)
+				tlen = final_mfra(data, len, pos + size);
 			uint8_t span_hash[64];
-			crypto_sha512(span_hash, data + span_start, pos - span_start);
+			hash_span(span_hash, data, span_start, pos,
+				  tlen ? pos + size : 0, tlen);
 			bool hash_ok = !memcmp(span_hash, box + 36, 64);
 			bool sig_ok = true;
 			if (have_key) {
@@ -647,8 +684,12 @@ int main(int argc, char **argv)
 				       "%02x%02x%02x%02x%02x%02x%02x%02x\n",
 				       fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7]);
 
+			size_t tlen = 0;
+			if (flags & RMR_SIGN_FLAG_FINAL)
+				tlen = final_mfra(data, len, pos + (size_t)box_size);
 			uint8_t span_hash[64];
-			crypto_sha512(span_hash, data + span_start, pos - span_start);
+			hash_span(span_hash, data, span_start, pos, tlen ? pos + (size_t)box_size : 0,
+				  tlen);
 
 			bool hash_ok = !memcmp(span_hash, stored_hash, 64);
 			bool sig_ok = true;
@@ -711,7 +752,7 @@ int main(int argc, char **argv)
 			       trailing);
 		}
 	}
-	if (!saw_final && trailing == 0)
+	if (!saw_final)
 		printf("note: no final box — file was not cleanly closed\n");
 
 	if (dump_tc)

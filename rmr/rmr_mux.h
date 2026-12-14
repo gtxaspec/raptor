@@ -114,6 +114,8 @@ int rmr_mux_finalize(rmr_mux_t *mux);
  * The caller may then note the final signature. rmr_mux_write_mfra ends the
  * index and writes mfra, which is the last box in the file. */
 int rmr_mux_prepare_end(rmr_mux_t *mux);
+int rmr_mux_mfra_image(rmr_mux_t *mux, uint8_t **buf, uint32_t *len);
+int rmr_mux_commit_mfra(rmr_mux_t *mux, const uint8_t *buf, uint32_t len);
 int rmr_mux_write_mfra(rmr_mux_t *mux);
 
 /*

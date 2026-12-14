@@ -153,7 +153,14 @@ static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 		free(buf);
 	}
 	if (rmr_mux_sidx_index(mux, &buf, &len, &off) == 0) {
-		rmr_io_pwrite(st->io, fd, buf, len, off);
+		/* References, then the count, then the rest of the header.
+		 * A short write cannot leave a track id in place with a
+		 * count that is still zero. */
+		if (len > 40) {
+			rmr_io_pwrite(st->io, fd, buf + 40, len - 40, off + 40);
+			rmr_io_pwrite(st->io, fd, buf + 38, 2, off + 38);
+			rmr_io_pwrite(st->io, fd, buf, 38, off);
+		}
 		free(buf);
 	}
 }
@@ -400,6 +407,29 @@ static int start_segment(rmr_track_t *t)
 	return 0;
 }
 
+/* Hash mfra into the final signature, then write the signature and mfra.
+ * The signature box stays inside the index; mfra is the last box and is
+ * still covered by that signature. */
+static int close_recording(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+			   int (*extra)(const void *, uint32_t, void *), void *ctx, bool patch)
+{
+	if (rmr_mux_prepare_end(mux) < 0)
+		return -1;
+	uint8_t *mfra = NULL;
+	uint32_t mlen = 0;
+	if (rmr_mux_mfra_image(mux, &mfra, &mlen) < 0)
+		return -1;
+	if (st->sign_enabled && ss) {
+		rmr_sign_stream_update(ss, mfra, mlen);
+		rmr_sign_stream_emit(ss, true, extra, ctx);
+	}
+	int fin = rmr_mux_commit_mfra(mux, mfra, mlen);
+	free(mfra);
+	if (fin == 0 && patch && fd >= 0)
+		moov_patch_index(st, mux, fd);
+	return fin;
+}
+
 static void close_segment_inner(rmr_track_t *t);
 
 static void close_segment(rmr_track_t *t)
@@ -413,13 +443,8 @@ static void close_segment_inner(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	if (t->mux) {
-		int fin = rmr_mux_prepare_end(t->mux);
-		if (fin == 0 && st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_seg, true, direct_write_extra, t);
-		if (fin == 0)
-			fin = rmr_mux_write_mfra(t->mux);
-		if (fin == 0 && t->segment_fd >= 0)
-			moov_patch_index(st, t->mux, t->segment_fd);
+		close_recording(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t,
+				true);
 		rmr_mux_destroy(t->mux);
 		t->mux = NULL;
 	}
@@ -502,13 +527,8 @@ static void close_clip(rmr_track_t *t)
 		clip_replay_step(t, true);
 	t->replaying = false;
 	if (t->clip_mux) {
-		int fin = rmr_mux_prepare_end(t->clip_mux);
-		if (fin == 0 && st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, true, clip_write_extra, t);
-		if (fin == 0)
-			fin = rmr_mux_write_mfra(t->clip_mux);
-		if (fin == 0 && t->clip_fd >= 0)
-			moov_patch_index(st, t->clip_mux, t->clip_fd);
+		close_recording(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t,
+				true);
 		rmr_mux_destroy(t->clip_mux);
 		t->clip_mux = NULL;
 	}
@@ -537,11 +557,7 @@ static int32_t rmr_local_day(void)
 static void close_timelapse(rmr_state_t *st)
 {
 	if (st->tl_mux) {
-		int fin = rmr_mux_prepare_end(st->tl_mux);
-		if (fin == 0 && st->sign_enabled)
-			rmr_sign_stream_emit(&st->sign_tl, true, tl_write_extra, st);
-		if (fin == 0)
-			rmr_mux_write_mfra(st->tl_mux);
+		close_recording(st, st->tl_mux, -1, &st->sign_tl, tl_write_extra, st, false);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
 	}

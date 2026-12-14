@@ -1313,6 +1313,42 @@ int rmr_mux_write_sidx_count(rmr_mux_t *mux)
 	return bb_flush(mux) < 0 ? -1 : 1;
 }
 
+/* The mfra box, not yet written. The final signature hashes these bytes
+ * before the box is appended, so the chain covers mfra even though the
+ * signature box comes first. */
+int rmr_mux_mfra_image(rmr_mux_t *mux, uint8_t **buf, uint32_t *len)
+{
+	if (!mux || !buf || !len)
+		return -1;
+	bb_reset(mux);
+	uint32_t mfra_off = bb_box_begin(mux, "mfra");
+	uint32_t mfro_off = bb_fullbox_begin(mux, "mfro", 0, 0);
+	bb_w32(mux, 0);
+	bb_box_end(mux, mfro_off);
+	bb_box_end(mux, mfra_off);
+	w32(mux->box_buf + mux->box_len - 4, mux->box_len);
+	uint8_t *p = malloc(mux->box_len);
+	if (!p)
+		return -1;
+	memcpy(p, mux->box_buf, mux->box_len);
+	*buf = p;
+	*len = mux->box_len;
+	mux->box_len = 0;
+	return 0;
+}
+
+int rmr_mux_commit_mfra(rmr_mux_t *mux, const uint8_t *buf, uint32_t len)
+{
+	if (!mux || !buf || len < 8)
+		return -1;
+	/* Nothing after this call is an index reference. */
+	mux->sidx_done = true;
+	if (mux->write_fn(buf, len, mux->write_ctx) < 0)
+		return -1;
+	mux->bytes_written += len;
+	return 0;
+}
+
 int rmr_mux_prepare_end(rmr_mux_t *mux)
 {
 	if (!mux)
@@ -1331,21 +1367,13 @@ int rmr_mux_prepare_end(rmr_mux_t *mux)
 
 int rmr_mux_write_mfra(rmr_mux_t *mux)
 {
-	if (!mux)
+	uint8_t *buf;
+	uint32_t len;
+	if (rmr_mux_mfra_image(mux, &buf, &len) < 0)
 		return -1;
-	/* Nothing after this call is an index reference. */
-	mux->sidx_done = true;
-
-	bb_reset(mux);
-	uint32_t mfra_off = bb_box_begin(mux, "mfra");
-	uint32_t mfro_off = bb_fullbox_begin(mux, "mfro", 0, 0);
-	bb_w32(mux, 0);
-	bb_box_end(mux, mfro_off);
-	bb_box_end(mux, mfra_off);
-
-	uint32_t mfra_size = mux->box_len;
-	w32(mux->box_buf + mux->box_len - 4, mfra_size);
-	return bb_flush(mux);
+	int rc = rmr_mux_commit_mfra(mux, buf, len);
+	free(buf);
+	return rc;
 }
 
 int rmr_mux_finalize(rmr_mux_t *mux)
@@ -1410,11 +1438,13 @@ int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms)
 	return 0;
 }
 
-/* sidx payload: the header and the references written so far. The box keeps
- * its full size; the caller pwrites this over its start. */
+/* sidx payload: the header and the references written so far. A used count
+ * of zero leaves the reserved box untouched (all zeros): a track id with a
+ * count of zero is not a valid sidx to ffmpeg. The caller writes the
+ * reference bytes, then the count, then the rest of the header. */
 int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off)
 {
-	if (!mux || !mux->sidx_cap || !mux->sidx_box_off)
+	if (!mux || !mux->sidx_cap || !mux->sidx_box_off || mux->sidx_count == 0)
 		return -1;
 	uint32_t n = SIDX_HDR_SIZE + SIDX_REF_SIZE * mux->sidx_count;
 	uint8_t *p = calloc(1, n);
