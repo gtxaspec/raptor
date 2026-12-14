@@ -222,8 +222,8 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
 
 # Targets
 DAEMONS := rvd rsd rad rhd rod ric rmr rmd rtd rcd rwd rwc rfs rsp rsr rsd-555
-# rai needs libraptor_hal_nn, which Novatek builds don't have
-ifneq ($(PLATFORM),NA51055)
+# rai needs libraptor_hal_nn, which Novatek and SigmaStar builds don't have
+ifeq ($(filter NA51055 INFINITY6C,$(PLATFORM)),)
 DAEMONS += rai
 endif
 TOOLS   := raptorctl ringdump rac rlatency rverify

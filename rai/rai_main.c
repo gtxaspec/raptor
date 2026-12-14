@@ -178,7 +178,10 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 	}
 	ctx->frame_w = w;
 	ctx->frame_h = h;
+	/* ctrl_handler reads backend under st.lock */
+	pthread_mutex_lock(&ctx->st.lock);
 	rss_strlcpy(ctx->backend, hal_nn_backend(ctx->nn), sizeof(ctx->backend));
+	pthread_mutex_unlock(&ctx->st.lock);
 	RSS_INFO("model %s on %s: %dx%d frames -> %dx%d input, %d heads, %d classes",
 		 ctx->model.path, ctx->backend, w, h, in.dims[1], in.dims[0], nheads,
 		 p.num_classes);
