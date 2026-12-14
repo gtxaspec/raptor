@@ -784,7 +784,7 @@ int main(int argc, char **argv)
 			printf("note: %zu unsigned bytes after the signed tail\n", trailing);
 		}
 	}
-	if (!saw_final && !saw_incomplete)
+	if (!saw_final && !saw_incomplete && !saw_mfra)
 		printf("note: no final box — file was not cleanly closed\n");
 
 	if (dump_tc)
