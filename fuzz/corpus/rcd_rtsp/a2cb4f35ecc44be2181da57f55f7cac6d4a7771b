@@ -1,0 +1,6 @@
+v=0
+m=video 0 RTP/AVP 97
+a=rtpmap:97 H265/90000
+a=fmtp:97 sprop-vps=QAEMAQ==; sprop-sps=QgEBAWA=; sprop-pps=RAHBcg==
+a=framesize:97 3840-2160
+a=control:rtsp://cam/s/trackID=0
