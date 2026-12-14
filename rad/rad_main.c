@@ -1160,8 +1160,11 @@ static void *ao_playback_thread(void *arg)
 			break;
 		}
 
-		uint64_t read_seq = 0;
+		/* Start after the newest frame: a ring that is attached late holds a
+		 * frame that was already played, or the last of a finished one, and
+		 * reading it from 0 parks on that newest frame and plays it again. */
 		uint64_t last_write_seq = atomic_load(&hdr->write_seq);
+		uint64_t read_seq = last_write_seq + 1;
 		int idle_count = 0;
 		RSS_DEBUG("speaker ring connected");
 
@@ -1176,6 +1179,7 @@ static void *ao_playback_thread(void *arg)
 
 			uint32_t length = 0;
 			rss_ring_slot_t meta;
+			uint64_t pre_seq = read_seq;
 			int ret =
 				rss_ring_read(ring, &read_seq, buf, hdr->data_size, &length, &meta);
 			if (ret == -EAGAIN) {
@@ -1188,16 +1192,32 @@ static void *ao_playback_thread(void *arg)
 						idle_count = 0;
 					last_write_seq = ws;
 
-					/* ~500ms idle (10 × 50ms) — close and wait for fresh ring
-					 */
+					/* ~500ms idle (10 × 50ms): let go of the ring only when
+					 * it is stale (its file was unlinked or replaced), to
+					 * wait for a fresh one. A ring that is merely quiet stays
+					 * attached: the producer's next frame is played at once,
+					 * and closing and reopening it every half second played
+					 * its last frame again each time. */
 					if (idle_count >= 10) {
-						RSS_DEBUG("speaker idle, closing ring");
-						break;
+						if (rss_ring_stale(ring)) {
+							RSS_DEBUG("speaker idle, closing ring");
+							break;
+						}
+						idle_count = 0;
 					}
 					continue;
 				}
 				ret = rss_ring_read(ring, &read_seq, buf, hdr->data_size, &length,
 						    &meta);
+			}
+			if (ret == RSS_EOVERFLOW && read_seq == pre_seq) {
+				/* A reader that fell behind is moved to the newest frame by
+				 * the read itself; one that did not move was refused because
+				 * the writer replaced the ring (its incarnation changed), and
+				 * the old mapping answers EOVERFLOW for good. Reopen it by
+				 * name, as rsd does; retrying here spun forever. */
+				RSS_DEBUG("speaker ring replaced, reopening");
+				break;
 			}
 			if (ret != 0) {
 				if (ret != -EAGAIN)
