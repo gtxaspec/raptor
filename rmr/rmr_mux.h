@@ -139,8 +139,9 @@ int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
  * The index is not signed. The verifier zeroes the sidx header and the
  * references named by the last count box that a signature box follows (a
  * free box, magic RMR1). A count box after the last signature is ignored.
- * With no signed count only the 40-byte header is zeroed; the reference
- * slots stay in the hash. The sidx header's own reference_count is patched
+ * With no signed count the whole box is zeroed: it was zeros when it was
+ * signed, and the references are not checked. One byte off a box boundary
+ * is the same case. The sidx header's own reference_count is patched
  * after that signature, so it is not that length. A reader that seeks by
  * the index trusts its bytes.
  *
