@@ -127,6 +127,16 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
 
 /*
+ * The index is not signed. The verifier zeroes its payload before it checks
+ * the chain, as it does the GPS index, so the signed content (the fragments)
+ * is what the chain protects. The index can be rebuilt by walking the
+ * fragments, but a reader that seeks by it trusts its bytes.
+ *
+ * The box keeps its reserved size: its unused reference slots are zeros
+ * after the used ones. ffmpeg reads the stated count and ignores the rest.
+ */
+
+/*
  * The caller wrote `len` bytes to the file itself, between fragments (a GPS
  * record, a signature box). Call it after the write succeeds, so the index
  * covers the bytes.
