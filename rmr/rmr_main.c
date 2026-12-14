@@ -106,16 +106,37 @@ static void gps_write(rmr_mux_t *mux, rmr_write_fn fn, uint64_t *file_off, void 
 
 /* Fill the moov index, queued behind the records it names. Not hashed:
  * the signature chain covers the index as written (zeroed). Repeated at
- * every sync so a file cut by power loss keeps an index up to then. */
-static void gps_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
+ * every sync so a file cut by power loss keeps an index up to then. The
+ * mehd duration and the sidx references (the fragments so far) are patched
+ * the same way; rverify zeroes both before it checks the chain. */
+static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 {
 	uint8_t *buf;
 	uint32_t len;
 	uint64_t off;
-	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) < 0)
-		return;
-	rmr_io_pwrite(st->io, fd, buf, len, off);
-	free(buf);
+	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_mehd_index(mux, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_sidx_index(mux, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+}
+
+/* sidx entries for a file of sec seconds: room for a flush every 4 frames at
+ * up to 30 fps (rmr flushes every 10 frames and at each keyframe). A file
+ * with more flushes ends its index early; the frames past it are still
+ * readable, by walking. */
+static uint32_t index_capacity(int sec)
+{
+	if (sec <= 0 || sec > 3600)
+		sec = 3600;
+	return (uint32_t)sec * 30 / 4 + 64;
 }
 
 static uint32_t gps_capacity(int sec)
@@ -308,6 +329,7 @@ static int start_segment(rmr_track_t *t)
 	}
 
 	setup_mux_tracks(t->mux, t);
+	rmr_mux_enable_index(t->mux, index_capacity(seg_len));
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
@@ -347,7 +369,7 @@ static void close_segment_inner(rmr_track_t *t)
 		if (st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_seg, true, direct_write, t);
 		if (t->segment_fd >= 0)
-			gps_patch_index(st, t->mux, t->segment_fd);
+			moov_patch_index(st, t->mux, t->segment_fd);
 		rmr_mux_destroy(t->mux);
 		t->mux = NULL;
 	}
@@ -399,6 +421,7 @@ static int open_clip(rmr_track_t *t)
 	t->clip_bytes = 0;
 
 	setup_mux_tracks(t->clip_mux, t);
+	rmr_mux_enable_index(t->clip_mux, index_capacity(st->clip_length_sec + st->prebuffer_sec));
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->clip_mux,
 				   gps_capacity(st->clip_length_sec + st->prebuffer_sec));
@@ -432,7 +455,7 @@ static void close_clip(rmr_track_t *t)
 		if (st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_clip, true, clip_write, t);
 		if (t->clip_fd >= 0)
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
+			moov_patch_index(st, t->clip_mux, t->clip_fd);
 		rmr_mux_destroy(t->clip_mux);
 		t->clip_mux = NULL;
 	}
@@ -1043,14 +1066,14 @@ static void io_service(rmr_state_t *st)
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
 		if (t->clip_mux && t->clip_fd >= 0) {
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
+			moov_patch_index(st, t->clip_mux, t->clip_fd);
 			rmr_io_sync(st->io, t->clip_fd);
 		}
 	}
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
 		if (t->mux && t->segment_fd >= 0) {
-			gps_patch_index(st, t->mux, t->segment_fd);
+			moov_patch_index(st, t->mux, t->segment_fd);
 			rmr_io_sync(st->io, t->segment_fd);
 		}
 	}
