@@ -1424,6 +1424,16 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
     else
         pass "raised sidx count still rejected"
     fi
+    # A count box after the last signature must not set the window.
+    cp "$REC_FILE" "$LOG_DIR/tampered-tailcount.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + int.from_bytes(b[i:i + 4], "big") - 1] ^= 0xA5; extra = bytearray(16); extra[3] = 16; extra[4:8] = b"free"; extra[8:12] = b"RMR1"; extra[12] = 0xff; extra[13] = 0xff; open(p, "wb").write(b + extra)' \
+        "$LOG_DIR/tampered-tailcount.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-tailcount.mp4" \
+        > "$LOG_DIR/rverify-tamper-tailcount.log" 2>&1; then
+        fail "unsigned trailing count rejected" "rverify passed a tampered file"
+    else
+        pass "unsigned trailing count rejected"
+    fi
 else
     skip "signed recording verification" "no recording or rverify missing"
 fi

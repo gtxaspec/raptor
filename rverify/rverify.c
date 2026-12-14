@@ -447,31 +447,37 @@ static void mehd_zero(uint8_t *data, size_t len)
 	}
 }
 
-/* The used reference count, written at finalize into a free box the final
- * signature span covers (magic RMR1, uint16 at offset 12). The sidx header's
- * own count is patched after that span, so it is not a length the chain
- * covers. Returns the count, or -1 when the box is absent. */
+/* The last RMR1 count that a signature box follows. A count written after
+ * the last signature is not in any span, so it does not set the window.
+ * Returns -1 when no signed count is present. */
 static int sidx_signed_count(const uint8_t *data, size_t len)
 {
 	size_t pos = 0;
+	int pending = -1;
+	int signed_count = -1;
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
 		if (size < 8 || size > len - pos)
-			return -1;
+			break;
 		if (!memcmp(data + pos + 4, "free", 4) && size >= 16 &&
 		    !memcmp(data + pos + 8, "RMR1", 4))
-			return (data[pos + 12] << 8) | data[pos + 13];
+			pending = (data[pos + 12] << 8) | data[pos + 13];
+		else if (!memcmp(data + pos + 4, "uuid", 4) && size == RMR_SIGN_BOX_SIZE &&
+			 pos + RMR_SIGN_BOX_SIZE <= len && !memcmp(data + pos + 8, sign_uuid, 16)) {
+			if (pending >= 0)
+				signed_count = pending;
+			pending = -1;
+		}
 		pos += size;
 	}
-	return -1;
+	return signed_count;
 }
 
-/* rmr patches the sidx fragment index after signing (rmr_mux_sidx_index), as
- * it does the GPS index: zero what it patches in the first top-level sidx,
- * which the writer left zero when the span was hashed. The window is the
- * header and the references named by sidx_signed_count (version 1: 40 bytes
- * plus 12 each). The reserved slots after them stay as written. With no
- * count box the whole payload is zeroed: the header count cannot be trusted. */
+/* rmr patches the sidx after the signature that covers its count. Zero the
+ * header and the references that signed count names (version 1: 40 bytes
+ * plus 12 each). The reserved slots stay as written. With no signed count,
+ * zero only the 40-byte header: the reference slots were hashed as written
+ * and the header count cannot be trusted. */
 static void sidx_zero(uint8_t *data, size_t len)
 {
 	int authed = sidx_signed_count(data, len);
@@ -481,13 +487,16 @@ static void sidx_zero(uint8_t *data, size_t len)
 		if (size < 8 || size > len - pos)
 			return;
 		if (!memcmp(data + pos + 4, "sidx", 4)) {
-			size_t used = size;
+			size_t used = size >= 40 ? 40 : size;
 			if (authed >= 0 && size >= 40) {
 				size_t refs = (size_t)authed;
-				if (40 + 12 * refs < used)
+				if (40 + 12 * refs < size)
 					used = 40 + 12 * refs;
+				else
+					used = size;
 			}
-			memset(data + pos + 8, 0, used - 8);
+			if (used > 8)
+				memset(data + pos + 8, 0, used - 8);
 			return;
 		}
 		pos += size;

@@ -128,11 +128,12 @@ int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
 
 /*
  * The index is not signed. The verifier zeroes the sidx header and the
- * references named by the count box written at finalize (a free box, magic
- * RMR1, in the final signature span) and leaves the reserved slots in the
- * hash. The sidx header's own reference_count is patched after that span,
- * so it is not that length. With no count box the whole payload is zeroed,
- * as the GPS index is. A reader that seeks by the index trusts its bytes.
+ * references named by the last count box that a signature box follows (a
+ * free box, magic RMR1). A count box after the last signature is ignored.
+ * With no signed count only the 40-byte header is zeroed; the reference
+ * slots stay in the hash. The sidx header's own reference_count is patched
+ * after that signature, so it is not that length. A reader that seeks by
+ * the index trusts its bytes.
  *
  * The box keeps its reserved size: its unused reference slots are zeros
  * after the used ones. ffmpeg reads the stated count and ignores the rest.
@@ -145,6 +146,11 @@ int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
  */
 void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len);
 int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
+
+/* The used reference count, as a free box (magic RMR1). 1 when written, 0
+ * when this mux has no index, -1 on a write error. Call it, sign, then
+ * pwrite the sidx: the count has to be inside a signed span. */
+int rmr_mux_write_sidx_count(rmr_mux_t *mux);
 
 /*
  * GPS record index (layout in rmr_gps.h). enable before rmr_mux_start

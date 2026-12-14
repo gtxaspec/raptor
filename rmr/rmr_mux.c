@@ -1279,6 +1279,34 @@ uint32_t rmr_mux_discard_fragment(rmr_mux_t *mux)
 	return n;
 }
 
+int rmr_mux_write_sidx_count(rmr_mux_t *mux)
+{
+	if (!mux || !mux->sidx_refs)
+		return 0;
+	bb_reset(mux);
+	uint32_t coff = bb_box_begin(mux, "free");
+	bb_fourcc(mux, "RMR1");
+	bb_w16(mux, (uint16_t)mux->sidx_count);
+	bb_w16(mux, 0);
+	bb_box_end(mux, coff);
+	/* Still indexing: the box sits between fragments, so the open reference
+	 * covers it. After sidx_done it belongs to the final span, not the index.
+	 * bb_flush adds the bytes to bytes_written; do not add them twice. */
+	if (!mux->sidx_done) {
+		uint32_t n = mux->box_len;
+		if (mux->sidx_count == 0)
+			mux->sidx_first_off += n;
+		else {
+			uint64_t sz = (uint64_t)mux->sidx_refs[mux->sidx_count - 1].size + n;
+			if (sz > 0x7FFFFFFFu)
+				mux->sidx_done = true;
+			else
+				mux->sidx_refs[mux->sidx_count - 1].size = (uint32_t)sz;
+		}
+	}
+	return bb_flush(mux) < 0 ? -1 : 1;
+}
+
 int rmr_mux_finalize(rmr_mux_t *mux)
 {
 	if (!mux)
@@ -1293,19 +1321,8 @@ int rmr_mux_finalize(rmr_mux_t *mux)
 	/* The fragments end here: the index covers no byte after them, so the
 	 * caller's writes after finalize (signature boxes) are not referenced. */
 	mux->sidx_done = true;
-
-	/* The used reference count, in the final signature span. rverify reads
-	 * it from here: the count inside the sidx is patched after that span. */
-	if (mux->sidx_refs) {
-		bb_reset(mux);
-		uint32_t coff = bb_box_begin(mux, "free");
-		bb_fourcc(mux, "RMR1");
-		bb_w16(mux, (uint16_t)mux->sidx_count);
-		bb_w16(mux, 0);
-		bb_box_end(mux, coff);
-		if (bb_flush(mux) < 0)
-			return -1;
-	}
+	if (rmr_mux_write_sidx_count(mux) < 0)
+		return -1;
 
 	/* Write mfra (movie fragment random access) — optional but helps seeking */
 	bb_reset(mux);

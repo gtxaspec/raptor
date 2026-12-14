@@ -158,6 +158,22 @@ static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 	}
 }
 
+/* The count box, then the signature that covers it, then the sidx patch.
+ * A count written after the signature does not set rverify's window. */
+static void sync_index(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+		       int (*extra)(const void *, uint32_t, void *), void *ctx)
+{
+	if (st->sign_enabled) {
+		int wrote = rmr_mux_write_sidx_count(mux);
+		if (wrote < 0)
+			return;
+		if (wrote > 0)
+			rmr_sign_stream_emit(ss, false, extra, ctx);
+	}
+	moov_patch_index(st, mux, fd);
+	rmr_io_sync(st->io, fd);
+}
+
 /* sidx references are about SIDX_GROUP_MS each (a keyframe at or after that),
  * so a file of sec seconds needs about sec / 2 of them; sec + 64 leaves room
  * for keyframes spaced closer than the group length. A file that outruns the
@@ -397,10 +413,10 @@ static void close_segment_inner(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	if (t->mux) {
-		rmr_mux_finalize(t->mux);
-		if (st->sign_enabled)
+		int fin = rmr_mux_finalize(t->mux);
+		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_seg, true, direct_write_extra, t);
-		if (t->segment_fd >= 0)
+		if (fin == 0 && t->segment_fd >= 0)
 			moov_patch_index(st, t->mux, t->segment_fd);
 		rmr_mux_destroy(t->mux);
 		t->mux = NULL;
@@ -484,10 +500,10 @@ static void close_clip(rmr_track_t *t)
 		clip_replay_step(t, true);
 	t->replaying = false;
 	if (t->clip_mux) {
-		rmr_mux_finalize(t->clip_mux);
-		if (st->sign_enabled)
+		int fin = rmr_mux_finalize(t->clip_mux);
+		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&t->sign_clip, true, clip_write_extra, t);
-		if (t->clip_fd >= 0)
+		if (fin == 0 && t->clip_fd >= 0)
 			moov_patch_index(st, t->clip_mux, t->clip_fd);
 		rmr_mux_destroy(t->clip_mux);
 		t->clip_mux = NULL;
@@ -517,8 +533,8 @@ static int32_t rmr_local_day(void)
 static void close_timelapse(rmr_state_t *st)
 {
 	if (st->tl_mux) {
-		rmr_mux_finalize(st->tl_mux);
-		if (st->sign_enabled)
+		int fin = rmr_mux_finalize(st->tl_mux);
+		if (fin == 0 && st->sign_enabled)
 			rmr_sign_stream_emit(&st->sign_tl, true, tl_write_extra, st);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
@@ -1098,17 +1114,13 @@ static void io_service(rmr_state_t *st)
 	 * cut must not take */
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->clip_mux && t->clip_fd >= 0) {
-			moov_patch_index(st, t->clip_mux, t->clip_fd);
-			rmr_io_sync(st->io, t->clip_fd);
-		}
+		if (t->clip_mux && t->clip_fd >= 0)
+			sync_index(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t);
 	}
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux && t->segment_fd >= 0) {
-			moov_patch_index(st, t->mux, t->segment_fd);
-			rmr_io_sync(st->io, t->segment_fd);
-		}
+		if (t->mux && t->segment_fd >= 0)
+			sync_index(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t);
 	}
 }
 
