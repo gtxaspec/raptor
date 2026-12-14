@@ -54,7 +54,7 @@ if [ "$1" = "clean" ]; then
     rm -f "$OUT"/*.o "$OUT"/*.a "$OUT"/rss_build_info.c
     rm -f "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric
     rm -f "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
-    rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings
+    rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings "$OUT"/ao_producer
     rm -rf "$OUT"/mbedtls-build "$OUT"/mbedtls-install "$OUT"/compy-build "$OUT"/srt-build "$OUT"/srt-install
     echo "Cleaned asan-out/ (deps kept — use distclean to remove)"
     exit 0
@@ -498,6 +498,11 @@ echo "=== create_rings ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/tests/create_rings.c" -o "$OUT/create_rings.o"
 $CC -o "$OUT/create_rings" "$OUT/create_rings.o" $LIBS $LDFLAGS
 echo "  -> create_rings"
+
+echo "=== ao_producer ==="
+$CC $CFLAGS -c "$RAPTOR_DIR/tests/ao_producer.c" -o "$OUT/ao_producer.o"
+$CC -o "$OUT/ao_producer" "$OUT/ao_producer.o" $LIBS $LDFLAGS
+echo "  -> ao_producer"
 
 echo "=== test_slow_rtsp ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/tests/test_slow_rtsp.c" -o "$OUT/test_slow_rtsp.o"
