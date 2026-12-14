@@ -354,7 +354,7 @@ static int start_segment(rmr_track_t *t)
 	if (fd < 0)
 		return -1;
 
-	t->mux = rmr_mux_create(direct_write_extra, t);
+	t->mux = rmr_mux_create(direct_write, t);
 	if (!t->mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
@@ -437,7 +437,7 @@ static int open_clip(rmr_track_t *t)
 	if (fd < 0)
 		return -1;
 
-	t->clip_mux = rmr_mux_create(clip_write_extra, t);
+	t->clip_mux = rmr_mux_create(clip_write, t);
 	if (!t->clip_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
@@ -549,7 +549,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		return -1;
 	}
 
-	st->tl_mux = rmr_mux_create(tl_write_extra, st);
+	st->tl_mux = rmr_mux_create(tl_write, st);
 	if (!st->tl_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
