@@ -447,13 +447,34 @@ static void mehd_zero(uint8_t *data, size_t len)
 	}
 }
 
+/* The used reference count, written at finalize into a free box the final
+ * signature span covers (magic RMR1, uint16 at offset 12). The sidx header's
+ * own count is patched after that span, so it is not a length the chain
+ * covers. Returns the count, or -1 when the box is absent. */
+static int sidx_signed_count(const uint8_t *data, size_t len)
+{
+	size_t pos = 0;
+	while (pos + 8 <= len) {
+		uint32_t size = be32(data + pos);
+		if (size < 8 || size > len - pos)
+			return -1;
+		if (!memcmp(data + pos + 4, "free", 4) && size >= 16 &&
+		    !memcmp(data + pos + 8, "RMR1", 4))
+			return (data[pos + 12] << 8) | data[pos + 13];
+		pos += size;
+	}
+	return -1;
+}
+
 /* rmr patches the sidx fragment index after signing (rmr_mux_sidx_index), as
  * it does the GPS index: zero what it patches in the first top-level sidx,
- * which the writer left zero when the span was hashed. That is the header
- * and the references the box counts (version 1: 40 bytes plus 12 each);
- * the reserved slots after them stay as written, so a change there fails. */
+ * which the writer left zero when the span was hashed. The window is the
+ * header and the references named by sidx_signed_count (version 1: 40 bytes
+ * plus 12 each). The reserved slots after them stay as written. With no
+ * count box the whole payload is zeroed: the header count cannot be trusted. */
 static void sidx_zero(uint8_t *data, size_t len)
 {
+	int authed = sidx_signed_count(data, len);
 	size_t pos = 0;
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
@@ -461,8 +482,8 @@ static void sidx_zero(uint8_t *data, size_t len)
 			return;
 		if (!memcmp(data + pos + 4, "sidx", 4)) {
 			size_t used = size;
-			if (size >= 40) {
-				size_t refs = (size_t)data[pos + 38] << 8 | data[pos + 39];
+			if (authed >= 0 && size >= 40) {
+				size_t refs = (size_t)authed;
 				if (40 + 12 * refs < used)
 					used = 40 + 12 * refs;
 			}

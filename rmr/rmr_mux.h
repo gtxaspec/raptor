@@ -127,10 +127,12 @@ int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *f
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
 
 /*
- * The index is not signed. The verifier zeroes its payload before it checks
- * the chain, as it does the GPS index, so the signed content (the fragments)
- * is what the chain protects. The index can be rebuilt by walking the
- * fragments, but a reader that seeks by it trusts its bytes.
+ * The index is not signed. The verifier zeroes the sidx header and the
+ * references named by the count box written at finalize (a free box, magic
+ * RMR1, in the final signature span) and leaves the reserved slots in the
+ * hash. The sidx header's own reference_count is patched after that span,
+ * so it is not that length. With no count box the whole payload is zeroed,
+ * as the GPS index is. A reader that seeks by the index trusts its bytes.
  *
  * The box keeps its reserved size: its unused reference slots are zeros
  * after the used ones. ffmpeg reads the stated count and ignores the rest.

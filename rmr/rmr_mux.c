@@ -1294,6 +1294,19 @@ int rmr_mux_finalize(rmr_mux_t *mux)
 	 * caller's writes after finalize (signature boxes) are not referenced. */
 	mux->sidx_done = true;
 
+	/* The used reference count, in the final signature span. rverify reads
+	 * it from here: the count inside the sidx is patched after that span. */
+	if (mux->sidx_refs) {
+		bb_reset(mux);
+		uint32_t coff = bb_box_begin(mux, "free");
+		bb_fourcc(mux, "RMR1");
+		bb_w16(mux, (uint16_t)mux->sidx_count);
+		bb_w16(mux, 0);
+		bb_box_end(mux, coff);
+		if (bb_flush(mux) < 0)
+			return -1;
+	}
+
 	/* Write mfra (movie fragment random access) — optional but helps seeking */
 	bb_reset(mux);
 	uint32_t mfra_off = bb_box_begin(mux, "mfra");

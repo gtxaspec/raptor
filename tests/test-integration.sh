@@ -1413,6 +1413,17 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
     else
         pass "tampered index reservation rejected"
     fi
+    # Raising the sidx reference_count must not hide that edit: the count
+    # inside the sidx is patched after the signature.
+    cp "$REC_FILE" "$LOG_DIR/tampered-count.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + 38] = 0xff; b[i + 39] = 0xff; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-count.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-count.mp4" \
+        > "$LOG_DIR/rverify-tamper-count.log" 2>&1; then
+        fail "raised sidx count still rejected" "rverify passed a tampered file"
+    else
+        pass "raised sidx count still rejected"
+    fi
 else
     skip "signed recording verification" "no recording or rverify missing"
 fi

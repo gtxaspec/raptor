@@ -974,6 +974,11 @@ static int check_sidx_index(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, ui
 		ept_expect += sum;
 		off = mdat_off + rd32(g_buf + mdat_off);
 	}
+	if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+		ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+		ASSERT_EQ(frags, rd16(g_buf + off + 12));
+		off += rd32(g_buf + off);
+	}
 	ASSERT(memcmp(g_buf + off + 4, "mfra", 4) == 0);
 	return frags;
 }
@@ -1159,6 +1164,11 @@ static int check_sidx_groups(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, u
 		ASSERT_EQ(rsize, rd32(ref) & 0x7FFFFFFFu);
 		ASSERT_EQ(rdur, rd32(ref + 4));
 	}
+	if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+		ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+		ASSERT_EQ(refs, rd16(g_buf + off + 12));
+		off += rd32(g_buf + off);
+	}
 	ASSERT(memcmp(g_buf + off + 4, "mfra", 4) == 0);
 	return refs;
 }
@@ -1282,7 +1292,12 @@ TEST mux_sidx_gap(void)
 	uint32_t m1s = rd32(g_buf + m1);
 	uint32_t d1 = rd32(g_buf + m1 + m1s);
 	ASSERT_EQ(m1s + d1, rd32(s + 52) & 0x7FFFFFFFu);
-	ASSERT(memcmp(g_buf + m1 + m1s + d1 + 4, "mfra", 4) == 0);
+	uint32_t tail = m1 + m1s + d1;
+	ASSERT(memcmp(g_buf + tail + 4, "free", 4) == 0);
+	ASSERT(memcmp(g_buf + tail + 8, "RMR1", 4) == 0);
+	ASSERT_EQ(2, rd16(g_buf + tail + 12));
+	tail += rd32(g_buf + tail);
+	ASSERT(memcmp(g_buf + tail + 4, "mfra", 4) == 0);
 
 	rmr_mux_destroy(mux);
 	mux_buf_reset();
@@ -1345,6 +1360,12 @@ TEST mux_sidx_capacity(void)
 	ASSERT(memcmp(g_buf + off + 4, "moof", 4) == 0);
 	uint32_t n = 0;
 	while (memcmp(g_buf + off + 4, "mfra", 4) != 0) {
+		if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+			ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+			ASSERT_EQ(2, rd16(g_buf + off + 12));
+			off += rd32(g_buf + off);
+			continue;
+		}
 		uint32_t msz = rd32(g_buf + off);
 		off += msz;
 		n++;
