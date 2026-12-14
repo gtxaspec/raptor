@@ -643,6 +643,7 @@ int main(int argc, char **argv)
 	unsigned box_count = 0, failures = gps_bad;
 	bool saw_final = false;
 	bool saw_incomplete = false;
+	bool saw_mfra = false;
 
 	while (pos + 8 <= len) {
 		uint64_t box_size = ((uint64_t)data[pos] << 24) | ((uint64_t)data[pos + 1] << 16) |
@@ -726,6 +727,8 @@ int main(int argc, char **argv)
 				 : !hash_ok || !sig_ok ? GPS_FAILED
 				 : have_key	     ? GPS_SIGNED
 						     : GPS_HASH_OK);
+			if (used_mfra)
+				saw_mfra = true;
 			if (incomplete)
 				saw_incomplete = true;
 			else if (flags & RMR_SIGN_FLAG_FINAL)
@@ -753,14 +756,16 @@ int main(int argc, char **argv)
 
 	size_t trailing = len - span_start;
 	if (trailing > 0) {
-		if (saw_final) {
+		/* The flag byte is not signed. A consumed mfra is what ends the
+		 * chain, so bytes after it fail whether or not the flag is set. */
+		if (saw_final || saw_mfra) {
 			printf("FAIL — %zu unsigned bytes after final box\n", trailing);
 			failures++;
 		} else {
 			printf("note: %zu unsigned bytes after the signed tail\n", trailing);
 		}
 	}
-	if (!saw_final)
+	if (!saw_final && !saw_incomplete)
 		printf("note: no final box — file was not cleanly closed\n");
 
 	if (dump_tc)
