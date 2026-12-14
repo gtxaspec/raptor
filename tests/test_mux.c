@@ -1289,8 +1289,76 @@ TEST mux_sidx_gap(void)
 	PASS();
 }
 
+/* A reservation of two references and four fragments: the index names the
+ * first two fragments and ends there; the other two follow it unindexed, and
+ * the file still has its mfra at the end. */
+TEST mux_sidx_capacity(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 2, 0);
+	rmr_mux_start(mux);
+
+	for (int g = 0; g < 4; g++) {
+		for (int f = 0; f < 3; f++) {
+			int i = g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint32_t moov_off = rd32(g_buf);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+
+	const uint8_t *s = g_buf + first;
+	ASSERT_EQ(2, rd16(s + 38));
+	uint32_t off = first + rd32(s);
+	for (int r = 0; r < 2; r++) {
+		uint32_t moof_size = rd32(g_buf + off);
+		uint32_t mdat_size = rd32(g_buf + off + moof_size);
+		ASSERT_EQ(moof_size + mdat_size, rd32(s + 40 + 12 * r) & 0x7FFFFFFFu);
+		off += moof_size + mdat_size;
+	}
+	/* the third fragment is there, unindexed, before the mfra */
+	ASSERT(memcmp(g_buf + off + 4, "moof", 4) == 0);
+	uint32_t n = 0;
+	while (memcmp(g_buf + off + 4, "mfra", 4) != 0) {
+		uint32_t msz = rd32(g_buf + off);
+		off += msz;
+		n++;
+	}
+	ASSERT_EQ(4u, n); /* two more fragments, each a moof and an mdat */
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
 SUITE(mux_suite)
 {
+	RUN_TEST(mux_sidx_capacity);
 	RUN_TEST(mux_sidx_gap);
 	RUN_TEST(mux_sidx_grouped);
 	RUN_TEST(mux_sidx_mehd_video);
