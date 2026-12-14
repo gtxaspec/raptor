@@ -529,14 +529,30 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
 	return signed_count;
 }
 
+/* A box whose size runs past the end of the file was cut, not rewritten. */
+static bool file_truncated(const uint8_t *data, size_t len)
+{
+	size_t pos = 0;
+	while (pos + 8 <= len) {
+		uint32_t size = be32(data + pos);
+		if (size < 8 || size > len - pos)
+			return true;
+		pos += size;
+	}
+	return pos != len;
+}
+
 /* rmr patches the sidx after the signature that covers its count. Zero the
  * header and the references that signed count names (version 1: 40 bytes
  * plus 12 each). The reserved slots stay as written. With no signed count,
  * zero only the 40-byte header: the reference slots were hashed as written
- * and the header count cannot be trusted. */
+ * and the header count cannot be trusted. A file cut mid-box has lost that
+ * count, and the whole box was zeros when it was signed, so zero it all.
+ * That does not bless the patched references. */
 static void sidx_zero(uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
 {
 	int authed = sidx_signed_count(data, len, pub, have_key);
+	bool truncated = file_truncated(data, len);
 	size_t pos = 0;
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
@@ -550,9 +566,12 @@ static void sidx_zero(uint8_t *data, size_t len, const uint8_t *pub, bool have_k
 					used = 40 + 12 * refs;
 				else
 					used = size;
-			}
+			} else if (authed < 0 && truncated)
+				used = size;
 			if (used > 8)
 				memset(data + pos + 8, 0, used - 8);
+			if (authed < 0 && truncated)
+				printf("note: truncated file, sidx not authorized\n");
 			return;
 		}
 		pos += size;
