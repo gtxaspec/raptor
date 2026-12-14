@@ -3,7 +3,7 @@
  *
  * Standalone fMP4 writer for H.264/H.265 video + PCM/G.711 audio.
  * Output via write callback (no file I/O). Each flush emits one
- * self-contained moof+mdat fragment — crash-safe by design.
+ * self-contained sidx+moof+mdat fragment — crash-safe by design.
  *
  * Usage:
  *   mux = rmr_mux_create(write_fn, ctx);
@@ -108,6 +108,24 @@ uint32_t rmr_mux_discard_fragment(rmr_mux_t *mux);
 
 /* Write mfra box for random access (optional, call before destroy). */
 int rmr_mux_finalize(rmr_mux_t *mux);
+
+/*
+ * mehd (movie fragment duration) in mvex. moov carries it as zero; the
+ * caller pwrites the 20-byte box returned here, with the duration of the
+ * fragments written so far, once the file holds them (after finalize, or
+ * at a sync). Same contract as the GPS index below.
+ */
+int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
+
+/*
+ * sidx fragment index, reserved after moov for max_fragments fragments
+ * (enable before rmr_mux_start; at most 65535). Each flush adds a
+ * reference. The caller pwrites the payload returned here over the box
+ * start at each sync and at finalize, as with the GPS index: until then
+ * the box is zeros and reads as an empty index.
+ */
+int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_fragments);
+int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
 
 /*
  * GPS record index (layout in rmr_gps.h). enable before rmr_mux_start
