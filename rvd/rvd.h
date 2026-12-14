@@ -210,6 +210,8 @@ struct rvd_state {
 	bool ivs_persondet; /* true = persondet/jzdl algo */
 	bool ivs_base_move; /* true = base_move algo (vs move) */
 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
+	bool ivs_self;	    /* true = the engine reads its own SCL port (SigmaStar IPU):
+			     * no IVS group, no IVS bind, no IVS channel */
 	void *jzdl_handle;  /* opaque JZDL context */
 	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
 	int ivs_grid_x;	    /* move detection grid columns */

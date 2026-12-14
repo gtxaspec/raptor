@@ -1590,6 +1590,52 @@ TEST set_resolution_not_refused_when_vendor_start_failed(void)
 	PASS();
 }
 
+/* The self-fed IPU engine (ivs_self) has no IVS group, so ivs_active stays
+ * false while it runs: the queries still have to report it. */
+TEST ivs_self_reports_active(void)
+{
+	setup();
+	st.ivs_self = true;
+	call("{\"cmd\":\"ivs-status\"}");
+	ASSERT(strstr(resp, "\"active\":true") != NULL);
+	call("{\"cmd\":\"ivs-detections\"}");
+	ASSERT(strstr(resp, "ivs not active") == NULL);
+	st.ivs_self = false;
+	teardown();
+	PASS();
+}
+
+/* Its thread outlives a stream stop, so stream-start must not launch another. */
+TEST stream_start_leaves_the_self_fed_engine_alone(void)
+{
+	setup();
+	st.ivs_self = true;
+	st.ivs_enabled = true;
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	st.streams[1].ring = (void *)&st; /* never dereferenced: stream calls are stubs */
+	call("{\"cmd\":\"stream-start\",\"channel\":1}");
+	ASSERT(strstr(resp, "\"error\"") == NULL);
+	ASSERT_EQ(0, (int)st.ivs_tid);
+	ASSERT_FALSE(atomic_load(&st.ivs_active));
+	st.streams[1].ring = NULL;
+	st.ivs_self = false;
+	teardown();
+	PASS();
+}
+
+/* It was sized for the stream it detects on. */
+TEST set_resolution_refused_under_self_fed_engine(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	st.ivs_self = true;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	st.ivs_self = false;
+	teardown();
+	PASS();
+}
+
 /* Motion on another stream does not block resizing this one. */
 TEST set_resolution_other_stream_not_refused(void)
 {
@@ -1763,6 +1809,9 @@ SUITE(ctrl_suite)
 	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
 	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
 	RUN_TEST(set_resolution_other_stream_not_refused);
+	RUN_TEST(ivs_self_reports_active);
+	RUN_TEST(stream_start_leaves_the_self_fed_engine_alone);
+	RUN_TEST(set_resolution_refused_under_self_fed_engine);
 
 	/* Dispatch / error */
 	RUN_TEST(unknown_command_returns_error);

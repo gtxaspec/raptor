@@ -191,7 +191,12 @@ endif
 JZDL_LIBS ?= -ljzdl.m $(LINK_STDCXX)
 ifeq ($(IVS_DETECT),1)
 CFLAGS += -DIVS_DETECT
-LDFLAGS_HAL += $(JZDL_LIBS)
+LDFLAGS_HAL += $(if $(filter 1,$(IPUD)),,$(JZDL_LIBS))
+# IPUD=1 (SigmaStar): the engine is raptor-hal's hal_jzdl_* on the IPU, which
+# reads its own SCL port; rvd builds that path and not the IMP FrameSource one.
+ifeq ($(IPUD),1)
+CFLAGS += -DRVD_NO_IMP_FRAMES
+endif
 ifeq ($(PERSONDET),1)
 CFLAGS += -DPERSONDET
 LDFLAGS_HAL += -lpersonDet_inf -ljzdl -Wl,--no-as-needed -lmxu_core -lmxu_imgproc -lmxu_merge -lmxu_video -Wl,--as-needed
