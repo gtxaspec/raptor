@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <time.h>
+#include <unistd.h>
 #include <raptor_hal.h>
 
 /* ── Log callback (matches hal_common.c) ── */
@@ -141,6 +142,36 @@ static int mock_deinit(void *ctx)
 static int mock_ok(void *ctx, ...)
 {
 	(void)ctx;
+	return RSS_OK;
+}
+
+/*
+ * With RAPTOR_MOCK_AO_COUNT_FILE set, the number of frames sent to the
+ * speaker so far is kept in that file, for tests/test-rad.sh. rad sends
+ * from its playback thread only.
+ */
+static int mock_ao_send_frame(void *ctx, const int16_t *data, uint32_t length, bool last)
+{
+	static unsigned long frames;
+	const char *path = getenv("RAPTOR_MOCK_AO_COUNT_FILE");
+	char tmp[1024];
+	FILE *f;
+
+	(void)ctx;
+	(void)data;
+	(void)length;
+	(void)last;
+	frames++;
+	if (!path)
+		return RSS_OK;
+	/* renamed into place, so a reader never sees it half written */
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	f = fopen(tmp, "w");
+	if (f) {
+		fprintf(f, "%lu\n", frames);
+		fclose(f);
+		rename(tmp, path);
+	}
 	return RSS_OK;
 }
 
@@ -993,7 +1024,7 @@ static const rss_hal_ops_t mock_ops = {
 	.ao_deinit = (void *)mock_ok,
 	.ao_set_volume = (void *)mock_ok,
 	.ao_set_gain = (void *)mock_ok,
-	.ao_send_frame = (void *)mock_ok,
+	.ao_send_frame = (void *)mock_ao_send_frame,
 	.ao_pause = (void *)mock_ok,
 	.ao_resume = (void *)mock_ok,
 	.ao_clear_buf = (void *)mock_ok,

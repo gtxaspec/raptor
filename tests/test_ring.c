@@ -256,6 +256,56 @@ TEST ring_overflow_recovery(void)
 	PASS();
 }
 
+/* rad's speaker loop tells the two EOVERFLOWs apart by whether the read moved
+ * read_seq: a reader that fell behind is parked on the newest frame and can
+ * go on; one whose ring was recreated by the producer (a new incarnation,
+ * rsd's rss_ring_create("speaker") over rad's mapping) is refused with
+ * read_seq untouched, for good, and has to reopen by name. */
+TEST ring_recreated_reader_must_reopen(void)
+{
+	rss_ring_t *w = make_ring("test_reopen", 4, 4096);
+	ASSERT(w);
+	rss_ring_t *rd = rss_ring_open("test_reopen");
+	ASSERT(rd);
+
+	uint8_t data[64];
+	memset(data, 0xDD, sizeof(data));
+	uint8_t buf[256];
+	uint32_t len;
+	rss_ring_slot_t meta;
+
+	/* Lapped: EOVERFLOW, and the read moved read_seq. */
+	for (int i = 0; i < 10; i++)
+		publish_frame(w, data, sizeof(data), i * 20000, 0, true);
+	uint64_t seq = 1;
+	ASSERT_EQ(RSS_EOVERFLOW, rss_ring_read(rd, &seq, buf, sizeof(buf), &len, &meta));
+	ASSERT(seq != 1);
+
+	/* Recreated under the reader: EOVERFLOW with read_seq untouched, however
+	 * often it is retried. */
+	rss_ring_t *w2 = make_ring("test_reopen", 4, 4096);
+	ASSERT(w2);
+	for (int i = 0; i < 3; i++)
+		publish_frame(w2, data, sizeof(data), i * 20000, 0, true);
+	seq = 5;
+	for (int i = 0; i < 3; i++) {
+		ASSERT_EQ(RSS_EOVERFLOW, rss_ring_read(rd, &seq, buf, sizeof(buf), &len, &meta));
+		ASSERT_EQ(5, (int)seq);
+	}
+
+	/* Reopened by name, it reads again. */
+	rss_ring_t *rd2 = rss_ring_open("test_reopen");
+	ASSERT(rd2);
+	seq = 1;
+	ASSERT_EQ(0, rss_ring_read(rd2, &seq, buf, sizeof(buf), &len, &meta));
+
+	rss_ring_close(rd);
+	rss_ring_close(rd2);
+	rss_ring_destroy(w2);
+	rss_ring_destroy(w);
+	PASS();
+}
+
 TEST ring_idr_request(void)
 {
 	rss_ring_t *w = make_ring("test_idr", 4, 4096);
@@ -586,6 +636,47 @@ TEST ring_peek_newest_frame(void)
 	PASS();
 }
 
+/* A consumer attached to a ring that has finished (write_seq stays put) must
+ * not be handed the last frame again: rad starts at write_seq + 1 so a ring
+ * left as it is yields nothing, and the next frame published is the one it
+ * reads. Starting from 0 instead parks on the newest frame, and replays it on
+ * every reattach. */
+TEST ring_attach_after_newest_waits_for_next(void)
+{
+	rss_ring_t *w = make_ring("test_attach", 16, 4096);
+	ASSERT(w);
+
+	uint8_t data[64];
+	memset(data, 0xEE, sizeof(data));
+	for (int i = 0; i < 40; i++)
+		publish_frame(w, data, sizeof(data), i * 20000, 0, true);
+
+	rss_ring_t *rd = rss_ring_open("test_attach");
+	ASSERT(rd);
+	const rss_ring_header_t *hdr = rss_ring_get_header(rd);
+	uint64_t seq = atomic_load(&hdr->write_seq) + 1;
+	uint8_t buf[256];
+	uint32_t len;
+	rss_ring_slot_t meta;
+
+	/* Nothing new: nothing to read, however often it asks. */
+	for (int i = 0; i < 3; i++) {
+		ASSERT_EQ(-EAGAIN, rss_ring_read(rd, &seq, buf, sizeof(buf), &len, &meta));
+		ASSERT_EQ(41, (int)seq);
+	}
+
+	/* The next frame published is the first one read. */
+	memset(data, 0x11, sizeof(data));
+	publish_frame(w, data, sizeof(data), 40 * 20000, 0, true);
+	ASSERT_EQ(0, rss_ring_read(rd, &seq, buf, sizeof(buf), &len, &meta));
+	ASSERT_EQ(0x11, buf[0]);
+	ASSERT_EQ(42, (int)seq);
+
+	rss_ring_close(rd);
+	rss_ring_destroy(w);
+	PASS();
+}
+
 TEST ring_cold_start_seq_zero(void)
 {
 	/* read_seq = 0 is the common cold-start init. Empty ring: EAGAIN,
@@ -804,6 +895,7 @@ SUITE(ring_suite)
 	RUN_TEST(ring_sequence_tracking);
 	RUN_TEST(ring_overflow_detection);
 	RUN_TEST(ring_overflow_recovery);
+	RUN_TEST(ring_recreated_reader_must_reopen);
 	RUN_TEST(ring_idr_request);
 	RUN_TEST(ring_stream_info);
 	RUN_TEST(ring_stream_info_never_tears);
@@ -816,6 +908,7 @@ SUITE(ring_suite)
 	RUN_TEST(ring_newest_frame_readable);
 	RUN_TEST(ring_peek_newest_frame);
 	RUN_TEST(ring_cold_start_seq_zero);
+	RUN_TEST(ring_attach_after_newest_waits_for_next);
 	RUN_TEST(ring_stale_detection);
 	RUN_TEST(ring_producer_survives_recreate_larger);
 	RUN_TEST(ring_refmode_producer_superseded);
