@@ -39,6 +39,8 @@
 typedef struct {
 	rss_video_config_t enc_cfg;
 	rss_fs_config_t fs_cfg;
+	int rotation;	      /* Framesource turn in degrees, before OSD and encoding */
+	bool rotation_failed; /* No stream restart on a source that failed to turn */
 	rss_ring_t *ring;
 	int chn;	   /* encoder group/channel index */
 	int fs_chn;	   /* framesource channel (sensor*RVD_FS_PER_SENSOR + local) */
@@ -226,6 +228,18 @@ struct rvd_state {
 
 /* rvd_pipeline.c */
 int rvd_pipeline_init(rvd_state_t *st);
+
+/* A JPEG shares its parent's framesource. Apply the turn once per creation,
+ * including when the buffer fallback rebuilds the channel. */
+static inline int rvd_apply_rotation(rvd_state_t *st, const rvd_stream_t *s)
+{
+	if (!s->rotation)
+		return RSS_OK;
+	int ret = RSS_HAL_CALL(st->ops, fs_set_rotation, st->hal_ctx, s->fs_chn, s->rotation);
+	if (ret != RSS_OK)
+		RSS_ERROR("[%s] rotation = %d failed (%d)", s->cfg_sect, s->rotation, ret);
+	return ret;
+}
 
 /* A ring's shm name: "main", "sub", "jpeg<N>" for sensor 0, "s<i>_" + that
  * for the others. Every producer and lookup goes through this. */

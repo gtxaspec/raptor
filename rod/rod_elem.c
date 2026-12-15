@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "rod.h"
+#include "rod_canvas.h"
 
 void sanitize_text(char *s)
 {
@@ -175,7 +176,7 @@ void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 	char name[64];
 	snprintf(name, sizeof(name), "osd_%d_%s", s, e->name);
 
-	uint32_t w, h;
+	uint32_t w = 0, h = 0;
 
 	if (e->type == ROD_ELEM_TEXT) {
 		if (e->streams[s].font_idx < 0)
@@ -204,23 +205,13 @@ void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 		w = max_ll * adv;
 		int max_ln = e->receipt.max_lines > 0 ? e->receipt.max_lines : 20;
 		h = max_ln * f->text_height;
-	} else if (e->type == ROD_ELEM_OVERLAY) {
-		w = st->stream_w[s];
-		h = st->stream_h[s];
-	} else {
+	} else if (e->type != ROD_ELEM_OVERLAY) {
 		return;
 	}
 
-	/*
-	 * Text and receipt sizes are a character count times the font metrics,
-	 * and neither count knows the frame size, so the sizes above are
-	 * unbounded. Clip: text that runs off the region is visible, a region
-	 * larger than the canvas is not.
-	 */
-	if (st->stream_w[s] > 0 && w > (uint32_t)st->stream_w[s])
-		w = (uint32_t)st->stream_w[s];
-	if (st->stream_h[s] > 0 && h > (uint32_t)st->stream_h[s])
-		h = (uint32_t)st->stream_h[s];
+	const char *rotation = rod_canvas_rotation(st->cfg, s);
+	rod_region_size(st->stream_w[s], st->stream_h[s], rotation, e->type == ROD_ELEM_OVERLAY, &w,
+			&h);
 
 	w = (w + 1) & ~1u;
 	h = (h + 1) & ~1u;

@@ -929,6 +929,47 @@ static int clamp_ring_slots(int slots, const char *key)
 	return pow2;
 }
 
+/* Parse before backend dispatch so a backend without framesources cannot
+ * silently serve a different orientation. Only the two base streams of a
+ * single sensor have a rotation key. */
+static int read_rotation(rvd_state_t *st, int idx, const char *section)
+{
+	rss_config_t *cfg = st->cfg;
+	const char *val = rss_config_get_str(cfg, section, "rotation", "0");
+	if (strcmp(val, "0") == 0)
+		return RSS_OK;
+	if (strcmp(val, "90") != 0 && strcmp(val, "270") != 0) {
+		RSS_FATAL("[%s] rotation must be 0, 90 or 270", section);
+		return RSS_ERR_INVAL;
+	}
+	if (!st->ops->fs_check_rotation || !st->ops->fs_set_rotation) {
+		RSS_FATAL("[%s] rotation unsupported by this backend", section);
+		return RSS_ERR_NOTSUP;
+	}
+	if (rss_config_get_str(cfg, "sensor1", "name", "")[0]) {
+		RSS_FATAL("[%s] rotation requires a single sensor", section);
+		return RSS_ERR_NOTSUP;
+	}
+	if (rss_config_get_bool(cfg, "osd", "isp_osd", false)) {
+		RSS_FATAL("[%s] rotation requires isp_osd = false", section);
+		return RSS_ERR_NOTSUP;
+	}
+	/* ROD cannot infer the sensor's size. Require the same explicit
+	 * source dimensions in both daemons, within set-resolution's range. */
+	const char *keys[] = {"width", "height"};
+	for (int k = 0; k < 2; k++) {
+		const char *raw = rss_config_get_str(cfg, section, keys[k], "");
+		char *end;
+		long n = strtol(raw, &end, 0);
+		if (*end || n < 32 || n > 4096) {
+			RSS_FATAL("[%s] rotation requires explicit %s (32-4096)", section, keys[k]);
+			return RSS_ERR_INVAL;
+		}
+	}
+	st->streams[idx].rotation = strcmp(val, "90") == 0 ? 90 : 270;
+	return RSS_OK;
+}
+
 int rvd_pipeline_init(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
@@ -977,6 +1018,11 @@ int rvd_pipeline_init(rvd_state_t *st)
 	}
 	st->ops = rss_hal_get_ops(st->hal_ctx);
 	st->hal_caps = st->ops->get_caps ? st->ops->get_caps(st->hal_ctx) : NULL;
+	ret = read_rotation(st, 0, "stream0");
+	if (ret == RSS_OK && rss_config_get_bool(cfg, "stream1", "enabled", true))
+		ret = read_rotation(st, 1, "stream1");
+	if (ret != RSS_OK)
+		return ret;
 	if (strcasecmp(backend, "v4l2") == 0)
 		return rvd_pipeline_init_v4l2(st);
 #ifdef PLATFORM_NA51055
@@ -1359,6 +1405,27 @@ int rvd_pipeline_init(rvd_state_t *st)
 
 	apply_isp_direct_mode(st, cfg);
 
+	/* Keep the sensor and scaler in source coordinates. The encoder, its
+	 * snapshot and the downstream OSD see the turned frame. */
+	for (int i = 0; i < st->stream_count; i++) {
+		rvd_stream_t *s = &st->streams[i];
+		if (!s->rotation)
+			continue;
+		if (st->streams[0].enc_cfg.ivdc) {
+			RSS_FATAL("[%s] rotation requires memory mode", s->cfg_sect);
+			return RSS_ERR_NOTSUP;
+		}
+		ret = RSS_HAL_CALL(st->ops, fs_check_rotation, st->hal_ctx, s->fs_chn, &s->fs_cfg,
+				   s->rotation);
+		if (ret != RSS_OK) {
+			RSS_FATAL("[%s] rotation = %d unsupported for %ux%u (%d)", s->cfg_sect,
+				  s->rotation, s->fs_cfg.width, s->fs_cfg.height, ret);
+			return ret;
+		}
+		s->enc_cfg.width = s->fs_cfg.height;
+		s->enc_cfg.height = s->fs_cfg.width;
+	}
+
 	/* IVDC encoder group reorder: SDK requires IVDC channels in
 	 * groups 0..N-1. Reassign groups so IVDC mains come first. */
 	{
@@ -1503,7 +1570,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 				/* Default: main's aspect at up to 1280 wide, and main's
 				 * rate, not the sensor's (a 30 fps sensor with main at
 				 * 25 would otherwise give 30). */
-				int mw = (int)m->enc_cfg.width, mh = (int)m->enc_cfg.height;
+				int mw = (int)m->fs_cfg.width, mh = (int)m->fs_cfg.height;
 				int xw = mw > 1280 ? 1280 : mw;
 				int xh = (mw > 0) ? (int)((int64_t)mh * xw / mw) & ~1 : mh;
 				int xfps = m->enc_cfg.fps_num > 0 ? (int)m->enc_cfg.fps_num
@@ -1613,6 +1680,9 @@ int rvd_pipeline_init(rvd_state_t *st)
 			RSS_FATAL("fs_create_channel(%d) failed: %d", fsc, ret);
 			return ret;
 		}
+		ret = rvd_apply_rotation(st, &st->streams[i]);
+		if (ret != RSS_OK)
+			return ret;
 		{
 			rss_fs_config_t *fs = &st->streams[i].fs_cfg;
 			RSS_DEBUG("fs chn %d: %ux%u pixfmt=%d fps=%u/%u nr_vbs=%d type=%d", fsc,

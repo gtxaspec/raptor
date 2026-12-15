@@ -393,6 +393,59 @@ direct_expect "configured IVDC main, no ISP OSD: the missing main OSD is a warni
 direct_run no-ivdc-osd - on RSS_MOCK_ISP_OSD=1
 direct_absent "no IVDC main: the IPU OSD stays" "using hybrid OSD"
 
+# ── Frame rotation ──
+echo "=== Frame rotation ==="
+direct_run rotation-main "rotation = 270" on RSS_MOCK_ROTATION=1
+direct_expect "rotation leaves sensor geometry alone" "fs chn 0: 1920x1080"
+direct_expect "main requests angle 270" "mock: rotate chn 0 by 270"
+direct_expect "portrait main" "enc chn 0 video 1080x1920"
+direct_expect "portrait snapshot follows main" "enc chn 2 jpeg 1080x1920"
+direct_expect "unrotated sub" "enc chn 1 video 640x360"
+direct_absent "JPEG and sub do not turn again" "mock: rotate chn [123]"
+
+direct_run rotation-sub "[stream1] rotation = 90" off RSS_MOCK_ROTATION=1
+direct_expect "sub requests angle 90" "mock: rotate chn 1 by 90"
+direct_expect "portrait sub" "enc chn 1 video 360x640"
+direct_expect "portrait snapshot follows sub" "enc chn 3 jpeg 360x640"
+direct_expect "unrotated main" "enc chn 0 video 1920x1080"
+direct_absent "main and JPEG do not turn" "mock: rotate chn [023]"
+
+direct_run rotation-zero "rotation = 0" off
+direct_expect "rotation disabled works on every backend" "pipeline ready:"
+direct_absent "zero needs no hardware" "mock: rotate"
+
+direct_run rotation-invalid "rotation = 90junk" off RSS_MOCK_ROTATION=1
+direct_expect "invalid rotation names the key" "stream0.*rotation.*0, 90 or 270"
+direct_absent "no partial number accepted" "pipeline ready:"
+# The renderer and video daemon have different main-stream defaults.
+# Reject an ambiguous or out-of-range canvas before uint16_t conversion.
+rotation_base="$CONFIG"
+CONFIG="$LOG_DIR/rotation-dimensions.conf"
+sed '/^\[stream0\]/,/^$/ { /^width =/d; }' "$rotation_base" > "$CONFIG"
+direct_run rotation-missing-width "rotation = 270" off RSS_MOCK_ROTATION=1
+direct_expect "rotation needs explicit dimensions" "stream0.*rotation.*width"
+sed 's/^height = 1080/height = -8/' "$rotation_base" > "$CONFIG"
+direct_run rotation-negative-height "rotation = 90" off RSS_MOCK_ROTATION=1
+direct_expect "negative height cannot wrap" "stream0.*rotation.*height"
+direct_absent "invalid geometry never reaches the encoder" "mock: enc chn"
+CONFIG="$rotation_base"
+direct_run rotation-unsupported "rotation = 270" off
+direct_expect "unsupported rotation is explicit" "stream0.*rotation.*unsupported"
+direct_absent "no wrong geometry on refusal" "mock: enc chn"
+direct_run rotation-refused "rotation = 90" off RSS_MOCK_ROTATION=refuse
+direct_expect "backend veto names rotation and source size" "stream0.*rotation.*unsupported.*1920x1080"
+direct_absent "no encoder after backend veto" "mock: enc chn"
+direct_run rotation-direct "rotation = 90" on RSS_MOCK_ROTATION=1 RSS_MOCK_DIRECT_SENSORS=1
+direct_expect "rotation needs memory mode" "stream0.*rotation.*memory"
+direct_absent "no direct rotation" "mock: rotate"
+direct_run rotation-isp "rotation = 90\n[osd]\nisp_osd = true" on RSS_MOCK_ROTATION=1 RSS_MOCK_ISP_OSD=1
+direct_expect "rotation refuses ISP overlays" "stream0.*rotation.*isp_osd"
+direct_run rotation-multi "rotation = 90\n[sensor1]\nname = gc2053" off RSS_MOCK_ROTATION=1
+direct_expect "rotation requires one sensor" "stream0.*rotation.*single sensor"
+direct_run rotation-error "rotation = 270" off RSS_MOCK_ROTATION=fail
+direct_expect "hardware error names rotation" "stream0.*rotation.*failed"
+direct_absent "failed rotation never starts encoder" "mock: enc chn"
+
 # ── Snapshots on a second sensor ──
 # A sensor's snapshot rings are jpeg0/jpeg1 behind its prefix (s1_jpeg0,
 # s1_jpeg1: 27-multi-sensor.md, and the names rhd opens). Shaped like a T23
