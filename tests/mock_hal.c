@@ -94,7 +94,7 @@ typedef struct {
 } mock_channel_t;
 
 struct rss_hal_ctx {
-	const rss_hal_ops_t *ops;
+	rss_hal_ops_t ops;
 	bool initialized;
 	mock_channel_t channels[MOCK_MAX_CHANNELS];
 };
@@ -480,6 +480,25 @@ static int mock_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg
 	return RSS_OK;
 }
 
+static int mock_fs_check_rotation(void *ctx, int chn, const rss_fs_config_t *cfg, int degrees)
+{
+	(void)ctx;
+	(void)chn;
+	(void)cfg;
+	(void)degrees;
+	const char *mode = getenv("RSS_MOCK_ROTATION");
+	return mode && strcmp(mode, "refuse") != 0 ? RSS_OK : RSS_ERR_NOTSUP;
+}
+
+static int mock_fs_set_rotation(void *ctx, int chn, int degrees)
+{
+	(void)ctx;
+	const char *mode = getenv("RSS_MOCK_ROTATION");
+	if (getenv("RSS_MOCK_TRACE_ENC"))
+		fprintf(stderr, "mock: rotate chn %d by %d\n", chn, degrees);
+	return mode && strcmp(mode, "fail") == 0 ? RSS_ERR_IO : RSS_OK;
+}
+
 static int mock_enc_get_fps(void *ctx, int chn, uint32_t *fps_num, uint32_t *fps_den)
 {
 	/* The rate the channel was created with, as the SDK reports it. */
@@ -810,6 +829,8 @@ static const rss_hal_ops_t mock_ops = {
 
 	/* Framesource */
 	.fs_create_channel = (void *)mock_fs_create_channel,
+	.fs_check_rotation = mock_fs_check_rotation,
+	.fs_set_rotation = mock_fs_set_rotation,
 	.fs_destroy_channel = (void *)mock_ok,
 	.fs_enable_channel = (void *)mock_ok,
 	.fs_disable_channel = (void *)mock_ok,
@@ -1041,8 +1062,11 @@ static const rss_hal_ops_t mock_ops = {
 rss_hal_ctx_t *rss_hal_create(void)
 {
 	rss_hal_ctx_t *ctx = calloc(1, sizeof(*ctx));
-	if (ctx)
-		ctx->ops = &mock_ops;
+	if (ctx) {
+		ctx->ops = mock_ops;
+		if (!getenv("RSS_MOCK_ROTATION"))
+			ctx->ops.fs_check_rotation = NULL;
+	}
 	return ctx;
 }
 
@@ -1062,7 +1086,7 @@ void rss_hal_destroy(rss_hal_ctx_t *ctx)
 
 const rss_hal_ops_t *rss_hal_get_ops(rss_hal_ctx_t *ctx)
 {
-	return ctx ? ctx->ops : NULL;
+	return ctx ? &ctx->ops : NULL;
 }
 
 int rss_hal_get_imp_version(char *buf, int size)

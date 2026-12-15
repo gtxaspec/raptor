@@ -1705,6 +1705,13 @@ static int do_stream_restart_core(rvd_state_t *st, int chn, char *resp, int resp
 					&st->streams[chn].fs_cfg);
 		if (cret != RSS_OK)
 			RSS_ERROR("stream-restart: fs_create_channel(%d) failed: %d", fsc, cret);
+		if (st->streams[chn].rotation &&
+		    (cret != RSS_OK || rvd_apply_rotation(st, &st->streams[chn]) != RSS_OK)) {
+			st->streams[chn].rotation_failed = true;
+			if (has_ivs)
+				atomic_store(&st->ivs_active, false);
+			return -1; /* Only the one-shot buffer fallback recreates the source. */
+		}
 		RSS_HAL_CALL(st->ops, fs_set_fifo, st->hal_ctx, fsc, 0);
 		RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fsc, 0);
 	}
@@ -1908,6 +1915,8 @@ static int validate_video_channel(rvd_state_t *st, const char *cmd_json, int *ou
 	if (rss_json_get_int(cmd_json, "channel", out_chn) != 0 || *out_chn < 0 ||
 	    *out_chn >= st->stream_count || st->streams[*out_chn].is_jpeg)
 		return rss_ctrl_resp_error(resp, resp_size, "need valid video channel");
+	if (st->streams[*out_chn].rotation_failed)
+		return rss_ctrl_resp_error(resp, resp_size, "rotation failed, restart rvd");
 	return 0;
 }
 
@@ -2093,6 +2102,10 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			return rss_ctrl_resp_error(resp, resp_size,
 						   "need width and height (32-4096)");
 		}
+
+		if (st->streams[chn].rotation)
+			return rss_ctrl_resp_error(resp, resp_size,
+						   "rotation requires a restart to resize");
 
 		/* Even dimensions required by encoder */
 		w = (w + 1) & ~1;

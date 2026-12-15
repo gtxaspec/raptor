@@ -1540,6 +1540,62 @@ TEST ivs_status_works_regardless_of_active(void)
 	PASS();
 }
 
+TEST set_resolution_refused_on_rotated_stream(void)
+{
+	setup();
+	st.streams[1].rotation = 90;
+	st.streams[1].fs_cfg.width = 640;
+	st.streams[1].fs_cfg.height = 360;
+	st.streams[1].enc_cfg.width = 360;
+	st.streams[1].enc_cfg.height = 640;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT(strstr(resp, "rotation") != NULL);
+	ASSERT_EQ(640, st.streams[1].fs_cfg.width);
+	ASSERT_EQ(360, st.streams[1].enc_cfg.width);
+	ASSERT_EQ(640, st.streams[1].enc_cfg.height);
+	teardown();
+	PASS();
+}
+
+static int rec_fs_set_rotation(void *ctx, int chn, int degrees)
+{
+	(void)ctx;
+	rec.call_count++;
+	rec.last_chn = chn;
+	rec.set_int_val = degrees;
+	return rec.return_val;
+}
+
+TEST rotation_reapplied_on_buffer_fallback(void)
+{
+	setup();
+	const rss_hal_caps_t caps = {.has_framesource = true};
+	st.hal_caps = &caps;
+	ops.fs_set_rotation = rec_fs_set_rotation;
+	st.streams[1].rotation = 270;
+	ASSERT_EQ(0, rvd_stream_restart_vbs_fallback(&st, 1));
+	ASSERT_EQ(1, rec.call_count);
+	ASSERT_EQ(1, rec.last_chn);
+	ASSERT_EQ(270, rec.set_int_val);
+	rec.return_val = RSS_ERR_IO;
+	ASSERT_EQ(-1, rvd_stream_restart_vbs_fallback(&st, 1));
+	ASSERT_EQ(2, rec.call_count);
+	/* The old ring may still exist. A control request must not restart
+	 * the encoder against the source that failed to turn. */
+	call("{\"cmd\":\"stream-restart\",\"channel\":1}");
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT(strstr(resp, "rotation") != NULL);
+	call("{\"cmd\":\"stream-start\",\"channel\":1}");
+	ASSERT(strstr(resp, "rotation") != NULL);
+	call("{\"cmd\":\"set-codec\",\"channel\":1,\"value\":\"h265\"}");
+	ASSERT(strstr(resp, "rotation") != NULL);
+	call("{\"cmd\":\"stream-restart\",\"channel\":0}");
+	ASSERT(strstr(resp, "\"error\"") == NULL);
+	teardown();
+	PASS();
+}
+
 /* A vendor IVS channel keeps the frame size it was created with: a live
  * resize of the stream it watches is refused and nothing is changed. */
 TEST set_resolution_refused_under_vendor_ivs(void)
@@ -1759,6 +1815,8 @@ SUITE(ctrl_suite)
 	RUN_TEST(ivs_detections_report_frame_and_time);
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
+	RUN_TEST(set_resolution_refused_on_rotated_stream);
+	RUN_TEST(rotation_reapplied_on_buffer_fallback);
 	RUN_TEST(set_resolution_refused_under_vendor_ivs);
 	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
 	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
