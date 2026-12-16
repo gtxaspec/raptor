@@ -1584,6 +1584,14 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 				atomic_store(&client->audio.playing, true);
 				client->audio.last_rtcp = sr_base;
 			}
+			/* Progress watchdog (stall_timeout): the stamp applies
+			 * from PLAY, not from a previous incarnation -- a client
+			 * that re-PLAYs on a dead ring must not inherit an
+			 * ancient stamp and be cut on its first frame gap. The
+			 * plain store may race a send thread already stamping
+			 * fresh frames; the sweep tolerates a stale snapshot by
+			 * design, so ordering here is not load-bearing. */
+			atomic_store(&client->progress_stamp, rss_timestamp_us());
 			pthread_mutex_unlock(&client->srv->clients_lock);
 
 			if (client->video.nal && client->srv->idr_on_join) {

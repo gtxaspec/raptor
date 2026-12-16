@@ -90,6 +90,11 @@ int main(int argc, char **argv)
 		srv.send_timeout = 1;
 	if (srv.send_timeout > 300)
 		srv.send_timeout = 300;
+	srv.stall_timeout = rss_config_get_int(dctx.cfg, "rtsp", "stall_timeout", 120);
+	if (srv.stall_timeout < 0)
+		srv.stall_timeout = 0;
+	if (srv.stall_timeout > 3600)
+		srv.stall_timeout = 3600;
 	srv.preauth_timeout = rss_config_get_int(dctx.cfg, "rtsp", "preauth_timeout", 10);
 	if (srv.preauth_timeout < 1)
 		srv.preauth_timeout = 1;

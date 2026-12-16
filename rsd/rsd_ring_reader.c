@@ -293,6 +293,12 @@ void *rsd_client_send_thread(void *arg)
 			pthread_mutex_unlock(&c->write_lock);
 		}
 
+		/* Entry handed to the network: record forward progress for the
+		 * event-loop sweep. atomic_exchange gives a non-decreasing
+		 * stamp even if the sweep snapshots between entry and stamp --
+		 * a stale snapshot costs one sweep period, not a false cut. */
+		atomic_exchange(&c->progress_stamp, rss_timestamp_us());
+
 		rsd_sendq_release_entry(&entry);
 	}
 
