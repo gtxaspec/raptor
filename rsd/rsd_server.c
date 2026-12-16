@@ -1200,6 +1200,48 @@ void rsd_server_run(rsd_server_t *srv)
 			}
 		}
 
+		/* Progress sweep for TCP-interleaved players. The idle
+		 * sweep above deliberately spares them: a playing TCP
+		 * session proves liveness through the socket (a dead
+		 * peer surfaces as a send error, and a peer that stopped
+		 * reading mid-stream is cut by send_timeout), but an
+		 * encoder that STOPPED -- rvd crashed, the ring is gone
+		 * or idle -- leaves the send queue empty: no write ever
+		 * blocks, no SO_SNDTIMEO deadline expires, and RTSP
+		 * keepalives keep refreshing last_activity, so the idle
+		 * sweep passes the client too. The slot then burns until
+		 * rsd restarts -- exactly the wedge a go2rtc/Frigate
+		 * reader locked two cameras with until reboot (Dec 2026
+		 * diagnostics).
+		 *
+		 * The send thread stamps progress_stamp after every queue
+		 * entry it hands to the network; PLAY resets it. A stamp
+		 * older than stall_timeout means no frame has left for
+		 * that long: reap the client -- the same remove_client()
+		 * the idle sweep uses. A slow-but-moving link keeps
+		 * stamping and is never cut by this. */
+
+		if (srv->stall_timeout > 0) {
+			int64_t stall_us = (int64_t)srv->stall_timeout * 1000000;
+			for (int i = srv->client_count - 1; i >= 0; i--) {
+				rsd_client_t *c = srv->clients[i];
+				if (!c || !c->is_tcp)
+					continue;
+				bool playing = c->video.playing || c->audio.playing;
+				if (!playing)
+					continue; /* the idle sweep owns non-playing clients */
+				int64_t stamp = atomic_load(&c->progress_stamp);
+				if (now - stamp <= stall_us)
+					continue;
+				char addr[INET6_ADDRSTRLEN];
+				RSS_WARN("stall timeout: %s:%u made no progress for %ds, "
+					 "disconnecting",
+					 client_addr_str(&c->addr, addr, sizeof(addr)),
+					 client_port(&c->addr), srv->stall_timeout);
+				remove_client(srv, c);
+			}
+		}
+
 		/* Lazy audio ring attach — retry every ~2s until found */
 		if (!srv->has_audio && ++audio_retry_count >= 4) {
 			audio_retry_count = 0;

@@ -192,6 +192,14 @@ typedef struct rsd_client {
 	rsd_sendq_t sendq;
 	pthread_t send_tid;
 	bool send_thread_running;
+
+	/* Progress watchdog (stall_timeout). The send thread stamps it
+	 * after every queue entry it hands to the network; PLAY resets it;
+	 * the event-loop sweep reaps the client when the stamp goes stale.
+	 * Covers progress the send thread cannot see (a dead encoder ring
+	 * empties the queue entirely, so no write ever blocks and no
+	 * SO_SNDTIMEO deadline expires), see rsd_server.c. */
+	atomic_ullong progress_stamp; /* CLOCK_MONOTONIC us (atomic_bool would truncate!) */
 } rsd_client_t;
 
 /*
@@ -294,6 +302,8 @@ typedef struct rsd_server {
 	int tcp_sndbuf;	     /* TCP send buffer size (bytes) */
 	int preauth_timeout; /* seconds a connection may go without one accepted request */
 	int send_timeout;    /* seconds a TCP write may make no progress before the client is cut */
+	int stall_timeout;   /* seconds a TCP player may show no forward progress before it is
+			  cut; 0 disables (see the idle-sweep comment in rsd_server.c) */
 	bool rtcp_sr;	     /* send RTCP Sender Reports (default true) */
 	bool jpeg_enabled;   /* expose JPEG streams (default false) */
 	bool sei_timecode;   /* per-frame ST 0604 UTC SEI (default true) */
