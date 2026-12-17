@@ -33,6 +33,8 @@
 #include "rvd_ivs_rate.h"
 
 #ifdef IVS_DETECT
+#include "rss_model_find.h"
+
 /* FrameSource direct access — for JZDL standalone inference.
  * Struct layout from imp_common.h, declared here to avoid SDK header dep. */
 typedef struct {
@@ -118,10 +120,13 @@ int rvd_ivs_start(rvd_state_t *st)
 	if (strcmp(algo, "yolo") == 0) {
 		/* JZDL standalone mode — skip IVS pipeline, use FrameSource directly */
 		rss_ivs_jzdl_param_t jp = {0};
-		rss_strlcpy(jp.model_path,
-			    rss_config_get_str(cfg, "motion", "model",
-					       "/usr/share/models/magik_model_yolov5.bin"),
-			    sizeof(jp.model_path));
+		rss_model_file_t model;
+
+		/* The finder keeps a checked model's descriptor open. The HAL
+		 * loads that file during create, and rvd does not load it again. */
+		if (rss_model_find(cfg, &model) != 0)
+			return RSS_ERR;
+		rss_strlcpy(jp.model_path, model.load, sizeof(jp.model_path));
 		jp.width = w;
 		jp.height = h;
 		jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 4);
@@ -131,6 +136,7 @@ int rvd_ivs_start(rvd_state_t *st)
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
+		rss_model_close(&model);
 		if (st->jzdl_handle) {
 			st->ivs_persondet = true;
 			st->ivs_jzdl = true;
