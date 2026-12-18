@@ -917,8 +917,477 @@ TEST mux_discard_fragment_leaves_gap(void)
 	PASS();
 }
 
+/* ── sidx / mehd / mfro (the seekable index of a fragmented file) ── */
+
+static uint16_t rd16(const uint8_t *p)
+{
+	return (uint16_t)(((uint32_t)p[0] << 8) | p[1]);
+}
+
+/* Check the sidx at sidx_off (reserved for cap references) against the
+ * moof+mdat pairs that follow it, one reference each, then mfra. `stride`
+ * is one trun entry's size: 16 for video (duration, size, flags, cts), 8
+ * for audio (duration, size). Returns the number of references checked
+ * (the ASSERTs report any mismatch). */
+static int check_sidx_index(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, uint32_t timescale,
+			    const uint32_t *dur_per_frag, int frags, uint32_t stride)
+{
+	const uint8_t *s = g_buf + sidx_off;
+	ASSERT(memcmp(s + 4, "sidx", 4) == 0);
+	ASSERT_EQ(40u + 12u * cap, rd32(s)); /* the box keeps its reserved size */
+	ASSERT_EQ(1, s[8]);
+	ASSERT_EQ(ref_id, rd32(s + 12));
+	ASSERT_EQ(timescale, rd32(s + 16));
+	ASSERT_EQ(0u, (uint32_t)rd64(s + 28)); /* first_offset */
+	ASSERT_EQ(frags, rd16(s + 38));	       /* reference_count */
+
+	/* the fragments follow the box, one reference each, contiguous */
+	uint32_t off = sidx_off + rd32(s);
+	int64_t ept_expect = 0;
+	for (int g = 0; g < frags; g++) {
+		const uint8_t *r = s + 40 + 12 * g;
+		const uint8_t *m = g_buf + off;
+		ASSERT(memcmp(m + 4, "moof", 4) == 0);
+		uint32_t moof_size = rd32(m);
+		uint32_t mdat_off = off + moof_size;
+		ASSERT(memcmp(g_buf + mdat_off + 4, "mdat", 4) == 0);
+		uint32_t span = moof_size + rd32(g_buf + mdat_off);
+		if (g + 1 == frags)
+			span += 16; /* the count box, inside the last reference */
+
+		/* media reference, the whole moof + mdat, starts on a sync sample */
+		ASSERT_EQ(0u, rd32(r) >> 31);
+		ASSERT_EQ(span, rd32(r) & 0x7FFFFFFFu);
+		ASSERT_EQ(dur_per_frag[g], rd32(r + 4));
+		ASSERT_EQ(0x90000000u, rd32(r + 8));
+
+		/* the moof's decode time is the running sum, its trun sums to the
+		 * reference's duration */
+		uint8_t *tfdt = memmem(m, moof_size, "tfdt", 4);
+		ASSERT(tfdt);
+		ASSERT_EQ((uint64_t)ept_expect, rd64(tfdt + 8));
+		uint8_t *trun = memmem(m, moof_size, "trun", 4);
+		ASSERT(trun);
+		uint32_t n = rd32(trun + 8), sum = 0;
+		for (uint32_t i = 0; i < n; i++)
+			sum += rd32(trun + 16 + stride * i);
+		ASSERT_EQ(dur_per_frag[g], sum);
+
+		ept_expect += sum;
+		off = mdat_off + rd32(g_buf + mdat_off);
+	}
+	if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+		ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+		ASSERT_EQ(frags, rd16(g_buf + off + 12));
+		off += rd32(g_buf + off);
+	}
+	ASSERT(memcmp(g_buf + off + 4, "mfra", 4) == 0);
+	return frags;
+}
+
+TEST mux_sidx_mehd_video(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	/* three GOPs of three frames, 25 fps on the 90 kHz clock */
+	for (int g = 0; g < 3; g++) {
+		for (int f = 0; f < 3; f++) {
+			int i = g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	/* ftyp, moov, then the sidx reservation right after it */
+	ASSERT(memcmp(g_buf + 4, "ftyp", 4) == 0);
+	uint32_t moov_off = rd32(g_buf);
+	ASSERT(memcmp(g_buf + moov_off + 4, "moov", 4) == 0);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	ASSERT(memcmp(g_buf + first + 4, "sidx", 4) == 0);
+	ASSERT_EQ(40u + 12u * 8, rd32(g_buf + first));
+
+	/* until the caller patches it the reservation reads as an empty index */
+	ASSERT_EQ(0, g_buf[first + 8]);
+	ASSERT_EQ(0u, (uint32_t)rd64(g_buf + first + 20));
+	ASSERT_EQ(0, rd16(g_buf + first + 38));
+
+	uint32_t durs[3] = {3 * 3600, 3 * 3600, 3 * 3600};
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	ASSERT_EQ(40u + 12u * 3, ilen);
+	ASSERT_EQ((uint64_t)first, ioff);
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+	ASSERT_EQ(3, check_sidx_index(first, 8, 1, 90000, durs, 3, 16));
+
+	/* mfra is last; its mfro (8 bytes in) holds the mfra size in its own
+	 * size field, the last 4 bytes of mfro */
+	uint8_t *mfra = memmem(g_buf + first, g_len - first, "mfra", 4) - 4;
+	ASSERT(mfra);
+	ASSERT_EQ(rd32(mfra), rd32(mfra + 20));
+	ASSERT_EQ((uint32_t)(mfra - g_buf) + rd32(mfra), g_len);
+
+	/* mehd in mvex: zero until the caller patches it */
+	uint32_t mvex = (uint32_t)find_child_box(g_buf, g_len, moov_off, "mvex");
+	uint32_t mehd = (uint32_t)find_child_box(g_buf, g_len, mvex, "mehd");
+	ASSERT(memcmp(g_buf + mehd + 4, "mehd", 4) == 0);
+	ASSERT_EQ(20u, rd32(g_buf + mehd));
+	ASSERT_EQ(1, g_buf[mehd + 8]);
+	ASSERT_EQ(0u, (uint32_t)rd64(g_buf + mehd + 12));
+
+	/* the index names it, with the duration of the fragments written */
+	uint8_t *patch;
+	uint32_t plen;
+	uint64_t poff;
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &patch, &plen, &poff));
+	ASSERT_EQ(20u, plen);
+	ASSERT_EQ((uint64_t)mehd, poff);
+	memcpy(g_buf + poff, patch, plen);
+	free(patch);
+	ASSERT_EQ(9 * 3600u, (uint32_t)rd64(g_buf + mehd + 12));
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+TEST mux_sidx_audio_only(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_audio_params_t ap = {
+		.codec = RMR_AUDIO_PCMU, .sample_rate = 8000, .channels = 1, .bits_per_sample = 8};
+	rmr_mux_set_audio(mux, &ap);
+	rmr_mux_enable_index(mux, 4, 0);
+	rmr_mux_start(mux);
+
+	uint8_t audio[160];
+	memset(audio, 0x80, sizeof(audio));
+	for (int i = 0; i < 4; i++) {
+		rmr_audio_sample_t as = {.data = audio, .size = sizeof(audio), .dts = i * 160};
+		rmr_mux_write_audio(mux, &as);
+	}
+	ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	/* audio-only: the reference track is the audio track, on the sample
+	 * rate's clock; mehd counts in that clock too */
+	uint32_t moov_off = rd32(g_buf);
+	ASSERT(memcmp(g_buf + moov_off + 4, "moov", 4) == 0);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	ASSERT(memcmp(g_buf + first + 4, "sidx", 4) == 0);
+	uint32_t durs[1] = {4 * 160};
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+	ASSERT_EQ(1, check_sidx_index(first, 4, 2, 8000, durs, 1, 8));
+
+	uint32_t mvex = (uint32_t)find_child_box(g_buf, g_len, moov_off, "mvex");
+	uint32_t mehd = (uint32_t)find_child_box(g_buf, g_len, mvex, "mehd");
+	uint8_t *patch;
+	uint32_t plen;
+	uint64_t poff;
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &patch, &plen, &poff));
+	memcpy(g_buf + poff, patch, plen);
+	free(patch);
+	ASSERT_EQ(4 * 160u, (uint32_t)rd64(g_buf + mehd + 12));
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* Check a sidx whose references each cover per_ref consecutive fragments
+ * (dur_per_frag[] gives each one's duration, each starts on a keyframe).
+ * Per reference: its size is the sum of its fragments' moof..mdat spans,
+ * its duration the sum of theirs, and its first fragment's decode time the
+ * running total. Returns the number of references. */
+static int check_sidx_groups(uint32_t sidx_off, uint32_t cap, uint32_t ref_id, uint32_t timescale,
+			     const uint32_t *dur_per_frag, int frags, int per_ref)
+{
+	const uint8_t *s = g_buf + sidx_off;
+	int refs = (frags + per_ref - 1) / per_ref;
+	ASSERT(memcmp(s + 4, "sidx", 4) == 0);
+	ASSERT_EQ(40u + 12u * cap, rd32(s));
+	ASSERT_EQ(ref_id, rd32(s + 12));
+	ASSERT_EQ(timescale, rd32(s + 16));
+	ASSERT_EQ(refs, rd16(s + 38));
+	ASSERT_EQ(0u, (uint32_t)rd64(s + 20)); /* earliest presentation time (pts = 0) */
+
+	uint32_t off = sidx_off + rd32(s);
+	uint64_t ept = 0;
+	for (int r = 0; r < refs; r++) {
+		const uint8_t *ref = s + 40 + 12 * r;
+		uint32_t rsize = 0, rdur = 0;
+		ASSERT_EQ(0u, rd32(ref) >> 31);
+		ASSERT_EQ(0x90000000u, rd32(ref + 8)); /* starts on a keyframe */
+		for (int g = r * per_ref; g < frags && g < (r + 1) * per_ref; g++) {
+			const uint8_t *m = g_buf + off;
+			ASSERT(memcmp(m + 4, "moof", 4) == 0);
+			uint32_t moof_size = rd32(m);
+			uint32_t mdat_off = off + moof_size;
+			ASSERT(memcmp(g_buf + mdat_off + 4, "mdat", 4) == 0);
+			uint32_t mdat_size = rd32(g_buf + mdat_off);
+			uint8_t *tfdt = memmem(m, moof_size, "tfdt", 4);
+			ASSERT(tfdt);
+			if (g == r * per_ref)
+				ASSERT_EQ(ept, rd64(tfdt + 8));
+			rsize += moof_size + mdat_size;
+			rdur += dur_per_frag[g];
+			ept += dur_per_frag[g];
+			off = mdat_off + mdat_size;
+		}
+		if (r + 1 == refs)
+			rsize += 16; /* the count box, inside the last reference */
+		ASSERT_EQ(rsize, rd32(ref) & 0x7FFFFFFFu);
+		ASSERT_EQ(rdur, rd32(ref + 4));
+	}
+	if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+		ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+		ASSERT_EQ(refs, rd16(g_buf + off + 12));
+		off += rd32(g_buf + off);
+	}
+	ASSERT(memcmp(g_buf + off + 4, "mfra", 4) == 0);
+	return refs;
+}
+
+/* Two-second references: at 240 ms (21600 ticks at 90 kHz) a reference
+ * takes two of the 3-frame GOPs, ten GOPs make five references, and every
+ * one starts on a keyframe. */
+TEST mux_sidx_grouped(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 16, 240);
+	rmr_mux_start(mux);
+
+	for (int g = 0; g < 10; g++) {
+		for (int f = 0; f < 3; f++) {
+			int i = g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint32_t moov_off = rd32(g_buf);
+	ASSERT(memcmp(g_buf + moov_off + 4, "moov", 4) == 0);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	ASSERT(memcmp(g_buf + first + 4, "sidx", 4) == 0);
+
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	ASSERT_EQ(40u + 12u * 5, ilen);
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+
+	uint32_t durs[10];
+	for (int g = 0; g < 10; g++)
+		durs[g] = 3 * 3600;
+	ASSERT_EQ(5, check_sidx_groups(first, 16, 1, 90000, durs, 10, 2));
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* Bytes written by the caller between fragments (a GPS record or a signature
+ * box) belong to the reference before them: the first reference is 40 bytes
+ * longer than its moof and mdat, the second is exactly its own. */
+TEST mux_sidx_gap(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	uint8_t gap[40];
+	memset(gap, 0xEE, sizeof(gap));
+	for (int g = 0; g < 2; g++) {
+		for (int f = 0; f < 3; f++) {
+			int i = g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+		if (g == 0) {
+			mem_write(gap, sizeof(gap), NULL);
+			rmr_mux_note_extra(mux, sizeof(gap));
+		}
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint32_t moov_off = rd32(g_buf);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+
+	const uint8_t *s = g_buf + first;
+	ASSERT_EQ(2, rd16(s + 38));
+	uint32_t m0 = first + rd32(s);
+	ASSERT(memcmp(g_buf + m0 + 4, "moof", 4) == 0);
+	uint32_t m0s = rd32(g_buf + m0);
+	uint32_t d0 = rd32(g_buf + m0 + m0s);
+	ASSERT_EQ(m0s + d0 + 40u, rd32(s + 40) & 0x7FFFFFFFu);
+
+	uint32_t m1 = m0 + m0s + d0 + 40;
+	ASSERT(memcmp(g_buf + m1 + 4, "moof", 4) == 0);
+	uint32_t m1s = rd32(g_buf + m1);
+	uint32_t d1 = rd32(g_buf + m1 + m1s);
+	ASSERT_EQ(m1s + d1 + 16u, rd32(s + 52) & 0x7FFFFFFFu);
+	uint32_t tail = m1 + m1s + d1;
+	ASSERT(memcmp(g_buf + tail + 4, "free", 4) == 0);
+	ASSERT(memcmp(g_buf + tail + 8, "RMR1", 4) == 0);
+	ASSERT_EQ(2, rd16(g_buf + tail + 12));
+	tail += rd32(g_buf + tail);
+	ASSERT(memcmp(g_buf + tail + 4, "mfra", 4) == 0);
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* A reservation of two references and four fragments: the index names the
+ * first two fragments and ends there; the other two follow it unindexed, and
+ * the file still has its mfra at the end. */
+TEST mux_sidx_capacity(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 2, 0);
+	rmr_mux_start(mux);
+
+	for (int g = 0; g < 4; g++) {
+		for (int f = 0; f < 3; f++) {
+			int i = g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint32_t moov_off = rd32(g_buf);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+
+	const uint8_t *s = g_buf + first;
+	ASSERT_EQ(2, rd16(s + 38));
+	uint32_t off = first + rd32(s);
+	for (int r = 0; r < 2; r++) {
+		uint32_t moof_size = rd32(g_buf + off);
+		uint32_t mdat_size = rd32(g_buf + off + moof_size);
+		ASSERT_EQ(moof_size + mdat_size, rd32(s + 40 + 12 * r) & 0x7FFFFFFFu);
+		off += moof_size + mdat_size;
+	}
+	/* the third fragment is there, unindexed, before the mfra */
+	ASSERT(memcmp(g_buf + off + 4, "moof", 4) == 0);
+	uint32_t n = 0;
+	while (memcmp(g_buf + off + 4, "mfra", 4) != 0) {
+		if (memcmp(g_buf + off + 4, "free", 4) == 0) {
+			ASSERT(memcmp(g_buf + off + 8, "RMR1", 4) == 0);
+			ASSERT_EQ(2, rd16(g_buf + off + 12));
+			off += rd32(g_buf + off);
+			continue;
+		}
+		uint32_t msz = rd32(g_buf + off);
+		off += msz;
+		n++;
+	}
+	ASSERT_EQ(4u, n); /* two more fragments, each a moof and an mdat */
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
 SUITE(mux_suite)
 {
+	RUN_TEST(mux_sidx_capacity);
+	RUN_TEST(mux_sidx_gap);
+	RUN_TEST(mux_sidx_grouped);
+	RUN_TEST(mux_sidx_mehd_video);
+	RUN_TEST(mux_sidx_audio_only);
 	RUN_TEST(mux_discard_fragment_leaves_gap);
 	RUN_TEST(mux_video_h264);
 	RUN_TEST(mux_video_h265);
