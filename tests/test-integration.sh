@@ -1486,6 +1486,65 @@ PY
     else
         fail "trailing count does not hide a reserved slot" "not a span hash mismatch"
     fi
+    # A closed segment with a signed count below its final one: cut right
+    # after that count's signature it verifies, the slots past the count
+    # (patched at close) reported unsigned; with only its mfra removed it is
+    # incomplete, not tampered. Both need such a count, which depends on
+    # where a sync fell: skipped when no segment of the run has one.
+    CNT_FILE=$(python3 - "$LOG_DIR/rec" "$LOG_DIR/cut-count.mp4" "$LOG_DIR/nomfra.mp4" <<'CNTCUT_EOF'
+import os, sys
+UUID = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
+              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
+def boxes(d):
+    pos = 0
+    while pos + 8 <= len(d):
+        size = int.from_bytes(d[pos:pos + 4], "big")
+        if size < 8 or pos + size > len(d):
+            return
+        yield pos, size, d[pos + 4:pos + 8]
+        pos += size
+files = []
+for root, _, names in os.walk(sys.argv[1]):
+    if "timelapse" not in root:
+        files += [os.path.join(root, n) for n in names if n.endswith(".mp4")]
+for f in sorted(files):
+    d = open(f, "rb").read()
+    bl = list(boxes(d))
+    sidx = [p for p, s, t in bl if t == b"sidx"]
+    mfra = [p for p, s, t in bl if t == b"mfra"]
+    if not sidx or not mfra:
+        continue
+    refs = int.from_bytes(d[sidx[0] + 38:sidx[0] + 40], "big")
+    for k, (p, s, t) in enumerate(bl):
+        if t == b"free" and d[p + 8:p + 12] == b"RMR1":
+            n = int.from_bytes(d[p + 12:p + 14], "big")
+            nxt = bl[k + 1] if k + 1 < len(bl) else None
+            if (n < refs and nxt and nxt[2] == b"uuid" and nxt[1] == 164 and
+                    d[nxt[0] + 8:nxt[0] + 24] == UUID):
+                open(sys.argv[2], "wb").write(d[:nxt[0] + nxt[1]])
+                open(sys.argv[3], "wb").write(d[:mfra[-1]])
+                print(f)
+                sys.exit(0)
+CNTCUT_EOF
+    )
+    if [ -n "$CNT_FILE" ]; then
+        CNT=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/cut-count.mp4" 2>&1 || true)
+        if echo "$CNT" | grep -q 'sidx slots past the [0-9]* signed references are not signed' &&
+            echo "$CNT" | grep -q 'RESULT: VERIFIED'; then
+            pass "cut after a signed count: slots past it unsigned, verified"
+        else
+            fail "cut after a signed count: slots past it unsigned, verified" "$(echo "$CNT" | tail -1)"
+        fi
+        NOMFRA=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/nomfra.mp4" 2>&1 || true)
+        if echo "$NOMFRA" | grep -q 'RESULT: INCOMPLETE'; then
+            pass "closed recording without its mfra is incomplete"
+        else
+            fail "closed recording without its mfra is incomplete" "$(echo "$NOMFRA" | tail -1)"
+        fi
+    else
+        skip "cut after a signed count: slots past it unsigned, verified" "no segment with a count below its final one"
+        skip "closed recording without its mfra is incomplete" "no segment with a count below its final one"
+    fi
 else
     skip "signed recording verification" "no recording or rverify missing"
 fi
@@ -1555,6 +1614,37 @@ GPSMOD_EOF
         else
             fail "cut recording is truncated, not tampered" "$(echo "$CUT" | tail -1)"
         fi
+        # Cut from a closed file, the sidx slots past the last count that
+        # survived were filled after it: reported unsigned, not tampered
+        # (the references inside a count are not signed either).
+        # Whether the file names references past the last count left: the
+        # sidx count (patched at close) against the last RMR1 count.
+        PAST=$(python3 - "$LOG_DIR/gps-cut.mp4" <<'CUTCOUNT_EOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+i = d.find(b"sidx") - 4
+refs = int.from_bytes(d[i + 38:i + 40], "big")
+last, pos = -1, 0
+while pos + 8 <= len(d):
+    size = int.from_bytes(d[pos:pos + 4], "big")
+    if size < 8 or pos + size > len(d):
+        break
+    if d[pos + 4:pos + 8] == b"free" and d[pos + 8:pos + 12] == b"RMR1":
+        last = int.from_bytes(d[pos + 12:pos + 14], "big")
+    pos += size
+print("none" if last < 0 else ("yes" if refs > last else "no"))
+CUTCOUNT_EOF
+        )
+        case "$PAST" in
+        yes)
+            if echo "$CUT" | grep -q 'sidx slots past the [0-9]* signed references are not signed'; then
+                pass "cut recording: sidx slots past the signed count reported unsigned"
+            else
+                fail "cut recording: sidx slots past the signed count reported unsigned" "no note"
+            fi
+            ;;
+        *) skip "cut recording: sidx slots past the signed count reported unsigned" "no reference past a count before the cut ($PAST)" ;;
+        esac
     else
         fail "GPS edit legs" "could not build the modified copies"
     fi

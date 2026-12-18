@@ -483,8 +483,10 @@ static void hash_span(uint8_t out[64], const uint8_t *data, size_t start, size_t
  * the buffer before sidx_zero. With a key, the Ed25519 signature has to
  * pass too: a forged trailing box must not widen the window. The final
  * signature's hash also covers the trailing mfra. */
-static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
+static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub, bool have_key,
+			     bool *closed)
 {
+	*closed = false;
 	size_t pos = 0;
 	size_t span_start = 0;
 	int pending = -1;
@@ -521,6 +523,11 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
 			}
 			if (pending >= 0 && hash_ok && sig_ok)
 				signed_count = pending;
+			/* Only a final box or mfra that checks out closes the
+			 * file: the flag is not signed, and a closed file whose
+			 * mfra was cut must still read as incomplete. */
+			if ((tlen || (box[25] & RMR_SIGN_FLAG_FINAL)) && hash_ok && sig_ok)
+				*closed = true;
 			pending = -1;
 			memcpy(prev_sig, box + 100, 64);
 			span_start = pos + size;
@@ -535,10 +542,19 @@ static int sidx_signed_count(const uint8_t *data, size_t len, const uint8_t *pub
  * plus 12 each). The reserved slots stay as written. With no signed count
  * the whole box was zeros when it was signed, so zero it all and say the
  * index is not authorized. One byte either side of a box boundary is the
- * same case: the count is missing, and the references are not checked. */
+ * same case: the count is missing, and the references are not checked.
+ *
+ * A file with no final box and no mfra that checks out is not closed: it
+ * was cut, or is still being written. Cut from a file that was closed
+ * later, its slots past the last count that survived hold the references
+ * rmr patched afterwards, whose count was in the part cut off.
+ * Those slots are zeroed and reported as not signed, as the unsigned bytes
+ * after the signed tail are: a note, not a failure. In a closed file they
+ * stay as written and must be zero. */
 static void sidx_zero(uint8_t *data, size_t len, const uint8_t *pub, bool have_key)
 {
-	int authed = sidx_signed_count(data, len, pub, have_key);
+	bool closed;
+	int authed = sidx_signed_count(data, len, pub, have_key, &closed);
 	size_t pos = 0;
 	while (pos + 8 <= len) {
 		uint32_t size = be32(data + pos);
@@ -554,6 +570,16 @@ static void sidx_zero(uint8_t *data, size_t len, const uint8_t *pub, bool have_k
 					used = size;
 			} else if (authed < 0)
 				used = size;
+			if (authed >= 0 && !closed && used < size) {
+				size_t past = 0;
+				for (size_t i = used; i < size; i++)
+					past += data[pos + i] != 0;
+				if (past)
+					printf("note: sidx slots past the %d signed references are "
+					       "not signed (no close checks out)\n",
+					       authed);
+				used = size;
+			}
 			if (used > 8)
 				memset(data + pos + 8, 0, used - 8);
 			if (authed < 0)
