@@ -3,7 +3,8 @@
  *
  * Standalone fMP4 writer for H.264/H.265 video + PCM/G.711 audio.
  * Output via write callback (no file I/O). Each flush emits one
- * self-contained moof+mdat fragment — crash-safe by design.
+ * moof+mdat fragment. One sidx after moov indexes those fragments.
+ * Crash-safe by design.
  *
  * Usage:
  *   mux = rmr_mux_create(write_fn, ctx);
@@ -108,6 +109,58 @@ uint32_t rmr_mux_discard_fragment(rmr_mux_t *mux);
 
 /* Write mfra box for random access (optional, call before destroy). */
 int rmr_mux_finalize(rmr_mux_t *mux);
+
+/* Flush any open fragment and write the count box into the open reference.
+ * The caller may then note the final signature. rmr_mux_write_mfra ends the
+ * index and writes mfra, which is the last box in the file. */
+int rmr_mux_prepare_end(rmr_mux_t *mux);
+int rmr_mux_mfra_image(rmr_mux_t *mux, uint8_t **buf, uint32_t *len);
+int rmr_mux_commit_mfra(rmr_mux_t *mux, const uint8_t *buf, uint32_t len);
+int rmr_mux_write_mfra(rmr_mux_t *mux);
+
+/*
+ * mehd (movie fragment duration) in mvex. moov carries it as zero; the
+ * caller pwrites the 20-byte box returned here, with the duration of the
+ * fragments written so far, once the file holds them (after finalize, or
+ * at a sync). Same contract as the GPS index below.
+ */
+int rmr_mux_mehd_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
+
+/*
+ * sidx fragment index, reserved after moov for max_fragments fragments
+ * (enable before rmr_mux_start; at most 65535). Each flush adds a
+ * reference. The caller pwrites the payload returned here over the box
+ * start at each sync and at finalize, as with the GPS index: until then
+ * the box is zeros and reads as an empty index.
+ */
+int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms);
+
+/*
+ * The index is not signed. The verifier zeroes the sidx header and the
+ * references named by the last count box that a signature box follows (a
+ * free box, magic RMR1). A count box after the last signature is ignored.
+ * With no signed count the whole box is zeroed: it was zeros when it was
+ * signed, and the references are not checked. One byte off a box boundary
+ * is the same case. The sidx header's own reference_count is patched
+ * after that signature, so it is not that length. A reader that seeks by
+ * the index trusts its bytes.
+ *
+ * The box keeps its reserved size: its unused reference slots are zeros
+ * after the used ones. ffmpeg reads the stated count and ignores the rest.
+ */
+
+/*
+ * The caller wrote `len` bytes to the file itself, between fragments (a GPS
+ * record, a signature box). Call it after the write succeeds, so the index
+ * covers the bytes.
+ */
+void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len);
+int rmr_mux_sidx_index(rmr_mux_t *mux, uint8_t **buf, uint32_t *len, uint64_t *file_off);
+
+/* The used reference count, as a free box (magic RMR1). 1 when written, 0
+ * when this mux has no index, -1 on a write error. Call it, sign, then
+ * pwrite the sidx: the count has to be inside a signed span. */
+int rmr_mux_write_sidx_count(rmr_mux_t *mux);
 
 /*
  * GPS record index (layout in rmr_gps.h). enable before rmr_mux_start

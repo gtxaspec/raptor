@@ -8,8 +8,11 @@
 # SEI timecodes, GPS records from rtd's NMEA replay and audio. Checks:
 # segment and clip files pair (X.mp4 + X_R.mp4) and verify, no frame is
 # lost on either track, the front keeps recording while the rear camera
-# is gone and the rear resumes when it returns, and a legacy one-stream
-# config keeps its file names and status fields.
+# is gone and the rear resumes when it returns, every closed file has
+# its one catalog line (index/), which a catalog-rebuild leaves as it is,
+# a file left open by a SIGKILL gets its line at a start half a second
+# later, unasked,
+# and a legacy one-stream config keeps its file names and status fields.
 #
 # Requires: asan-out (./build-asan.sh), python3, ffmpeg with libx264.
 
@@ -445,6 +448,38 @@ else
 	fail "no locked segment closed: $(find "$WORK/rec/locked" -name '*.mp4' | tr '\n' ' ')"
 fi
 
+echo "--- timelapse ---"
+"$OUT/raptorctl" rmr timelapse-enable > /dev/null 2>&1
+TLF=0
+for _ in $(seq 50); do
+	"$OUT/raptorctl" rmr timelapse-snap > /dev/null 2>&1
+	TLF=$("$OUT/raptorctl" rmr timelapse-status 2> /dev/null |
+		python3 -c 'import json,sys; print(json.load(sys.stdin).get("frames_total", 0))' 2> /dev/null)
+	[ "${TLF:-0}" -ge 2 ] && break
+	sleep 0.2
+done
+"$OUT/raptorctl" rmr timelapse-disable > /dev/null 2>&1
+[ "${TLF:-0}" -ge 2 ] && pass "a timelapse file of $TLF frames, closed" || fail "timelapse frames: $TLF"
+
+echo "--- catalog rebuild ---"
+# Every line rmr wrote agrees with what its file says: a rebuild fixes none
+"$OUT/raptorctl" rmr catalog-rebuild > /dev/null 2>&1
+CR=
+for _ in $(seq 150); do
+	CR=$("$OUT/raptorctl" rmr catalog-status 2> /dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+r = d.get("last_result")
+if d.get("job") == "idle" and r:
+    print("result=%s fixed=%d errors=%d added=%d removed=%d" % (r["result"], r["fixed"], r["errors"], r["added"], r["removed"]))' 2> /dev/null)
+	[ -n "$CR" ] && break
+	sleep 0.2
+done
+case "$CR" in
+	"result=ok fixed=0 errors=0 "*) pass "catalog-rebuild fixes no line rmr wrote ($CR)" ;;
+	*) fail "catalog-rebuild: ${CR:-no result} $("$OUT/raptorctl" rmr catalog-status 2> /dev/null)" ;;
+esac
+
 kill "$RMR_PID"
 wait "$RMR_PID" 2> /dev/null
 RC=$?
@@ -456,13 +491,112 @@ for f in $(find "$WORK/rec" -name '*.mp4' -newer "$WORK/.rear-back"); do
 done
 [ -z "$BAD" ] && pass "files closed at shutdown verify" || fail "shutdown files:$BAD"
 
+echo "--- catalog ---"
+# Every file rmr closed has one line, with its size: segments and clips
+# on both tracks, the locked files at their locked/ path, the timelapse
+# file. A clip's line gives its content: from its first frame (the
+# pre-roll's timecode) for as long as it plays.
+CAT=$(python3 - "$WORK/rec" << 'PY_EOF'
+import datetime, glob, os, re, sys
+root = sys.argv[1]
+lines = {}
+for idx in glob.glob(os.path.join(root, "index", "*.idx")):
+    for l in open(idx):
+        f = l.rstrip("\n").split(" ")
+        if l.endswith("\n") and len(f) == 7:
+            lines.setdefault(f[6], []).append(f)
+bad, kinds, tags, locked = [], set(), set(), 0
+for dp, _, names in os.walk(root):
+    for n in names:
+        if not n.endswith(".mp4"):
+            continue
+        full = os.path.join(dp, n)
+        rel = os.path.relpath(full, root)
+        got = lines.get(rel, [])
+        if len(got) != 1 or int(got[0][2]) != os.path.getsize(full):
+            bad.append("%s:%s" % (rel, [g[2] for g in got]))
+            continue
+        kinds.add(got[0][3])
+        tags.add(got[0][5])
+        locked += rel.startswith("locked/")
+        tc = full + ".rverify"
+        if got[0][3] != "clip" or not os.path.exists(tc):
+            continue
+        m = re.search(r"timecodes: \d+ frames, (\S+)Z \.\. (\S+)Z", open(tc).read())
+        if not m:
+            continue
+        t = [datetime.datetime.strptime(x, "%Y-%m-%dT%H:%M:%S.%f").replace(
+            tzinfo=datetime.timezone.utc).timestamp() for x in m.groups()]
+        start, length = int(got[0][0]) / 1e6, int(got[0][1]) / 1e6
+        if abs(start - t[0]) > 0.1 or abs(length - (t[1] - t[0])) > 0.2:
+            bad.append("%s: line %.3f+%.3f, file %.3f..%.3f" % (rel, start, length, t[0], t[1]))
+        else:
+            kinds.add("clip-content")
+print("bad=%s kinds=%s tags=%s locked=%d" % (" ".join(bad) or "-", ",".join(sorted(kinds)),
+                                            ",".join(sorted(tags)), locked))
+PY_EOF
+)
+case "$CAT" in
+	"bad=- "*) pass "one line per closed file, with its size ($CAT)" ;;
+	*) fail "catalog lines: $CAT" ;;
+esac
+for want in segment clip timelapse clip-content; do
+	echo "$CAT" | grep -qE "kinds=([a-z-]+,)*$want(,|$| )" && pass "catalog: $want lines" ||
+		fail "catalog: no $want line ($CAT)"
+done
+echo "$CAT" | grep -q "tags=-,R " && pass "catalog: lines of both tracks" || fail "catalog tags: $CAT"
+echo "$CAT" | grep -qE "locked=[1-9]" && pass "catalog: the locked files' locked/ lines" ||
+	fail "catalog: no locked/ line ($CAT)"
+
+echo "--- segments rmr never closed: indexed after a restart, unasked ---"
+# A SIGKILL (a crash, a power cut) leaves the open files with no line;
+# the count at the next start finds them and indexes them itself, even
+# when that start comes within the 5 s a job passes over a fresh file
+start rmr-killed "$OUT/rmr" -c "$WORK/multi.conf" -f -d
+RMR_PID=$LAST_PID
+wait_for 15 "len(d['tracks']) == 2 and all(t['file'] and t['frames'] > 0 for t in d['tracks'])" ||
+	fail "rmr not recording again: $(status)"
+KILLED=$(st_get "' '.join(t['file'] for t in d['tracks'])")
+sleep 2
+kill -9 "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
+sleep 0.5 # restarted at once: a watch loop restarts rmr 0-5 s after it dies
+start rmr-after "$OUT/rmr" -c "$WORK/multi.conf" -f -d
+RMR_PID=$LAST_PID
+CS=
+for _ in $(seq 150); do
+	CS=$("$OUT/raptorctl" rmr catalog-status 2> /dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+r = d.get("last_result")
+if d.get("job") == "idle" and r and r["job"] == "index":
+    print("result=%s added=%d unindexed=%d" % (r["result"], r["added"], d["unindexed_files"]))' 2> /dev/null)
+	[ -n "$CS" ] && break
+	sleep 0.2
+done
+case "$CS" in
+	"result=ok added="[1-9]*" unindexed=0") pass "the count at start indexed what the kill left ($CS)" ;;
+	*) fail "no index after the restart: ${CS:-none} $("$OUT/raptorctl" rmr catalog-status 2> /dev/null)" ;;
+esac
+MISS=
+for f in $KILLED; do
+	rel=${f#"$WORK/rec/"}
+	grep -qh " $rel\$" "$WORK"/rec/index/*.idx || MISS="$MISS $rel"
+done
+[ -n "$KILLED" ] && [ -z "$MISS" ] && pass "the killed segments have their lines ($(echo $KILLED | wc -w))" ||
+	fail "killed segments with no line:$MISS (killed: $KILLED)"
+kill "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
+
 echo "--- legacy single stream ---"
 start rmr-legacy "$OUT/rmr" -c "$WORK/legacy.conf" -f -d
 RMR_PID=$LAST_PID
 wait_for 10 "d['frames'] > 0" || fail "legacy rmr not recording: $(status)"
 KEYS=$(st_get "','.join(sorted(k for k in d if k != 'tracks'))")
-WANT="bytes,clip,dropped,enabled,file,frames,frames_lost,gps,io_peak_kb,io_pending_kb,mode,recording,sei_timecode,sign,storage_path,timelapse"
-[ "$KEYS" = "$WANT" ] && pass "legacy status fields: the old set plus enabled" || fail "status fields: $KEYS"
+WANT="bytes,clip,dropped,enabled,file,frames,frames_lost,gps,io_peak_kb,io_pending_kb,mode,recording,sei_timecode,sign,stalled,storage_path,timelapse"
+[ "$KEYS" = "$WANT" ] && pass "legacy status fields: the old set plus enabled and stalled" || fail "status fields: $KEYS"
+[ "$(st_get "d['stalled'] or d['tracks'][0]['stalled']")" = "False" ] &&
+	pass "a recorder writing reads stalled false" || fail "stalled while writing: $(status)"
 [ "$(st_get "len(d['tracks']) == 1 and d['tracks'][0]['ring'] == 'main' and d['tracks'][0]['tag'] == ''")" = "True" ] &&
 	pass "legacy config records one untagged main track" || fail "legacy tracks: $(status)"
 sleep 1
@@ -589,12 +723,206 @@ if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthrea
 	else
 		fail "no write failure logged 15 s after the card failed"
 	fi
+	wait_for 5 "d['recording'] and d['stalled']" &&
+		pass "status says stalled while the card fails" || fail "not stalled on a failing card: $(status)"
+	# a sync queued after the failure, running clean, clears it: one tick
+	rm -f "$WORK/card-gone"
+	T0=$(date +%s)
+	if wait_for 30 "d['recording'] and not d['stalled']"; then
+		pass "stalled clears once a later sync runs clean ($(($(date +%s) - T0)) s)"
+	else
+		fail "still stalled 30 s after the card came back: $(status)"
+	fi
 	kill "$RMR_PID"
 	wait "$RMR_PID" 2> /dev/null
 	rm -f "$WORK/card-gone"
 else
 	fail "slow write shim did not build"
 fi
+
+echo "--- front and rear, a card failing only at sync, segments shorter than the sync ---"
+# Five-second segments and a ten-second sync: half the files are never
+# synced by a tick, and a file can close before its sync has failed. A
+# failure is seen all the same, once its file has closed, on both tracks;
+# segments and clips each, with "pause" and "resume" between.
+SHIM="$OUT/slow_write_shim.so"
+if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthread; then
+	ASAN_RT="$(ldd "$OUT/rmr" 2> /dev/null | awk '/libasan|libtsan/{print $3; exit}')"
+	mkdir -p "$WORK/fr"
+	base_conf "$WORK/fr" | sed 's/^segment_seconds = .*/segment_seconds = 5/' > "$WORK/fr.conf"
+	printf 'mode = both\nstreams = main, s1_main:R\nsync_interval_ms = 10000\n\n[log]\nlevel = debug\n' >> "$WORK/fr.conf"
+	LD_PRELOAD="$ASAN_RT $SHIM" SLOW_SYNC_MS=800 SYNC_FAIL_FLAG="$WORK/fr-fail" \
+		start rmr-fr "$OUT/rmr" -c "$WORK/fr.conf" -f -d
+	RMR_PID=$LAST_PID
+	both_stalled="d['stalled'] and all(t['stalled'] for t in d['tracks'])"
+	none_stalled="not d['stalled'] and not any(t['stalled'] for t in d['tracks'])"
+	wait_for 15 "len(d['tracks']) == 2 and all(t['frames'] > 50 for t in d['tracks']) and $none_stalled" ||
+		fail "front-rear rmr not recording: $(status)"
+	touch "$WORK/fr-fail"
+	T0=$(date +%s)
+	if wait_for 25 "d['recording'] and $both_stalled"; then
+		pass "a card failing at sync: both tracks stalled ($(($(date +%s) - T0)) s)"
+	else
+		fail "front and rear not stalled on a card failing at sync: $(status)"
+	fi
+	HOLD=0
+	for _ in $(seq 30); do
+		[ "$(st_get "$both_stalled")" = "True" ] && HOLD=$((HOLD + 1))
+		sleep 0.5
+	done
+	[ $HOLD -eq 30 ] && pass "stays stalled while the card fails, through rotations (15 s)" ||
+		fail "stalled flapped while the card failed: $HOLD of 30 samples"
+	"$OUT/raptorctl" rmr pause > /dev/null 2>&1
+	wait_for 5 "not d['recording'] and $none_stalled" && pass "both after pause, no event: not stalled" ||
+		fail "both after pause: $(status)"
+	ev start
+	wait_for 15 "d['clip'] and all(t['clip'] for t in d['tracks']) and $both_stalled" &&
+		pass "clips on a card failing at sync: both tracks stalled" || fail "clips not stalled: $(status)"
+	ev stop
+	wait_for 5 "not d['clip'] and $none_stalled" && pass "the clip over: not stalled" ||
+		fail "stalled after the clip: $(status)"
+	"$OUT/raptorctl" rmr resume > /dev/null 2>&1
+	wait_for 5 "d['recording'] and $both_stalled" &&
+		pass "resume on a failing card: stalled" || fail "resume: $(status)"
+	rm -f "$WORK/fr-fail"
+	T0=$(date +%s)
+	if wait_for 30 "d['recording'] and $none_stalled"; then
+		pass "the card back: both tracks clear ($(($(date +%s) - T0)) s)"
+	else
+		fail "still stalled 30 s after the card came back: $(status)"
+	fi
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+
+	echo "--- only the rear's files fail: the rear alone is stalled, and not once it is gone ---"
+	LD_PRELOAD="$ASAN_RT $SHIM" SLOW_SYNC_MS=800 SYNC_FAIL_FLAG="$WORK/fr-fail" SYNC_FAIL_MATCH=_R.mp4 \
+		start rmr-rear "$OUT/rmr" -c "$WORK/fr.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 15 "len(d['tracks']) == 2 and all(t['frames'] > 50 for t in d['tracks']) and $none_stalled" ||
+		fail "rear-fail rmr not recording: $(status)"
+	touch "$WORK/fr-fail"
+	wait_for 25 "d['stalled'] and d['tracks'][1]['stalled']" &&
+		[ "$(st_get "d['tracks'][0]['stalled']")" = "False" ] &&
+		pass "the rear's card failing: the rear stalled, the front not" ||
+		fail "rear-only failure: $(status)"
+	kill "$FAKE_PID"
+	wait "$FAKE_PID" 2> /dev/null
+	wait_for 15 "not d['tracks'][1]['active'] and $none_stalled" &&
+		pass "the rear gone: nothing stalled (no frames to write)" || fail "rear gone: $(status)"
+	rm -f "$WORK/fr-fail"
+	fake_start || fail "fake restart"
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+
+	echo "--- sync_interval_ms = 0: only the close syncs ---"
+	mkdir -p "$WORK/nosync"
+	base_conf "$WORK/nosync" | sed 's/^segment_seconds = .*/segment_seconds = 5/' > "$WORK/nosync.conf"
+	printf 'mode = continuous\nstream = 0\nsync_interval_ms = 0\n\n[log]\nlevel = debug\n' >> "$WORK/nosync.conf"
+	LD_PRELOAD="$ASAN_RT $SHIM" SYNC_FAIL_FLAG="$WORK/nosync-fail" start rmr-nosync "$OUT/rmr" -c "$WORK/nosync.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 15 "d['frames'] > 50 and not d['stalled']" || fail "no-sync rmr not recording: $(status)"
+	touch "$WORK/nosync-fail"
+	wait_for 20 "d['recording'] and d['stalled']" && pass "no periodic sync: a failed close fsync stalls" ||
+		fail "no periodic sync, failing close not stalled: $(status)"
+	rm -f "$WORK/nosync-fail"
+	T0=$(date +%s)
+	if wait_for 20 "d['recording'] and not d['stalled']"; then
+		pass "no periodic sync: a later clean close clears it ($(($(date +%s) - T0)) s)"
+	else
+		fail "no periodic sync: still stalled 20 s after the card came back: $(status)"
+	fi
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+
+	echo "--- a full card with no loop limit: recording stops, stalled ---"
+	mkdir -p "$WORK/full"
+	base_conf "$WORK/full" > "$WORK/full.conf"
+	printf 'mode = continuous\nstream = 0\nsync_interval_ms = 2000\n\n[log]\nlevel = debug\n' >> "$WORK/full.conf"
+	LD_PRELOAD="$ASAN_RT $SHIM" WRITE_FAIL_FLAG="$WORK/full-fail" start rmr-full "$OUT/rmr" -c "$WORK/full.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 15 "d['frames'] > 50 and not d['stalled']" || fail "full-card rmr not recording: $(status)"
+	touch "$WORK/full-fail"
+	wait_for 15 "not d['recording'] and d['stalled']" && pass "stopped on a full card: stalled" ||
+		fail "full card: $(status)"
+	rm -f "$WORK/full-fail"
+	"$OUT/raptorctl" rmr resume > /dev/null 2>&1
+	wait_for 15 "d['recording'] and not d['stalled']" && pass "resumed with room: not stalled" ||
+		fail "resumed with room: $(status)"
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+else
+	fail "slow write shim did not build"
+fi
+
+echo "--- no writable storage: standing by, stalled while recording is wanted ---"
+# a path under a regular file: no mkdir can make it, so no root can be
+# writable whoever runs the test
+touch "$WORK/nowhere"
+base_conf "$WORK/nw" | sed "s#$WORK/nw#$WORK/nowhere/sub#g" > "$WORK/nowhere.conf"
+printf 'mode = continuous\nstream = 0\n\n[log]\nlevel = debug\n' >> "$WORK/nowhere.conf"
+start rmr-nowhere "$OUT/rmr" -c "$WORK/nowhere.conf" -f -d
+RMR_PID=$LAST_PID
+if wait_for 10 "d['enabled'] and d['stalled'] and d['tracks'][0]['stalled']"; then
+	pass "no storage: status says stalled"
+else
+	fail "no storage, not stalled: $(status)"
+fi
+"$OUT/raptorctl" rmr pause > /dev/null 2>&1
+wait_for 5 "not d['stalled']" && pass "paused on purpose: not stalled" ||
+	fail "pause reads as stalled: $(status)"
+"$OUT/raptorctl" rmr resume > /dev/null 2>&1
+wait_for 5 "d['recording'] and d['stalled']" && pass "resumed with no storage: stalled again" ||
+	fail "resume with no storage: $(status)"
+kill "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
+# Motion and both: waiting for a trigger wants nothing yet; a trigger
+# with nowhere to write is stalled, and its end is not
+for m in motion both; do
+	base_conf "$WORK/nw" | sed "s#$WORK/nw#$WORK/nowhere/sub#g" > "$WORK/nowhere-$m.conf"
+	printf 'mode = %s\nstream = 0\n\n[log]\nlevel = debug\n' "$m" >> "$WORK/nowhere-$m.conf"
+	start "rmr-nowhere-$m" "$OUT/rmr" -c "$WORK/nowhere-$m.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 10 "d['enabled']" || fail "$m rmr not up: $(status)"
+	[ "$m" = both ] && "$OUT/raptorctl" rmr pause > /dev/null 2>&1
+	sleep 2
+	NOW="$m$([ "$m" = both ] && echo ' after pause')"
+	[ "$(st_get "d['stalled']")" = "False" ] && pass "no storage, $NOW, no event: not stalled" ||
+		fail "no storage, $NOW, no event, stalled: $(status)"
+	ev start
+	wait_for 5 "d['stalled']" && pass "no storage, $NOW, an event: stalled" ||
+		fail "no storage, $NOW, an event, not stalled: $(status)"
+	ev stop
+	wait_for 5 "not d['stalled']" && pass "no storage, $NOW, the event over: not stalled" ||
+		fail "no storage, $NOW, the event over, stalled: $(status)"
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+done
+
+echo "--- segments shorter than the sync interval: a failed open clears all the same ---"
+# A failed open stays reported until a sync queued after it runs clean,
+# whichever file it is for. With five-second segments (rmr's shortest) and
+# a six-second sync no file lives through two ticks.
+mkdir -p "$WORK/short/sub"
+base_conf "$WORK/short/sub" | sed 's/^segment_seconds = .*/segment_seconds = 5/' > "$WORK/short.conf"
+printf 'mode = continuous\nstream = 0\nsync_interval_ms = 6000\n\n[log]\nlevel = debug\n' >> "$WORK/short.conf"
+start rmr-short "$OUT/rmr" -c "$WORK/short.conf" -f -d
+RMR_PID=$LAST_PID
+# frames flowing, so the next rotation (and its failed open) comes in time
+wait_for 15 "d['frames'] > 50 and not d['stalled']" || fail "short-segment rmr not recording: $(status)"
+mv "$WORK/short/sub" "$WORK/short/old"
+touch "$WORK/short/sub"
+wait_for 25 "d['recording'] and d['stalled']" &&
+	pass "a segment that cannot open: stalled" || fail "not stalled on a failed open: $(status)"
+rm -f "$WORK/short/sub"
+mkdir -p "$WORK/short/sub"
+T0=$(date +%s)
+if wait_for 30 "d['recording'] and not d['stalled']"; then
+	pass "stalled clears with five-second segments ($(($(date +%s) - T0)) s)"
+else
+	fail "still stalled 30 s after the storage came back: $(status)"
+fi
+kill "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
 
 echo "--- rear stream info published after rmr attached ---"
 kill "$FAKE_PID" "$RCD_PID" 2> /dev/null

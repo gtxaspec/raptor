@@ -76,8 +76,10 @@ typedef struct {
 	char prev_path[256]; /* the segment closed before this one */
 	bool prev_locked;
 	int64_t segment_start_rt_us;	/* wall clock at open (boundary math) */
+	int64_t segment_start_mono_us;	/* monotonic at open: the catalog line's length */
 	int64_t segment_boundary_rt_us; /* next wall-clock split point */
 	bool segment_idr_requested;	/* one sharpening IDR per boundary */
+	rmr_io_watch_t segment_watch;	/* its segments' opens, syncs and closes */
 	uint32_t segment_stamp;		/* name stamp generation last used */
 	rmr_sign_stream_t sign_seg;
 	int64_t v_ts_base; /* first video timestamp in the segment */
@@ -92,9 +94,11 @@ typedef struct {
 	uint32_t clip_stamp;
 	rmr_sign_stream_t sign_clip;
 	int64_t clip_v_ts_base;
+	int64_t clip_v_ts_last, clip_v_ts_prev; /* the last two video samples */
 	int64_t clip_a_dts;
 	int64_t clip_a_ts_base;
 	int64_t clip_start_us; /* monotonic, when the clip opened */
+	rmr_io_watch_t clip_watch;
 	uint64_t clip_bytes;
 	/* Pre-roll still to write: replayed a step at a time while the writer
 	 * has room beyond what the segments need, never waiting for it */
@@ -173,6 +177,9 @@ struct rmr_state {
 	uint64_t tl_bytes;
 	uint64_t tl_frames_total;
 	int64_t tl_last_err_us; /* rate-limits open/write failure warns */
+	int64_t tl_start_rt_us; /* wall clock when tl_path opened */
+	int64_t tl_start_mono_us; /* monotonic then: the catalog line's length */
+	rmr_io_watch_t tl_watch;  /* the timelapse files' closes, for their catalog lines */
 
 	/* Telematics (main thread only) */
 	rss_ring_t *tele_ring;
@@ -183,6 +190,7 @@ struct rmr_state {
 
 	/* File I/O (writer thread) and crash safety */
 	rmr_io_t *io;
+	struct rmr_catalog *catalog; /* recordings index; NULL when off or unopenable */
 	int sync_interval_ms; /* fdatasync open files this often; 0 = only at close */
 	bool direct_io;	      /* write segments and clips with O_DIRECT */
 	int64_t next_sync_us;
@@ -195,6 +203,16 @@ struct rmr_state {
 	_Atomic bool recording;	     /* continuous recording active */
 	_Atomic bool clip_recording; /* motion clip active */
 	_Atomic bool armed;	     /* recording switched on: config, enable, disable */
+
+	/* For "stalled", kept by the main loop so that "status" does not
+	 * touch the storage: whether each storage was writable when last
+	 * looked at (the segments' every loop; the clips' when a clip is
+	 * to open, and every loop while the segments' is not), and a stop
+	 * on a full card that does not loop (until the next enable,
+	 * disable, pause or resume) */
+	bool storage_ok;
+	bool clip_storage_ok;
+	bool full_stop;
 };
 
 #endif /* RMR_H */
