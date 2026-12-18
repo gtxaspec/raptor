@@ -73,6 +73,7 @@ struct rmr_storage {
 	bool pacing;		   /* set while the thread runs a delayed cleanup */
 	bool refuse_logged;	   /* rootfs auto-create refusal logged once */
 	int64_t last_wait_warn_us; /* rate-limit for the waiting log       */
+	int64_t full_idle_us;	   /* a full card's last enforce, freed nothing */
 };
 
 static const char *pick_mounts = "/proc/mounts";
@@ -189,6 +190,21 @@ int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, 
 					path_out_size);
 }
 
+/* An open that found the card full: enforce the limit, at most every
+ * RMR_FULL_RETRY_US while it frees nothing. A card full of what the
+ * limit keeps (other files, a limit larger than the card) stays full,
+ * and each try would size every day folder on the record loop. */
+#define RMR_FULL_RETRY_US 30000000LL
+static int enforce_when_full(rmr_storage_t *st)
+{
+	int64_t now = rss_timestamp_us();
+	if (st->full_idle_us && now - st->full_idle_us < RMR_FULL_RETRY_US)
+		return 0;
+	int n = rmr_storage_enforce_limit(st);
+	st->full_idle_us = n > 0 ? 0 : now;
+	return n;
+}
+
 int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
 			     char *path_out, int path_out_size)
 {
@@ -205,7 +221,17 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 			  tm.tm_mon + 1, tm.tm_mday);
 	if (st->hour_dirs && dn > 0 && (size_t)dn < sizeof(dir))
 		snprintf(dir + dn, sizeof(dir) - (size_t)dn, "/%02d", tm.tm_hour);
-	rss_mkdir_p(dir);
+	/* A full card fails the new folder before the file: free space for
+	 * it here, as for the file below, or no segment opens, none closes,
+	 * and the cleanup a close requests never comes. */
+	if (rss_mkdir_p(dir) < 0 && errno == ENOSPC) {
+		int r = enforce_when_full(st) > 0 ? rss_mkdir_p(dir) : (errno = ENOSPC, -1);
+		if (r < 0) {
+			/* say why, not the open's ENOENT in a folder never made */
+			RSS_ERROR("failed to open segment: %s: %m", dir);
+			return -1;
+		}
+	}
 
 	/* Filename: HH-MM-SS.mp4, HH-MM-SS_<suffix>.mp4. A name already taken
 	 * (a resume within the same second, whose predecessor may still have
@@ -222,8 +248,12 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 		snprintf(path_out, path_out_size, "%s/%02d-%02d-%02d%s%s%s.mp4", dir, tm.tm_hour,
 			 tm.tm_min, tm.tm_sec, tagged ? "_" : "", tagged ? suffix : "", dup);
 		fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
-		if (fd < 0 && errno == ENOSPC && rmr_storage_enforce_limit(st) > 0)
-			fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (fd < 0 && errno == ENOSPC) {
+			if (enforce_when_full(st) > 0)
+				fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			else
+				errno = ENOSPC; /* not the cleanup's own */
+		}
 		if (fd >= 0 || errno != EEXIST)
 			break;
 	}

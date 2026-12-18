@@ -304,6 +304,161 @@ static bool file_exists(const char *dir, const char *day, const char *name)
 	return access(path, F_OK) == 0;
 }
 
+/* A card that is full until a file is deleted: mkdir() under full_root
+ * fails with ENOSPC while full_file exists (linked with --wrap=mkdir). */
+static char full_root[64];
+static char full_file[512];
+static int full_errno = ENOSPC;
+
+int __real_mkdir(const char *path, mode_t mode);
+int __wrap_mkdir(const char *path, mode_t mode)
+{
+	size_t n = strlen(full_root);
+	if (n && strncmp(path, full_root, n) == 0 && access(full_file, F_OK) == 0 &&
+	    access(path, F_OK) != 0) {
+		errno = full_errno;
+		return -1;
+	}
+	return __real_mkdir(path, mode);
+}
+
+/* The free space a fake full card reports to min_free_mb: 1 MB */
+static int full_statvfs(const char *path, struct statvfs *v)
+{
+	if (statvfs(path, v) != 0)
+		return -1;
+	v->f_frsize = 4096;
+	v->f_bavail = v->f_bfree = 256;
+	return 0;
+}
+
+static void rm_tree(const char *dir); /* below, with the lock tests */
+
+/* A card that arrives full: the new day's folder cannot be made until
+ * retention frees space, and the segment opens once it has. */
+TEST storage_full_card_frees_for_a_new_folder(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL; /* 2026-12-18 */
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	ASSERT(fd >= 0);
+	close(fd);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_EQ(0, access(path, F_OK));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* Only a full card frees space: a folder that fails for another reason
+ * (a read-only card) deletes nothing. */
+TEST storage_read_only_card_deletes_nothing(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	full_errno = EROFS;
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	full_errno = ENOSPC;
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd < 0);
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* A full card that the limit keeps (here under max_storage_mb) frees
+ * nothing, and is not sized again on the next try: a file that puts it
+ * over the limit right after waits for the retry interval. */
+TEST storage_full_card_under_limit_is_not_walked_each_try(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 4};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-58-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	int fd_under = fd, err_under = errno; /* the folder's error, not ENOENT */
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * 1024 * 1024);
+	fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	if (fd_under >= 0)
+		close(fd_under);
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd_under < 0);
+	ASSERT_EQ(ENOSPC, err_under);
+	ASSERT(fd < 0);
+	ASSERT(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* min_free_mb frees a full card too: the card reports 1 MB free against
+ * a 2 MB minimum. */
+TEST storage_full_card_frees_by_min_free(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_set_pick_source(NULL, NULL, full_statvfs, NULL);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 2};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd >= 0);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
 TEST storage_enforce_deletes_pairs_together(void)
 {
 	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
@@ -1225,4 +1380,8 @@ SUITE(storage_suite)
 	RUN_TEST(storage_auto_root_small_not_created);
 	RUN_TEST(storage_auto_root_no_card_no_small_warning);
 	RUN_TEST(storage_enforce_touches_only_our_names);
+	RUN_TEST(storage_full_card_frees_for_a_new_folder);
+	RUN_TEST(storage_read_only_card_deletes_nothing);
+	RUN_TEST(storage_full_card_under_limit_is_not_walked_each_try);
+	RUN_TEST(storage_full_card_frees_by_min_free);
 }
