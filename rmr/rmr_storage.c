@@ -74,6 +74,7 @@ struct rmr_storage {
 	bool refuse_logged;	   /* rootfs auto-create refusal logged once */
 	int64_t last_wait_warn_us; /* rate-limit for the waiting log       */
 	int64_t full_idle_us;	   /* a full card's last enforce, freed nothing */
+	int64_t full_freed_us;	   /* the last full-card enforce that freed */
 };
 
 static const char *pick_mounts = "/proc/mounts";
@@ -195,14 +196,40 @@ int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, 
  * limit keeps (other files, a limit larger than the card) stays full,
  * and each try would size every day folder on the record loop. */
 #define RMR_FULL_RETRY_US 30000000LL
+/* within RMR_FULL_RETRY_US of a free, the bound is this short instead */
+#define RMR_FULL_FLOOR_US 1000000LL
+static int enforce_limit_locked(rmr_storage_t *st);
 static int enforce_when_full(rmr_storage_t *st)
 {
 	int64_t now = rss_timestamp_us();
 	if (st->full_idle_us && now - st->full_idle_us < RMR_FULL_RETRY_US)
 		return 0;
-	int n = rmr_storage_enforce_limit(st);
-	st->full_idle_us = n > 0 ? 0 : now;
+	/* Never wait on a cleanup under way: a paced pass holds clean_lock
+	 * for seconds or minutes and is itself making room. The caller tries
+	 * again later; the open at the next keyframe, a lock from the retry. */
+	if (pthread_mutex_trylock(&st->clean_lock) != 0)
+		return 0;
+	int n = enforce_limit_locked(st);
+	pthread_mutex_unlock(&st->clean_lock);
+	/* Nothing over budget just after a free (another track's write, the
+	 * folder after the file) is that free's work, not a card the limit
+	 * keeps: within RMR_FULL_RETRY_US of a free the next walk waits only
+	 * RMR_FULL_FLOOR_US; a card that stays full for the whole interval
+	 * waits the full time. */
+	if (n > 0) {
+		st->full_idle_us = 0;
+		st->full_freed_us = now;
+	} else if (st->full_freed_us && now - st->full_freed_us < RMR_FULL_RETRY_US) {
+		st->full_idle_us = now - RMR_FULL_RETRY_US + RMR_FULL_FLOOR_US;
+	} else {
+		st->full_idle_us = now;
+	}
 	return n;
+}
+
+int rmr_storage_make_room(rmr_storage_t *st)
+{
+	return st ? enforce_when_full(st) : 0;
 }
 
 int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
@@ -483,6 +510,9 @@ static void storage_take_pick(rmr_storage_t *st)
 	snprintf(st->base_path, sizeof(st->base_path), "%s", st->pending);
 	st->refuse_logged = false;
 	st->root_checked = false;
+	/* a new root is sized afresh, not held back by the old one's bound */
+	st->full_idle_us = 0;
+	st->full_freed_us = 0;
 	st->small_warned = false;
 	st->pending_set = false;
 	pthread_mutex_unlock(&st->clean_lock);
@@ -985,7 +1015,16 @@ static int group_age_cmp(const void *a, const void *b)
 static int64_t unlink_paced(rmr_storage_t *st, const char *path, int *deleted, int64_t *need)
 {
 	struct stat fst;
-	if (stat(path, &fst) != 0 || unlink(path) != 0)
+	if (stat(path, &fst) != 0)
+		return 0;
+	if (st->pacing) {
+		/* A paced pass runs for seconds or minutes: a file opened since
+		 * it read the open files (a lock holds the one it moves) is kept. */
+		held_file_t held[128];
+		if (held_st(held, open_files(held, 128), &fst))
+			return 0;
+	}
+	if (unlink(path) != 0)
 		return 0;
 	(*deleted)++;
 	/* a fragmented segment's truncate holds f2fs locks the writer needs:

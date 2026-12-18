@@ -1497,6 +1497,115 @@ TEST storage_lock_rename_on_full_card_frees_by_limit(void)
 	PASS();
 }
 
+/* A card found full while the background cleanup is in a paced pass (it
+ * holds the cleanup lock, deleting a file each 500 ms): the open does not
+ * wait for that pass, which is already making room. */
+TEST storage_full_card_does_not_wait_on_paced_cleanup(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 8; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	/* full while a file that is no recording exists: the pass never ends it */
+	snprintf(full_file, sizeof(full_file), "%s/other.bin", dir);
+	FILE *f = fopen(full_file, "w");
+	ASSERT(f);
+	fclose(f);
+	rmr_storage_request_cleanup(st);
+	usleep(200000); /* the pass has started and holds the lock */
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	char path[512];
+	int64_t t0 = rss_timestamp_us();
+	int fd = rmr_storage_open_file(st, (int64_t)1797600000 * 1000000LL, NULL, path,
+				       sizeof(path));
+	int64_t took = rss_timestamp_us() - t0;
+	full_root[0] = '\0';
+	if (fd >= 0)
+		close(fd);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT(took < 300000);
+	PASS();
+}
+
+/* Right after a free, an enforce that finds nothing over budget (another
+ * track's failed write) holds the next one back 1 s, not 30 s. */
+TEST storage_make_room_after_a_free_is_not_held_back(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 2};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	make_file_aged(dir, "2026-11-21", "23-50-00.mp4", 2 * 1024 * 1024, 3600);
+	make_file_aged(dir, "2026-11-21", "23-51-00.mp4", 1024 * 1024, 3500);
+	int first = rmr_storage_make_room(st);	/* 3 MB over a 2 MB cap */
+	int second = rmr_storage_make_room(st); /* nothing over now */
+	make_file_aged(dir, "2026-11-21", "23-52-00.mp4", 2 * 1024 * 1024, 3400);
+	int held = rmr_storage_make_room(st); /* over again, within the floor */
+	usleep(1100000);
+	int third = rmr_storage_make_room(st); /* after the floor */
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT(first > 0);
+	ASSERT_EQ(0, second);
+	ASSERT_EQ(0, held);
+	ASSERT(third > 0);
+	PASS();
+}
+
+/* A paced pass reads the open files once, then deletes over seconds: a
+ * file opened after that (a lock holds the one it moves) is kept. */
+TEST storage_paced_cleanup_keeps_a_file_opened_since(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	char third[512];
+	snprintf(third, sizeof(third), "%s/2026-11-21/23-52-00.mp4", dir);
+	rmr_storage_request_cleanup(st);
+	usleep(200000); /* the first file is gone, the pass is pacing */
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-52-00.mp4"));
+	int hold = open(third, O_RDONLY);
+	ASSERT(hold >= 0);
+	/* the pass frees 5 of the 6: wait until one is left */
+	int left = 6;
+	for (int i = 0; i < 100 && left > 1; i++) {
+		usleep(100000);
+		left = 0;
+		for (int k = 0; k < 6; k++) {
+			char name[32];
+			snprintf(name, sizeof(name), "23-5%d-00.mp4", k);
+			left += file_exists(dir, "2026-11-21", name);
+		}
+	}
+	bool kept = access(third, F_OK) == 0;
+	close(hold);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT_EQ(1, left);
+	ASSERT(kept);
+	PASS();
+}
+
 /* The main tree's loop deletion never reaches the locked tree under it */
 TEST storage_enforce_leaves_locked_tree(void)
 {
@@ -1612,6 +1721,9 @@ SUITE(storage_suite)
 	RUN_TEST(storage_lock_on_full_card_under_limit_reports_enospc);
 	RUN_TEST(storage_lock_of_a_gone_file_on_full_card_reports_enoent);
 	RUN_TEST(storage_lock_on_read_only_card_deletes_nothing);
+	RUN_TEST(storage_full_card_does_not_wait_on_paced_cleanup);
+	RUN_TEST(storage_paced_cleanup_keeps_a_file_opened_since);
+	RUN_TEST(storage_make_room_after_a_free_is_not_held_back);
 	RUN_TEST(storage_lock_rename_on_full_card_frees_by_limit);
 	RUN_TEST(storage_enforce_leaves_locked_tree);
 	RUN_TEST(storage_enforce_deletes_pairs_together);

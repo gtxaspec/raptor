@@ -120,6 +120,11 @@ bool rmr_storage_should_rotate_at(rmr_storage_t *st, int64_t start_rt_us, int64_
  * Returns number of files deleted, or -1 on error. */
 int rmr_storage_enforce_limit(rmr_storage_t *st);
 
+/* On a full card: enforce the limit now, unless a cleanup is under way
+ * (never waits for it) or an enforce freed nothing in the last 30 s.
+ * Returns the files deleted. */
+int rmr_storage_make_room(rmr_storage_t *st);
+
 /* Run the cleanup on a background thread (started on first use) */
 void rmr_storage_request_cleanup(rmr_storage_t *st);
 
