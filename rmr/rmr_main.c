@@ -27,6 +27,7 @@
 #include <sys/select.h>
 
 #include "rmr.h"
+#include "rmr_catalog.h"
 
 #define RING_RETRY_US	  200000
 #define RING_IDLE_US	  2000000
@@ -401,6 +402,7 @@ static int start_segment(rmr_track_t *t)
 	if (st->sign_enabled)
 		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	t->segment_start_rt_us = now_rt;
+	t->segment_start_mono_us = t0; /* the line starts before the open */
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
 	t->segment_locked = false;
@@ -434,6 +436,17 @@ static int close_recording(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_str
 	return fin;
 }
 
+/* Storage hooks, ctx the catalog: its lines follow the files on the card */
+static void catalog_deleted(void *ctx, const char *path)
+{
+	rmr_catalog_forget(ctx, path);
+}
+
+static void catalog_moved(void *ctx, const char *from, const char *to)
+{
+	rmr_catalog_moved(ctx, from, to);
+}
+
 static void close_segment_inner(rmr_track_t *t);
 
 static void close_segment(rmr_track_t *t)
@@ -460,7 +473,15 @@ static void close_segment_inner(rmr_track_t *t)
 		snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
 		t->prev_locked = t->segment_locked;
 		t->segment_locked = false;
-		rmr_io_close(st->io, fd);
+		rmr_cat_row_t row = {.kind = RMR_CAT_SEGMENT,
+				     .stream = t->ring_name,
+				     .tag = t->tag,
+				     .path = t->segment_path,
+				     .start_us = t->segment_start_rt_us,
+				     /* a clock step meanwhile changes no length */
+				     .length_us = rss_timestamp_us() - t->segment_start_mono_us,
+				     .size = t->segment_bytes};
+		rmr_catalog_close_file(st->io, fd, &t->segment_watch, st->catalog, &row);
 		RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
 			  t->segment_path, t->frames_written, t->bytes_written);
 	}
@@ -541,7 +562,29 @@ static void close_clip(rmr_track_t *t)
 		t->clip_mux = NULL;
 	}
 	if (t->clip_fd >= 0) {
-		rmr_io_close(st->io, t->clip_fd);
+		/* The line gives the content: from the first sample, the
+		 * pre-roll's, for as long as the file plays (the last sample
+		 * lasts as the one before it, as the muxer has it) */
+		int64_t first = t->clip_v_ts_base, start, length, utc_off;
+		uint8_t utc_st;
+		if (first < 0) { /* no video: from the open to now */
+			length = rss_timestamp_us() - t->clip_start_us;
+			start = rss_wallclock_us() - length;
+		} else {
+			length = 2 * t->clip_v_ts_last - t->clip_v_ts_prev - first;
+			/* the ring's wall clock, as the timecode SEI gives it */
+			start = rss_ring_get_utc(t->ring, &utc_off, &utc_st) == 0
+					? first + utc_off
+					: rss_wallclock_us() - (rss_timestamp_us() - first);
+		}
+		rmr_cat_row_t row = {.kind = RMR_CAT_CLIP,
+				     .stream = t->ring_name,
+				     .tag = t->tag,
+				     .path = t->clip_path,
+				     .start_us = start,
+				     .length_us = length,
+				     .size = t->clip_bytes};
+		rmr_catalog_close_file(st->io, t->clip_fd, &t->clip_watch, st->catalog, &row);
 		RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
 			  t->clip_bytes);
 		t->clip_fd = -1;
@@ -570,7 +613,14 @@ static void close_timelapse(rmr_state_t *st)
 		st->tl_mux = NULL;
 	}
 	if (st->tl_fd >= 0) {
-		rmr_io_close(st->io, st->tl_fd);
+		rmr_cat_row_t row = {.kind = RMR_CAT_TIMELAPSE,
+				     .stream = st->tracks[0].ring_name,
+				     .tag = "",
+				     .path = st->tl_path,
+				     .start_us = st->tl_start_rt_us,
+				     .length_us = rss_timestamp_us() - st->tl_start_mono_us,
+				     .size = st->tl_bytes};
+		rmr_catalog_close_file(st->io, st->tl_fd, &st->tl_watch, st->catalog, &row);
 		RSS_INFO("timelapse file closed: %s (%u frames, %" PRIu64 " bytes)", st->tl_path,
 			 st->tl.frames_in_file, st->tl_bytes);
 		st->tl_fd = -1;
@@ -600,9 +650,13 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &st->tl_watch) < 0)
+		RSS_WARN("timelapse: file not watched, it gets no catalog line");
 
 	st->tl_fd = fd;
 	st->tl_bytes = 0;
+	st->tl_start_rt_us = rss_wallclock_us();
+	st->tl_start_mono_us = rss_timestamp_us();
 
 	/* Fragment-per-sample: without a next sample to derive from, each
 	 * sample's declared duration must be the playback grid step or the
@@ -659,8 +713,13 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 	if (!t->clip_mux)
 		return;
 
-	if (t->clip_v_ts_base < 0)
+	if (t->clip_v_ts_base < 0) {
 		t->clip_v_ts_base = timestamp;
+		t->clip_v_ts_prev = t->clip_v_ts_last = timestamp;
+	} else if (timestamp > t->clip_v_ts_last) {
+		t->clip_v_ts_prev = t->clip_v_ts_last;
+		t->clip_v_ts_last = timestamp;
+	}
 
 	int64_t v_dts = (timestamp - t->clip_v_ts_base) * 90 / 1000;
 	rmr_video_sample_t vs = {
@@ -2101,6 +2160,26 @@ int main(int argc, char **argv)
 		.cleanup_delay_ms = 15000,
 		.hour_dirs = rss_config_get_bool(dctx.cfg, "recording", "hour_dirs", true),
 	};
+	/* The catalog first, so that the storage threads find it there: at
+	 * the root the storage takes, the configured one or the card picked
+	 * now. Best effort: recording goes on without it. */
+	if (rss_config_get_bool(dctx.cfg, "recording", "catalog", true)) {
+		char cat_root[256];
+		if (scfg.base_path[0])
+			snprintf(cat_root, sizeof(cat_root), "%s", scfg.base_path);
+		else
+			rmr_storage_pick_root(cat_root, sizeof(cat_root));
+		st.catalog = rmr_catalog_open(cat_root);
+		for (int i = 0; i < st.track_count; i++) {
+			rmr_catalog_watch(st.catalog, &st.tracks[i].segment_watch);
+			rmr_catalog_watch(st.catalog, &st.tracks[i].clip_watch);
+		}
+		rmr_catalog_watch(st.catalog, &st.tl_watch);
+	}
+	if (st.catalog) {
+		scfg.on_delete = catalog_deleted;
+		scfg.hook_ctx = st.catalog;
+	}
 	st.storage = rmr_storage_create(&scfg);
 	if (!st.storage) {
 		RSS_FATAL("storage init failed");
@@ -2133,6 +2212,10 @@ int main(int argc, char **argv)
 		};
 		if (ccfg.segment_minutes < 1)
 			ccfg.segment_minutes = 1;
+		if (st.catalog) {
+			ccfg.on_delete = catalog_deleted;
+			ccfg.hook_ctx = st.catalog;
+		}
 		st.clip_storage = rmr_storage_create(&ccfg);
 		if (!st.clip_storage)
 			RSS_WARN("clip storage init failed — motion clips disabled");
@@ -2156,6 +2239,11 @@ int main(int argc, char **argv)
 			.hour_dirs = scfg.hour_dirs,
 		};
 		st.lock_after_sec = rss_config_get_int(dctx.cfg, "recording", "lock_after_sec", 0);
+		if (st.catalog) {
+			lcfg.on_delete = catalog_deleted;
+			lcfg.on_move = catalog_moved;
+			lcfg.hook_ctx = st.catalog;
+		}
 		st.lock_storage = rmr_storage_create(&lcfg);
 		if (!st.lock_storage)
 			RSS_WARN("locked storage init failed - locking disabled");
@@ -2173,10 +2261,24 @@ int main(int argc, char **argv)
 			.segment_minutes = 24 * 60,
 			.max_storage_mb = rss_config_get_int(dctx.cfg, "timelapse", "max_mb", 2048),
 		};
+		if (st.catalog) {
+			tcfg.on_delete = catalog_deleted;
+			tcfg.hook_ctx = st.catalog;
+		}
 		st.tl_storage = rmr_storage_create(&tcfg);
 		if (!st.tl_storage)
 			RSS_WARN("timelapse storage init failed — timelapse disabled");
 	}
+
+	/* Where the catalog believes an absolute path: the storages' roots
+	 * when one lies outside its own (a card picked apart) */
+	rmr_catalog_add_root(st.catalog, rmr_storage_path(st.storage));
+	if (st.clip_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.clip_storage));
+	if (st.lock_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.lock_storage));
+	if (st.tl_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.tl_storage));
 
 	/* Start continuous recording for 'continuous' and 'both' modes,
 	 * but never when only the timelapse enabled this daemon. */
@@ -2218,7 +2320,8 @@ cleanup:
 		rss_ring_close(st.tele_ring);
 	if (st.audio_pb)
 		rmr_prebuf_destroy(st.audio_pb);
-	rmr_io_destroy(st.io); /* drains: every queued byte and close runs */
+	rmr_io_destroy(st.io); /* drains: every queued byte, close and catalog row runs */
+	rmr_catalog_close(st.catalog);
 	rss_config_free(dctx.cfg);
 
 	rss_daemon_cleanup("rmr");

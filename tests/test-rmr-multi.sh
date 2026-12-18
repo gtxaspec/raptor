@@ -8,8 +8,9 @@
 # SEI timecodes, GPS records from rtd's NMEA replay and audio. Checks:
 # segment and clip files pair (X.mp4 + X_R.mp4) and verify, no frame is
 # lost on either track, the front keeps recording while the rear camera
-# is gone and the rear resumes when it returns, and a legacy one-stream
-# config keeps its file names and status fields.
+# is gone and the rear resumes when it returns, every closed file has
+# its one catalog line (index/), and a legacy one-stream config keeps its
+# file names and status fields.
 #
 # Requires: asan-out (./build-asan.sh), python3, ffmpeg with libx264.
 
@@ -445,6 +446,19 @@ else
 	fail "no locked segment closed: $(find "$WORK/rec/locked" -name '*.mp4' | tr '\n' ' ')"
 fi
 
+echo "--- timelapse ---"
+"$OUT/raptorctl" rmr timelapse-enable > /dev/null 2>&1
+TLF=0
+for _ in $(seq 50); do
+	"$OUT/raptorctl" rmr timelapse-snap > /dev/null 2>&1
+	TLF=$("$OUT/raptorctl" rmr timelapse-status 2> /dev/null |
+		python3 -c 'import json,sys; print(json.load(sys.stdin).get("frames_total", 0))' 2> /dev/null)
+	[ "${TLF:-0}" -ge 2 ] && break
+	sleep 0.2
+done
+"$OUT/raptorctl" rmr timelapse-disable > /dev/null 2>&1
+[ "${TLF:-0}" -ge 2 ] && pass "a timelapse file of $TLF frames, closed" || fail "timelapse frames: $TLF"
+
 kill "$RMR_PID"
 wait "$RMR_PID" 2> /dev/null
 RC=$?
@@ -455,6 +469,63 @@ for f in $(find "$WORK/rec" -name '*.mp4' -newer "$WORK/.rear-back"); do
 	case "$R" in ok | "no gps records" | "no timecodes") ;; *) BAD="$BAD $(basename "$f"):$R" ;; esac
 done
 [ -z "$BAD" ] && pass "files closed at shutdown verify" || fail "shutdown files:$BAD"
+
+echo "--- catalog ---"
+# Every file rmr closed has one line, with its size: segments and clips
+# on both tracks, the locked files at their locked/ path, the timelapse
+# file. A clip's line gives its content: from its first frame (the
+# pre-roll's timecode) for as long as it plays.
+CAT=$(python3 - "$WORK/rec" << 'PY_EOF'
+import datetime, glob, os, re, sys
+root = sys.argv[1]
+lines = {}
+for idx in glob.glob(os.path.join(root, "index", "*.idx")):
+    for l in open(idx):
+        f = l.rstrip("\n").split(" ")
+        if l.endswith("\n") and len(f) == 7:
+            lines.setdefault(f[6], []).append(f)
+bad, kinds, tags, locked = [], set(), set(), 0
+for dp, _, names in os.walk(root):
+    for n in names:
+        if not n.endswith(".mp4"):
+            continue
+        full = os.path.join(dp, n)
+        rel = os.path.relpath(full, root)
+        got = lines.get(rel, [])
+        if len(got) != 1 or int(got[0][2]) != os.path.getsize(full):
+            bad.append("%s:%s" % (rel, [g[2] for g in got]))
+            continue
+        kinds.add(got[0][3])
+        tags.add(got[0][5])
+        locked += rel.startswith("locked/")
+        tc = full + ".rverify"
+        if got[0][3] != "clip" or not os.path.exists(tc):
+            continue
+        m = re.search(r"timecodes: \d+ frames, (\S+)Z \.\. (\S+)Z", open(tc).read())
+        if not m:
+            continue
+        t = [datetime.datetime.strptime(x, "%Y-%m-%dT%H:%M:%S.%f").replace(
+            tzinfo=datetime.timezone.utc).timestamp() for x in m.groups()]
+        start, length = int(got[0][0]) / 1e6, int(got[0][1]) / 1e6
+        if abs(start - t[0]) > 0.1 or abs(length - (t[1] - t[0])) > 0.2:
+            bad.append("%s: line %.3f+%.3f, file %.3f..%.3f" % (rel, start, length, t[0], t[1]))
+        else:
+            kinds.add("clip-content")
+print("bad=%s kinds=%s tags=%s locked=%d" % (" ".join(bad) or "-", ",".join(sorted(kinds)),
+                                            ",".join(sorted(tags)), locked))
+PY_EOF
+)
+case "$CAT" in
+	"bad=- "*) pass "one line per closed file, with its size ($CAT)" ;;
+	*) fail "catalog lines: $CAT" ;;
+esac
+for want in segment clip timelapse clip-content; do
+	echo "$CAT" | grep -qE "kinds=([a-z-]+,)*$want(,|$| )" && pass "catalog: $want lines" ||
+		fail "catalog: no $want line ($CAT)"
+done
+echo "$CAT" | grep -q "tags=-,R " && pass "catalog: lines of both tracks" || fail "catalog tags: $CAT"
+echo "$CAT" | grep -qE "locked=[1-9]" && pass "catalog: the locked files' locked/ lines" ||
+	fail "catalog: no locked/ line ($CAT)"
 
 echo "--- legacy single stream ---"
 start rmr-legacy "$OUT/rmr" -c "$WORK/legacy.conf" -f -d

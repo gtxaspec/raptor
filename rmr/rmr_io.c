@@ -395,6 +395,8 @@ static void *syncer(void *arg)
 			err_clear(io, fd);
 			pthread_mutex_unlock(&io->lock);
 			close(fd);
+			if (w && w->closed)
+				w->closed(w, num, !failed && !close_failed);
 		}
 
 		pthread_mutex_lock(&io->lock);
@@ -677,17 +679,19 @@ void rmr_io_sync(rmr_io_t *io, int fd)
 	pthread_mutex_unlock(&io->lock);
 }
 
-void rmr_io_close(rmr_io_t *io, int fd)
+uint32_t rmr_io_close(rmr_io_t *io, int fd)
 {
 	if (fd < 0)
-		return;
+		return 0;
 	pthread_mutex_lock(&io->lock);
 	int i = watch_slot(io, fd);
 	rmr_io_watch_t *w = i >= 0 ? io->watch[i].w : NULL;
 	if (i >= 0)
 		io->watch[i].fd = -1;
-	enqueue(io, fd, OP_CLOSE, NULL, 0, 0, w, w ? ++w->queued : 0);
+	uint32_t num = w ? ++w->queued : 0;
+	enqueue(io, fd, OP_CLOSE, NULL, 0, 0, w, num);
 	pthread_mutex_unlock(&io->lock);
+	return num;
 }
 
 int rmr_io_watch(rmr_io_t *io, int fd, rmr_io_watch_t *w)

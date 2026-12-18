@@ -27,12 +27,19 @@ typedef struct rmr_io rmr_io_t;
  * zeroed before first use; the io threads fill in the outcomes. Syncs
  * and closes are numbered in the order queued; a sync that coalesces
  * into one not yet started takes that one's outcome. */
-typedef struct {
+typedef struct rmr_io_watch rmr_io_watch_t;
+struct rmr_io_watch {
 	uint32_t queued;	 /* syncs and closes queued so far (caller's thread) */
 	uint32_t need;		 /* rmr_io_watch_fail: the first number that can clear it */
 	_Atomic uint32_t failed; /* number of the last one that failed, or found its file failed */
 	_Atomic uint32_t clean;	 /* number of the last one that ran clean */
-} rmr_io_watch_t;
+	/* Optional, set before the first file reports here: told of each
+	 * close as it is noted, on the sync thread, after close(2). ok is
+	 * true when every write queued for the file reached it and the
+	 * close's fsync held. rmr_io_drain waits for it to return. */
+	void (*closed)(rmr_io_watch_t *w, uint32_t num, bool ok);
+	void *ctx; /* the owner's, for closed */
+};
 
 /* buffer_bytes: the most data in flight before writers block */
 rmr_io_t *rmr_io_create(uint32_t buffer_bytes);
@@ -54,9 +61,10 @@ int rmr_io_pwrite(rmr_io_t *io, int fd, const void *buf, uint32_t len, uint64_t 
 void rmr_io_set_direct(rmr_io_t *io, int fd);
 int rmr_io_direct_files(rmr_io_t *io);
 
-/* Queue fdatasync(fd) / fsync(fd) + close(fd). */
+/* Queue fdatasync(fd) / fsync(fd) + close(fd). rmr_io_close returns the
+ * number the close has on fd's watch, or 0 when fd reports to none. */
 void rmr_io_sync(rmr_io_t *io, int fd);
-void rmr_io_close(rmr_io_t *io, int fd);
+uint32_t rmr_io_close(rmr_io_t *io, int fd);
 
 /* The syncs and closes of fd (just opened) report to w from here on, the
  * close included; a sync refused because fd has failed counts as failed.

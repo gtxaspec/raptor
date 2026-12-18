@@ -76,6 +76,7 @@ typedef struct {
 	char prev_path[256]; /* the segment closed before this one */
 	bool prev_locked;
 	int64_t segment_start_rt_us;	/* wall clock at open (boundary math) */
+	int64_t segment_start_mono_us;	/* monotonic at open: the catalog line's length */
 	int64_t segment_boundary_rt_us; /* next wall-clock split point */
 	bool segment_idr_requested;	/* one sharpening IDR per boundary */
 	rmr_io_watch_t segment_watch;	/* its segments' opens, syncs and closes */
@@ -93,6 +94,7 @@ typedef struct {
 	uint32_t clip_stamp;
 	rmr_sign_stream_t sign_clip;
 	int64_t clip_v_ts_base;
+	int64_t clip_v_ts_last, clip_v_ts_prev; /* the last two video samples */
 	int64_t clip_a_dts;
 	int64_t clip_a_ts_base;
 	int64_t clip_start_us; /* monotonic, when the clip opened */
@@ -175,6 +177,9 @@ struct rmr_state {
 	uint64_t tl_bytes;
 	uint64_t tl_frames_total;
 	int64_t tl_last_err_us; /* rate-limits open/write failure warns */
+	int64_t tl_start_rt_us; /* wall clock when tl_path opened */
+	int64_t tl_start_mono_us; /* monotonic then: the catalog line's length */
+	rmr_io_watch_t tl_watch;  /* the timelapse files' closes, for their catalog lines */
 
 	/* Telematics (main thread only) */
 	rss_ring_t *tele_ring;
@@ -185,6 +190,7 @@ struct rmr_state {
 
 	/* File I/O (writer thread) and crash safety */
 	rmr_io_t *io;
+	struct rmr_catalog *catalog; /* recordings index; NULL when off or unopenable */
 	int sync_interval_ms; /* fdatasync open files this often; 0 = only at close */
 	bool direct_io;	      /* write segments and clips with O_DIRECT */
 	int64_t next_sync_us;
