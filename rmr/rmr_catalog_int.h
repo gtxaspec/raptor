@@ -15,11 +15,12 @@
 #include <stdio.h>
 #include <sys/types.h>
 
-#define CAT_PATH   512	/* a path or a day file name */
-#define CAT_LINE   1024 /* a whole line, path included */
-#define CAT_KEY	   16	/* "YYYY-MM-DD", "undated" */
-#define CAT_RECENT 32	/* lines rmr wrote last, for a lock to find */
-#define CAT_ROOTS  4	/* storage roots besides the catalog's own */
+#define CAT_PATH       512   /* a path or a day file name */
+#define CAT_LINE       1024  /* a whole line, path included */
+#define CAT_KEY	       16    /* "YYYY-MM-DD", "undated" */
+#define CAT_RECENT     32    /* lines rmr wrote last, for a lock to find */
+#define CAT_DAY_EVENTS 20000 /* event lines a day keeps */
+#define CAT_ROOTS      4     /* storage roots besides the catalog's own */
 
 /* A parsed line; strings are copies */
 typedef struct {
@@ -97,6 +98,12 @@ struct rmr_catalog {
 	 * taken before lock, never while it is held. */
 	pthread_mutex_t append;
 	bool warned; /* append: a failure is logged until the next success */
+	/* append: the events rmr wrote to each day since it started */
+	struct cat_ev_day {
+		char key[CAT_KEY];
+		int n;
+	} *ev_days;
+	int nev_days, ev_days_cap;
 	cat_hold_t *holds;
 
 	/* The lines rmr wrote last, for a lock that moves one */
@@ -164,6 +171,8 @@ void cat_day_key(const char *rel, char *out, size_t cap);
 void cat_day_name(const char *key, char *out, size_t cap);
 const char *cat_kind_name(rmr_cat_kind_t k);
 bool cat_parse_line(const char *line, rmr_cat_line_t *p);
+/* A whole event line ("start_us length_us sound stream value"), or false */
+bool cat_is_event_line(const char *line);
 /* The next complete line of f that fits out; torn, overlong and NUL-holding
  * ones are passed over and counted in *bad (may be NULL). */
 bool cat_next_line(FILE *f, char *out, size_t cap, int *bad);

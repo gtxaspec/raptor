@@ -12,6 +12,13 @@
  * path (rmr's day folders), or "undated". CATALOG.md has the reader's
  * rules.
  *
+ * An event (a mark with no file of its own) is a line of five fields:
+ *
+ *   start_us length_us sound stream value
+ *
+ * in the day file of its start's local day. Its third field is not a
+ * number, so a reader of file lines skips it.
+ *
  * The recorder only appends. A delete writes nothing (a reader passes
  * over a line whose file is gone) and a lock appends the line again with
  * the new path. Only the jobs (rmr_reindex.c) rewrite a day file, put
@@ -45,6 +52,7 @@
 #include <unistd.h>
 
 static const char *const kind_names[] = {"segment", "clip", "timelapse"};
+static const char *const ev_names[] = {"sound"};
 
 /* c->append held */
 static void fail_log(rmr_catalog_t *c, const char *what, int err)
@@ -308,6 +316,36 @@ bool cat_parse_line(const char *line, rmr_cat_line_t *p)
 	return true;
 }
 
+static bool take_int(const char **s, long long min, long long max, long long *out)
+{
+	char f[24];
+	if (!take_field(s, f, sizeof(f)))
+		return false;
+	const char *d = f[0] == '-' ? f + 1 : f;
+	if (!isdigit((unsigned char)*d))
+		return false;
+	char *end;
+	errno = 0;
+	*out = strtoll(f, &end, 10);
+	return !*end && errno != ERANGE && *out >= min && *out <= max;
+}
+
+bool cat_is_event_line(const char *line)
+{
+	unsigned long long start, length;
+	long long value;
+	char kind[16], stream[64];
+	const char *s = line;
+	if (!take_number(&s, INT64_MAX, &start) || !take_number(&s, INT64_MAX, &length) ||
+	    !take_field(&s, kind, sizeof(kind)) || !take_field(&s, stream, sizeof(stream)) ||
+	    !take_int(&s, -120, 0, &value) || s[strspn(s, " ")])
+		return false;
+	for (size_t i = 0; i < sizeof(ev_names) / sizeof(ev_names[0]); i++)
+		if (!strcmp(kind, ev_names[i]))
+			return true;
+	return false;
+}
+
 /* A line with no newline is torn and is not returned */
 bool cat_next_line(FILE *f, char *out, size_t cap, int *bad)
 {
@@ -536,14 +574,16 @@ static void ev_removed(rmr_catalog_t *c, const char *rel)
 		strs_add(&c->ev.removed, rel);
 }
 
-/* line has no newline */
+/* line has no newline; rel is NULL for an event */
 static void ev_written(rmr_catalog_t *c, const char *key, const char *rel, const char *line)
 {
 	if (strcmp(key, c->ev.key))
 		return;
-	strs_take(&c->ev.removed, rel);
-	strs_take(&c->ev.lost, rel);
-	ev_unwrite(c, rel);
+	if (rel) {
+		strs_take(&c->ev.removed, rel);
+		strs_take(&c->ev.lost, rel);
+		ev_unwrite(c, rel);
+	}
 	if (c->ev.nwritten == c->ev.written_cap) {
 		int cap = c->ev.written_cap ? c->ev.written_cap * 2 : 16;
 		cat_note_t *v = realloc(c->ev.written, (size_t)cap * sizeof(*v));
@@ -763,6 +803,7 @@ void rmr_catalog_close(rmr_catalog_t *c)
 	free(c->days);
 	strs_free(&c->gone);
 	strs_free(&c->check);
+	free(c->ev_days);
 	for (int i = 0; i < CAT_RECENT; i++)
 		free(c->recent[i]);
 	cat_ev_clear_locked(c);
@@ -795,6 +836,67 @@ int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row)
 		return -1;
 	pthread_mutex_lock(&c->append);
 	int ret = write_file_line(c, key, line, l);
+	pthread_mutex_unlock(&c->append);
+	return ret;
+}
+
+static void utc_day(int64_t us, char out[16]);
+
+int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev)
+{
+	/* the stream as a reader takes it: under 64 bytes, no space */
+	if (!c || !ev || (unsigned)ev->kind >= sizeof(ev_names) / sizeof(ev_names[0]) ||
+	    !token_ok(ev->stream) || strlen(ev->stream) >= 64 || ev->start_us < 0 ||
+	    ev->length_us < 0 || ev->value < -120 || ev->value > 0 || ev->utc_off_s < -86400 ||
+	    ev->utc_off_s > 86400 || ev->start_us > INT64_MAX - 86400 * 1000000LL)
+		return -1;
+	/* the local day, as rmr names its day folders, at the offset the
+	 * caller took as rmr names its files */
+	char key[CAT_KEY], line[CAT_LINE];
+	utc_day(ev->start_us + (int64_t)ev->utc_off_s * 1000000, key);
+	int l = snprintf(line, sizeof(line), "%lld %lld %s %s %d\n", (long long)ev->start_us,
+			 (long long)ev->length_us, ev_names[ev->kind], ev->stream, ev->value);
+	if (l <= 0 || (size_t)l >= sizeof(line))
+		return -1;
+	pthread_mutex_lock(&c->append);
+	/* A day keeps CAT_DAY_EVENTS events: past that, rmr writes no more
+	 * to it in this run, and says so once. Counted per day, whichever
+	 * day the one before went to. */
+	struct cat_ev_day *d = NULL;
+	for (int i = 0; i < c->nev_days && !d; i++)
+		if (!strcmp(c->ev_days[i].key, key))
+			d = &c->ev_days[i];
+	if (!d && c->nev_days == c->ev_days_cap) {
+		int cap = c->ev_days_cap ? c->ev_days_cap * 2 : 4;
+		struct cat_ev_day *v = realloc(c->ev_days, (size_t)cap * sizeof(*v));
+		if (v) {
+			c->ev_days = v;
+			c->ev_days_cap = cap;
+		}
+	}
+	if (!d && c->nev_days < c->ev_days_cap) {
+		d = &c->ev_days[c->nev_days++];
+		snprintf(d->key, sizeof(d->key), "%s", key);
+		d->n = 0;
+	}
+	if (!d || d->n >= CAT_DAY_EVENTS) {
+		if (d && d->n == CAT_DAY_EVENTS) {
+			RSS_WARN("catalog: %s: %d events, no more are written to the day", key,
+				 CAT_DAY_EVENTS);
+			d->n++; /* said once */
+		}
+		pthread_mutex_unlock(&c->append);
+		return -1;
+	}
+	int ret = append_line(c, key, line, l);
+	if (ret == 0) {
+		d->n++;
+		/* a job on this day carries it into the new file */
+		line[l - 1] = '\0';
+		pthread_mutex_lock(&c->lock);
+		ev_written(c, key, NULL, line);
+		pthread_mutex_unlock(&c->lock);
+	}
 	pthread_mutex_unlock(&c->append);
 	return ret;
 }

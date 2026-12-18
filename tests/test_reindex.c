@@ -496,6 +496,114 @@ TEST rebuild_repairs_a_damaged_catalog(void)
 	PASS();
 }
 
+/* Event lines: a rebuild keeps them once each, and drops a day's events
+ * when no recording is left in it */
+TEST rebuild_keeps_event_lines(void)
+{
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	char l[512], want[2048] = "";
+	const char *ev = "1797120005000000 2000000 sound main -30\n";
+	append("index/2026-12-13.idx", line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	append("index/2026-12-13.idx", ev);
+	append("index/2026-12-13.idx", ev);				     /* twice */
+	append("index/2026-12-13.idx", "1797120006000000 1 sound main 5\n"); /* peak out of range */
+	append("index/2026-12-13.idx", "1797120006000000 1 bark main -5\n"); /* no such event */
+	/* a day with events and no recording left */
+	append("index/2026-12-12.idx", "1797033600000000 2000000 sound main -30\n");
+
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	strcat(want, line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	strcat(want, ev);
+	ASSERT_STR_EQ(want, slurp("index/2026-12-13.idx"));
+	ASSERT_EQ(-1, size_of("index/2026-12-12.idx"));
+
+	/* again: nothing to change */
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, s.last.days);
+	ASSERT_EQ(0, s.last.added + s.last.fixed + s.last.removed);
+	ASSERT_STR_EQ(want, slurp("index/2026-12-13.idx"));
+
+	/* an index of a day with a file to add keeps the events */
+	record("2026-12-13/00-01-00.mp4", T0 + 60 * SEC, 20, 10, true);
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(1, lines_of("index/2026-12-13.idx", "sound main -30"));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* Lines of a file of any size (slurp keeps 32 KB), all of them, or
+ * those that end in " path" */
+static int big_lines(const char *rel, const char *path)
+{
+	FILE *f = fopen(at(rel), "rb");
+	char l[1100];
+	int n = 0;
+	size_t pn = path ? strlen(path) : 0;
+	while (f && fgets(l, sizeof(l), f)) {
+		size_t ln = strlen(l);
+		if (ln && l[ln - 1] == '\n')
+			l[--ln] = '\0';
+		n += !path || (ln > pn && l[ln - pn - 1] == ' ' && !strcmp(l + ln - pn, path));
+	}
+	if (f)
+		fclose(f);
+	return n;
+}
+
+/* A day with more events than it keeps: rmr stops writing them, and a
+ * job keeps the day's files whatever the events */
+TEST too_many_events_never_fail_a_day(void)
+{
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	record("2026-12-13/00-01-00.mp4", T0 + 60 * SEC, 20, 10, true); /* no line */
+	char l[512];
+	append("index/2026-12-13.idx", line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_event_t ev = {RMR_CAT_EV_SOUND, "main", T0, SEC, -20};
+	for (int i = 0; i < 20000; i++) {
+		ev.start_us = T0 + i;
+		ASSERT_EQ(0, rmr_catalog_write_event(c, &ev));
+	}
+	ev.start_us = T0 + 20000;
+	ASSERT(rmr_catalog_write_event(c, &ev) < 0); /* the 20,001st */
+	ASSERT(rmr_catalog_write_event(c, &ev) < 0);
+	/* counted per day: another day takes events, and coming back to
+	 * this one does not start its count again */
+	ev.start_us = T0 + 86400 * SEC;
+	ASSERT_EQ(0, rmr_catalog_write_event(c, &ev));
+	ev.start_us = T0 + 20000;
+	ASSERT(rmr_catalog_write_event(c, &ev) < 0);
+	sh("rm -f '%s/index/2026-12-14.idx'", root);
+	/* one more, as another run of rmr would add it */
+	append("index/2026-12-13.idx", "1797120000020001 1000000 sound main -20\n");
+	ASSERT_EQ(20002, big_lines("index/2026-12-13.idx", NULL));
+
+	rmr_cat_status_t s = scanned(c);
+	ASSERT(s.scanned && !s.scan_failed);
+	ASSERT_EQ(1, s.unindexed_files);
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(1, s.last.removed); /* the event past the limit */
+	ASSERT_EQ(0, s.last.errors);
+	ASSERT_EQ(20002, big_lines("index/2026-12-13.idx", NULL));
+	ASSERT_EQ(1, big_lines("index/2026-12-13.idx", "2026-12-13/00-01-00.mp4"));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(0, s.last.removed);
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
 TEST unplayable_files_are_skipped_and_remembered(void)
 {
 	root_new();
@@ -1781,6 +1889,8 @@ SUITE(reindex_suite)
 	RUN_TEST(index_adds_the_missing_lines);
 	RUN_TEST(index_without_capture_times_reads_the_name);
 	RUN_TEST(rebuild_repairs_a_damaged_catalog);
+	RUN_TEST(rebuild_keeps_event_lines);
+	RUN_TEST(too_many_events_never_fail_a_day);
 	RUN_TEST(unplayable_files_are_skipped_and_remembered);
 	RUN_TEST(open_files_are_left_alone);
 	RUN_TEST(lock_of_a_file_not_yet_written);

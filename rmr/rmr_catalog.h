@@ -36,6 +36,21 @@ typedef struct {
 	uint64_t size;	   /* bytes in the file */
 } rmr_cat_row_t;
 
+/* Something that happened on a stream, with no file of its own: a mark
+ * for a timeline. One kind so far. */
+typedef enum {
+	RMR_CAT_EV_SOUND, /* the audio held above the threshold; value is its peak, dBFS */
+} rmr_cat_ev_kind_t;
+
+typedef struct {
+	rmr_cat_ev_kind_t kind;
+	const char *stream; /* the track's ring name; no spaces */
+	int64_t start_us;   /* wall clock (UTC) */
+	int64_t length_us;
+	int value;     /* sound: the peak, -120..0 dBFS */
+	int utc_off_s; /* the zone's offset at start_us, seconds east of UTC */
+} rmr_cat_event_t;
+
 /* Search: a row matches when its start is in [from_us, to_us) and the
  * optional fields match. NULL stream or tag, or kind < 0, matches any. */
 typedef struct {
@@ -64,6 +79,21 @@ void rmr_catalog_add_root(rmr_catalog_t *c, const char *root);
  * frame path. 0, or -1 (logged once per outage; the next success re-arms
  * the log). */
 int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row);
+
+/* Append an event's line to the day file of its start, the local day at
+ * utc_off_s, as rmr's day folders. Its lines go with the day's last
+ * recording. The caller takes the offset as rmr names its files, with
+ * rmr_tz_offset() on the thread that calls it there (rmr's main loop);
+ * that goes through time_t, so where it is 32 bits an event after 2038
+ * near midnight can go to the day before or after. Like
+ * rmr_catalog_write it appends to the card before it returns, under the
+ * lock that orders the appends, on the caller's thread: call it from a
+ * thread of its own, never on the frame path.
+ * 0, or -1: a bad event (a stream of 64 bytes or more among them), the
+ * day's 20000 events since rmr started already written (logged once), or
+ * a failed write (logged as a line write is). An offset beyond a day is
+ * refused, and a start the offset would carry past INT64_MAX. */
+int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev);
 
 /* Rows matching q, in day order (file order within a day). Lines that
  * are torn or malformed are skipped, and so are lines whose path is not

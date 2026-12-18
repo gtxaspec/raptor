@@ -60,6 +60,69 @@ Example, two lines of one day file:
     1797120000000000 300000000 4194304 segment main - 2026-12-13/00-00-00.mp4
     1797120028000000 7000000 393216 clip sub S clips/2026-12-13/00-00-30_S.mp4
 
+## An event line
+
+Something that happened on a stream with no file of its own, a mark for a
+timeline, is a line of five fields in the same day files:
+
+    start_us length_us event stream value
+
+- `start_us`, `length_us`: as in a file's line. `length_us` is how long
+  the event lasted.
+- `event`: `sound`, the audio held above the threshold. No other event
+  is written yet.
+- `stream`: the track's ring name, under 64 bytes.
+- `value`: for `sound`, the peak level in whole dBFS, `-120` to `0`.
+- The day file is the local day of `start_us`, the day rmr's day folders
+  use, at the zone offset its writer takes as rmr names its files.
+- An event line is appended as a file's line is (see "How lines are
+  written and kept"), on its writer's thread before it returns: a writer
+  of events calls it on a thread of its own, never on the frame path.
+
+The third field is a word, so a reader of file lines (rule 2, and the
+`NF == 7` of the awk search) passes over it. Example, between two file
+lines:
+
+    1797120000000000 60000000 4194304 segment main - 2026-12-13/00-00-00.mp4
+    1797120020000000 3000000 sound main -18
+    1797120060000000 60000000 4194304 segment main - 2026-12-13/00-01-00.mp4
+
+Events have no retention of their own, and rmr leaves them where they are
+when it deletes or locks a recording. A job that writes a day file (see
+"Jobs") keeps them while it keeps a file line in that day, or while rmr has
+a file of the day open or not yet written; otherwise it drops them. A day
+whose recordings are all gone, or have no line and cannot be read, loses
+its events at the next rebuild, or at the next index that rewrites the
+day (an index rewrites a day with a file that has no line, and removes a
+day file that names no file left).
+
+A day keeps at most 20000 events. rmr counts the events it writes to
+each day file since it started, whichever days the others went to, and
+writes no more than 20000 to one (it logs that once): it does not count
+what the file already held, so after a restart a day can pass 20000. A
+job that finds more keeps the first 20000 and drops the rest, counted in
+`removed`. Events never make a day fail: its files are indexed whatever
+its events.
+
+A reader of events:
+
+1. Reads only complete lines (rule 1).
+2. Takes a line of exactly five fields whose `start_us` and `length_us`
+   are non-negative integers, whose `event` is a name it knows, and whose
+   `value` is an integer in that event's range. It skips any other.
+3. Reads the day files of a window as rule 4 says.
+
+With BusyBox awk, the sound events of a day:
+
+    awk 'NF == 5 && $3 == "sound" && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+      $5 ~ /^-?[0-9]+$/ && $5 >= -120 && $5 <= 0 { print $1, $2, $4, $5 }' \
+      /mnt/mmcblk0p1/raptor/index/2026-12-13.idx
+
+awk reads a last line with no newline as a line, so this does not apply
+rule 1, and a line torn inside `value` (`-1` of `-18`) passes its checks.
+A script that must not take one checks the last byte first:
+`[ -z "$(tail -c 1 FILE)" ]` is true when the last line is whole.
+
 ## How lines are written and kept
 
 rmr only appends to a day file. The index and rebuild jobs are the only
@@ -278,6 +341,9 @@ I/O. The job's reads and writes do share the card with the recording.
   exists and lies under one of rmr's storage roots (rule 3). Those files
   are not listed, so none is added for them.
 - `undated.idx` is not touched.
+- A day file a job writes keeps each event line once, as it is, in start
+  order with the file lines. A malformed event line is dropped, and so are
+  the day's events as "An event line" says.
 
 A job opens the root's folder when it starts and does all its reads and
 writes under that folder, so a card put in the slot while it runs is never

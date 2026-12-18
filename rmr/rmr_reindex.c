@@ -78,6 +78,7 @@ typedef struct {
 	jfile_t *f;
 	int n, cap;
 	strs_t others; /* lines for files outside the listing that exist */
+	strs_t events; /* event lines, once each */
 	int raw;       /* lines the day file had, the bad ones too */
 } jday_t;
 
@@ -229,6 +230,7 @@ static void day_free(jday_t *d)
 	}
 	free(d->f);
 	strs_free(&d->others);
+	strs_free(&d->events);
 	memset(d, 0, sizeof(*d));
 }
 
@@ -366,9 +368,9 @@ static int other_cmp(const void *a, const void *b)
 	return r ? r : (x->i > y->i) - (x->i < y->i);
 }
 
-/* Of two lines with the same path, the later one: sorted by path, not
- * one scan of the list per line. The order stays. */
-static int others_dedup(strs_t *o)
+/* Of two lines with the same path (by_path), or the same line, the later
+ * one: sorted, not one scan of the list per line. The order stays. */
+static int lines_dedup(strs_t *o, bool by_path)
 {
 	if (o->n < 2)
 		return 0;
@@ -377,7 +379,7 @@ static int others_dedup(strs_t *o)
 		return -1;
 	for (int i = 0; i < o->n; i++) {
 		/* the path is the last field */
-		const char *sp = strrchr(o->v[i], ' ');
+		const char *sp = by_path ? strrchr(o->v[i], ' ') : NULL;
 		v[i] = (other_t){sp ? sp + 1 : o->v[i], i};
 	}
 	qsort(v, (size_t)o->n, sizeof(*v), other_cmp);
@@ -395,8 +397,8 @@ static int others_dedup(strs_t *o)
 	return 0;
 }
 
-/* The day file's lines: each file's, and the others worth keeping. A
- * day file that is not a regular file is read as none: the
+/* The day file's lines: each file's, the others worth keeping, and the
+ * events. A day file that is not a regular file is read as none: the
  * rewrite puts a file in its place. */
 static int read_day_file(job_t *j, jday_t *d)
 {
@@ -412,11 +414,27 @@ static int read_day_file(job_t *j, jday_t *d)
 	if (!in)
 		return err == ENOENT || err == ELOOP || err == EINVAL ? 0 : -1;
 	int bad = 0, ret = 0;
+	bool ev_full = false;
 	while (!ret && !aborted(c) && cat_next_line(in, line, sizeof(line), &bad)) {
 		rmr_cat_line_t p;
 		d->raw++;
-		if (!cat_parse_line(line, &p))
+		if (!cat_parse_line(line, &p)) {
+			/* an event is kept as it is, once. Past the day's limit
+			 * it is dropped (counted in removed): events never keep
+			 * a day from its files. */
+			if (!cat_is_event_line(line) || ev_full)
+				continue;
+			if (d->events.n >= CAT_DAY_EVENTS) {
+				if (lines_dedup(&d->events, false) != 0) {
+					ret = -1;
+					continue;
+				}
+				ev_full = d->events.n >= CAT_DAY_EVENTS;
+			}
+			if (!ev_full && strs_add(&d->events, line) != 0)
+				ret = -1;
 			continue;
+		}
 		jfile_t *f = find_file(d, p.path);
 		if (f) {
 			char *dup = strdup(line);
@@ -436,12 +454,12 @@ static int read_day_file(job_t *j, jday_t *d)
 		if (fstatat(j->rootfd, p.path, &st, 0) != 0 &&
 		    (errno == ENOENT || errno == ENOTDIR))
 			continue;
-		if (d->others.n >= DAY_FILES_MAX && others_dedup(&d->others) != 0)
+		if (d->others.n >= DAY_FILES_MAX && lines_dedup(&d->others, true) != 0)
 			ret = -1;
 		if (!ret && (d->others.n >= DAY_FILES_MAX || strs_add(&d->others, line) != 0))
 			ret = -1;
 	}
-	if (!ret && others_dedup(&d->others) != 0)
+	if (!ret && (lines_dedup(&d->others, true) != 0 || lines_dedup(&d->events, false) != 0))
 		ret = -1;
 	d->raw += bad;
 	if (ferror(in))
@@ -708,7 +726,7 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 {
 	rmr_catalog_t *c = j->c;
 	memset(out, 0, sizeof(*out));
-	int max = d->n + d->others.n + s->written.n;
+	int max = d->n + d->others.n + d->events.n + s->written.n;
 	out_t *v = max ? calloc((size_t)max, sizeof(*v)) : NULL;
 	strs_t written = {0}; /* paths */
 	int n = 0, kept = 0, ret = -1;
@@ -778,9 +796,31 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 		kept++;
 	}
 	for (int i = 0; i < s->written.n; i++) {
+		if (cat_is_event_line(s->written.v[i]))
+			continue;
 		if (!(v[n].line = strdup(s->written.v[i])))
 			goto done;
 		n++;
+	}
+	/* Events, read and written since: kept while the day keeps a file
+	 * line, or rmr has a file of the day open or closing */
+	if (n || s->held.n) {
+		for (int i = 0; i < d->events.n; i++) {
+			if (in_list(&s->written, d->events.v[i]))
+				continue;
+			if (!(v[n].line = strdup(d->events.v[i])))
+				goto done;
+			n++;
+			kept++;
+		}
+		for (int i = 0; i < s->written.n; i++) {
+			if (!cat_is_event_line(s->written.v[i]))
+				continue;
+			kept += in_list(&d->events, s->written.v[i]);
+			if (!(v[n].line = strdup(s->written.v[i])))
+				goto done;
+			n++;
+		}
 	}
 	out->removed = d->raw > kept ? d->raw - kept : 0;
 

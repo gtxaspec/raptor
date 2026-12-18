@@ -485,6 +485,102 @@ TEST catalog_bad_input_refused(void)
 	PASS();
 }
 
+/* An event line: its day is the local day of its start, and a reader of
+ * file lines passes over it. A delete or a lock leaves it (a job drops
+ * the events of a day with no recording left). */
+TEST catalog_event_lines(void)
+{
+	root_new();
+	setenv("TZ", "UTC0", 1);
+	tzset();
+	rmr_catalog_t *c = rmr_catalog_open(root);
+	ASSERT(c != NULL);
+	char a[320], b[320], idx[320], got[2048];
+	abs_path("2026-12-13/00-00-00.mp4", a, sizeof(a));
+	abs_path("2026-12-13/00-01-00.mp4", b, sizeof(b));
+	make_file("2026-12-13/00-00-00.mp4", 10);
+	make_file("2026-12-13/00-01-00.mp4", 10);
+	rmr_cat_row_t r1 = {RMR_CAT_SEGMENT, "main", "", a, T0, MIN, 10};
+	rmr_cat_row_t r2 = {RMR_CAT_SEGMENT, "main", "", b, T0 + MIN, MIN, 10};
+	ASSERT_EQ(0, rmr_catalog_write(c, &r1));
+	rmr_cat_event_t ev = {RMR_CAT_EV_SOUND, "main", T0 + 20 * 1000000LL, 3000000, -18};
+	ASSERT_EQ(0, rmr_catalog_write_event(c, &ev));
+	ASSERT_EQ(0, rmr_catalog_write(c, &r2));
+	index_file("2026-12-13", idx, sizeof(idx));
+	ASSERT_STR_EQ("1797120000000000 60000000 10 segment main - 2026-12-13/00-00-00.mp4\n"
+		      "1797120020000000 3000000 sound main -18\n"
+		      "1797120060000000 60000000 10 segment main - 2026-12-13/00-01-00.mp4\n",
+		      slurp_file(idx, got, sizeof(got)));
+
+	/* the search lists files only */
+	hits_t h = {0};
+	rmr_cat_query_t q = {NULL, NULL, -1, T0, T0 + 3600 * 1000000LL};
+	ASSERT_EQ(2, rmr_catalog_find(c, &q, collect, &h));
+
+	/* deletes and a lock leave it where it is */
+	unlink(a);
+	rmr_catalog_forget(c, a);
+	char locked[320];
+	snprintf(locked, sizeof(locked), "%s/locked/2026-12-13/00-01-00.mp4", root);
+	make_file("locked/2026-12-13/00-01-00.mp4", 10);
+	unlink(b);
+	rmr_catalog_moved(c, b, locked);
+	unlink(locked);
+	rmr_catalog_forget(c, locked);
+	ASSERT_EQ(4, line_count(idx));
+	ASSERT(strstr(slurp_file(idx, got, sizeof(got)),
+		      "1797120020000000 3000000 sound main -18\n") != NULL);
+
+	/* the local day at the caller's offset: an hour west of UTC, T0 is
+	 * the 12th */
+	rmr_cat_event_t west = ev;
+	west.utc_off_s = -3600;
+	ASSERT_EQ(0, rmr_catalog_write_event(c, &west));
+	char idx12[320];
+	ASSERT_EQ(1, line_count(index_file("2026-12-12", idx12, sizeof(idx12))));
+
+	/* past 2038: the day key does not go through time_t */
+	rmr_cat_event_t late = ev;
+	late.start_us = 2214216000000000LL; /* 2040-03-01T12:00:00Z */
+	ASSERT_EQ(0, rmr_catalog_write_event(c, &late));
+	char idx40[320];
+	ASSERT_EQ(1, line_count(index_file("2040-03-01", idx40, sizeof(idx40))));
+
+	/* refused: a peak out of range, a stream with a space, a bad kind */
+	rmr_cat_event_t bad = ev;
+	bad.value = 3;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	bad.value = -121;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	bad = ev;
+	bad.stream = "a b";
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	/* a stream a reader would drop: 64 bytes or more */
+	char longest[80];
+	memset(longest, 's', sizeof(longest));
+	longest[64] = '\0';
+	bad = ev;
+	bad.stream = longest;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	longest[63] = '\0';
+	ASSERT_EQ(0, rmr_catalog_write_event(c, &bad));
+	bad = ev;
+	bad.kind = (rmr_cat_ev_kind_t)7;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	bad = ev;
+	bad.utc_off_s = 86401;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	/* a start the offset would overflow */
+	bad = ev;
+	bad.start_us = INT64_MAX - 5;
+	bad.utc_off_s = 3600;
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	ASSERT(rmr_catalog_write_event(c, NULL) < 0);
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
 TEST catalog_failed_close_writes_no_line(void)
 {
 	root_new();
@@ -604,6 +700,7 @@ SUITE(catalog_suite)
 	RUN_TEST(catalog_never_follows_a_link);
 	RUN_TEST(catalog_missing_file_not_found);
 	RUN_TEST(catalog_bad_input_refused);
+	RUN_TEST(catalog_event_lines);
 	RUN_TEST(catalog_failed_close_writes_no_line);
 	RUN_TEST(io_watch_tells_of_each_close);
 }
