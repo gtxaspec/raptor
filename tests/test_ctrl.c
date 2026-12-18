@@ -54,6 +54,8 @@ static struct {
 	/* ISP */
 	int set_brightness;
 	int brightness_stored;
+	/* isp_get_knob_caps: 1 has an auto mode, 2 has none */
+	int caps_mode;
 	int mode_set_ret;
 
 	/* Ring header republishes, and the channel of the last one */
@@ -178,11 +180,26 @@ static int rec_isp_set_brightness(void *ctx, int val)
 	return rec.return_val;
 }
 
-static int rec_isp_get_brightness(void *ctx, uint8_t *val)
+static int rec_isp_get_brightness(void *ctx, int *val)
 {
 	(void)ctx;
-	*val = (uint8_t)rec.brightness_stored;
+	*val = rec.brightness_stored;
 	return 0;
+}
+
+/* Brightness 0..100 around 50, as an Infinity6C publishes it. */
+static int rec_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
+{
+	(void)ctx;
+	if (strcmp(name, "brightness") != 0)
+		return RSS_ERR_NOTSUP;
+	caps->min = 0;
+	caps->max = 100;
+	caps->neutral = 50;
+	caps->has_auto = rec.caps_mode == 1;
+	caps->enabled = true;
+	caps->overridden = rec.caps_mode == 2;
+	return RSS_OK;
 }
 
 static int rec_isp_set_running_mode(void *ctx, rss_isp_mode_t mode)
@@ -1199,9 +1216,149 @@ TEST get_wb_returns_current_state(void)
 	PASS();
 }
 
+/* A HAL without white balance: get-wb says so instead of "ok" with zeros */
+TEST get_wb_without_a_hal_op_is_not_supported(void)
+{
+	setup();
+	ops.isp_get_wb = NULL;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "\"status\":\"error\"") != NULL);
+	ASSERT(strstr(resp, "not supported") != NULL);
+	ASSERT(strstr(resp, "\"r_gain\"") == NULL);
+	teardown();
+	PASS();
+}
+
+static int fail_isp_get_wb(void *ctx, rss_wb_config_t *wb)
+{
+	(void)ctx;
+	(void)wb;
+	return -1;
+}
+
+/* A HAL whose read fails: an error, not a made-up state */
+TEST get_wb_hal_failure_is_an_error(void)
+{
+	setup();
+	ops.isp_get_wb = fail_isp_get_wb;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "get-wb failed") != NULL);
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  ISP set→get roundtrip through ctrl handler
  * ══════════════════════════════════════════════════════════════════ */
+
+/* "auto" reaches the HAL as RSS_ISP_AUTO where the knob has an auto mode */
+TEST isp_knob_auto_with_caps(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(RSS_ISP_AUTO, rec.set_brightness);
+	teardown();
+	PASS();
+}
+
+/* ...and is refused, with the HAL untouched, where it has none */
+TEST isp_knob_auto_refused_without_auto_mode(void)
+{
+	setup();
+	rec.caps_mode = 2;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* ...or where the HAL publishes no caps: its setters would take the
+ * sentinel for a number */
+TEST isp_knob_auto_refused_without_caps(void)
+{
+	setup();
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A word other than auto is not a value */
+TEST isp_knob_rejects_other_words(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"bright\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A number at or past INT_MIN is RSS_ISP_AUTO once parsed: refused, so the
+ * sentinel cannot reach a HAL without the caps check */
+TEST isp_knob_refuses_a_number_at_int_min(void)
+{
+	setup();
+	call("{\"cmd\":\"set-brightness\",\"value\":-99999999999}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT(strstr(resp, "out of range") != NULL);
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A knob in auto reads back as the neutral, named in "auto"; caps give the
+ * range in the knob's own units */
+TEST isp_get_reports_auto_and_caps(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	rec.brightness_stored = RSS_ISP_AUTO;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":50") != NULL);
+	ASSERT(strstr(resp, "\"auto\":[\"brightness\"]") != NULL);
+	ASSERT(strstr(resp, "\"caps\":{\"brightness\":{\"min\":0,\"max\":100,\"neutral\":50,"
+			    "\"auto\":true,\"enabled\":true,\"overridden\":false}}") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A knob the tuning overrides says so in its caps, for a client to show as
+ * not applied */
+TEST isp_get_reports_an_overridden_knob(void)
+{
+	setup();
+	rec.caps_mode = 2;
+	rec.brightness_stored = 60;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":60") != NULL);
+	ASSERT(strstr(resp, "\"overridden\":true") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A number in the knob's own units round-trips as it did */
+TEST isp_get_without_caps_has_empty_lists(void)
+{
+	setup();
+	rec.brightness_stored = 140;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":140") != NULL);
+	ASSERT(strstr(resp, "\"auto\":[]") != NULL);
+	ASSERT(strstr(resp, "\"caps\":{}") != NULL);
+	teardown();
+	PASS();
+}
 
 TEST isp_brightness_roundtrip(void)
 {
@@ -1566,6 +1723,8 @@ SUITE(ctrl_suite)
 	RUN_TEST(get_rgb_coefft_answers_notsup_without_the_op);
 	RUN_TEST(get_rgb_coefft_reports_the_coefficients);
 	RUN_TEST(get_wb_returns_current_state);
+	RUN_TEST(get_wb_without_a_hal_op_is_not_supported);
+	RUN_TEST(get_wb_hal_failure_is_an_error);
 
 	/* osd-show intent */
 	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);
@@ -1574,6 +1733,14 @@ SUITE(ctrl_suite)
 
 	/* ISP roundtrip */
 	RUN_TEST(isp_brightness_roundtrip);
+	RUN_TEST(isp_knob_auto_with_caps);
+	RUN_TEST(isp_knob_auto_refused_without_auto_mode);
+	RUN_TEST(isp_knob_auto_refused_without_caps);
+	RUN_TEST(isp_knob_rejects_other_words);
+	RUN_TEST(isp_knob_refuses_a_number_at_int_min);
+	RUN_TEST(isp_get_reports_auto_and_caps);
+	RUN_TEST(isp_get_reports_an_overridden_knob);
+	RUN_TEST(isp_get_without_caps_has_empty_lists);
 	RUN_TEST(mode_hal_failure_is_error);
 
 	/* Channel validation */

@@ -154,6 +154,9 @@ static void load_config(ric_state_t *st)
 	c->probe_blind_sec =
 		cfg_clamp("probe_blind_sec",
 			  rss_config_get_int(cfg, "ircut", "probe_blind_sec", 300), 0, 86400);
+	c->probe_reject_sec =
+		cfg_clamp("probe_reject_sec",
+			  rss_config_get_int(cfg, "ircut", "probe_reject_sec", 7200), 0, 86400);
 
 	/* ADC thresholds (trigger=adc) */
 	c->adc_channel = rss_config_get_int(cfg, "ircut", "adc_channel", 0);
@@ -447,6 +450,29 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 					st->probe_recheck_polls = polls;
 			}
 			cfg_key = "probe_recheck_sec";
+		} else if (strcmp(key, "probe_blind_sec") == 0) {
+			if (val < 0 || val > 86400)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+							   "range 0-86400");
+			/* read every poll: the next one re-derives the interval */
+			c->probe_blind_sec = val;
+			cfg_key = "probe_blind_sec";
+		} else if (strcmp(key, "probe_reject_sec") == 0) {
+			if (val < 0 || val > 86400)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+							   "range 0-86400");
+			c->probe_reject_sec = val;
+			/* A kept reading binds no longer than the new value from
+			 * now, and 0 keeps none: it expires on the next poll. */
+			if (st->probe_reject) {
+				int polls = val * 1000 /
+					    (c->poll_interval_ms > 0 ? c->poll_interval_ms : 1000);
+				if (polls < 1)
+					polls = 1;
+				if (st->probe_reject_polls > polls)
+					st->probe_reject_polls = polls;
+			}
+			cfg_key = "probe_reject_sec";
 		} else if (strcmp(key, "photo_ev_night") == 0) {
 			if (val < 0)
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
@@ -628,6 +654,8 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "probe_gain_pct", c->probe_gain_pct);
 		cJSON_AddNumberToObject(r, "probe_holdoff_sec", c->probe_holdoff_sec);
 		cJSON_AddNumberToObject(r, "probe_recheck_sec", c->probe_recheck_sec);
+		cJSON_AddNumberToObject(r, "probe_blind_sec", c->probe_blind_sec);
+		cJSON_AddNumberToObject(r, "probe_reject_sec", c->probe_reject_sec);
 		cJSON_AddBoolToObject(r, "ir850", c->ir850_enabled);
 		cJSON_AddBoolToObject(r, "ir940", c->ir940_enabled);
 		cJSON_AddNumberToObject(r, "adc_night", c->adc_night);

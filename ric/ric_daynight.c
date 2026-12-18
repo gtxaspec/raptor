@@ -27,12 +27,38 @@
  * LEDs, before the luma reading is believed. */
 #define RIC_PROBE_SETTLE_POLLS 3
 
+/* After a probe's day failed, a later probe switches to day only when the
+ * room reads clearly brighter than that probe saw: EV under this
+ * percentage of the rejected EV; where EV is not reported, gain x exposure
+ * time under it, or luma over its inverse (AE holds luma near its target,
+ * so luma shows more light only once AE is out of range). Each further
+ * failure moves the reference, so a slow dawn through an ambiguous band
+ * costs a bounded number of attempts. */
+#define RIC_PROBE_BRIGHTER_PCT 70
+
+/* While that reading binds, the interval recheck (probe_recheck_sec, or
+ * probe_blind_sec at the AE floor) doubles its wait each time the room
+ * reads no brighter, up to this multiple: with probe_blind_sec at its
+ * default 300 s, a recheck at least every 20 minutes, so a dawn after a
+ * failed day waits at most that long for its probe. */
+#define RIC_PROBE_RECHECK_SCALE_MAX 4
+
+/* Polls with no gain, luma or ev before ric says the platform has no
+ * exposure readback (seconds at the default 1s poll). A HAL can answer
+ * with nothing until the ISP's first frame: the Infinity6C backend says
+ * "busy" until its 3A runs, and ric's first poll lands in that window,
+ * so warning on the first empty poll told every boot's log that a
+ * platform with a working readback had none. */
+#define RIC_NO_EXPOSURE_WARN_POLLS 10
+
 /* A slow AE walk changes less than 10% per poll and fooled the old
  * pairwise test into accepting a transition as a night baseline. Two
  * percent still tolerates normal quantization/noise while rejecting the
  * measured post-IR walk. */
 #define RIC_BASELINE_SETTLE_PCT		 2
 #define RIC_BASELINE_SETTLE_EXTEND_POLLS 17
+
+static void ric_probe_memory_clear(ric_state_t *st);
 
 /* ── ADC via kernel device nodes ── */
 
@@ -591,6 +617,7 @@ void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode)
  */
 void ric_force_mode(ric_state_t *st, ric_mode_t mode)
 {
+	ric_probe_memory_clear(st); /* a person chose; old readings do not bind */
 	if (mode == st->current_mode) {
 		ric_set_gpio(st, mode);
 		st->isp_mode_unsent = ric_set_isp_mode(mode) < 0;
@@ -705,6 +732,8 @@ void ric_trigger_rearm(ric_state_t *st)
 	st->probe_holdoff_polls = 0;
 	st->probe_dip_run = 0;
 	st->probe_recheck_polls = 0;
+	st->probe_is_recheck = false;
+	ric_probe_memory_clear(st);
 	ric_photo_reset(&st->photo, PHOTO_PHASE_NIGHT_DETECT);
 
 	if (st->current_mode == RIC_MODE_NIGHT) {
@@ -740,10 +769,24 @@ void ric_set_mode(ric_state_t *st, ric_mode_t mode)
 	st->cooldown_remaining = 3;
 	ric_baseline_settle_begin(st);
 	st->probe_recheck_polls = 0; /* re-armed when the baseline lands */
-	if (mode == RIC_MODE_DAY)
+	if (mode == RIC_MODE_DAY) {
 		st->night_gain_baseline = 0;
-	else
+		/* A probe ends with its day, here and not on the next poll
+		 * that finds day mode: day verification runs in the cooldown
+		 * and can revert this day before such a poll. The probe was
+		 * then still "active" in night, and once the day lockout
+		 * ended it read the IR-lit scene as if the LEDs were off and
+		 * called day on their light. The holdoff keeps a reverted
+		 * day from re-probing at once. */
+		if (st->probe_active) {
+			st->probe_active = false;
+			st->probe_polls_left = 0;
+			st->probe_holdoff_polls = st->settings.probe_holdoff_sec * 1000 /
+						  st->settings.poll_interval_ms;
+		}
+	} else {
 		st->day_on_trial = false; /* a trial ends with its day */
+	}
 }
 
 /*
@@ -758,6 +801,116 @@ static int ric_day_lockout_arm(ric_state_t *st)
 	st->day_lockout_next = hold * 2 > RIC_DAY_LOCKOUT_MAX ? RIC_DAY_LOCKOUT_MAX : hold * 2;
 	st->day_on_trial = false;
 	return hold;
+}
+
+/* Seconds to the next interval recheck: the interval in force
+ * (probe_recheck_sec, or probe_blind_sec at the AE floor), times the
+ * backoff. */
+static int ric_recheck_wait_sec(const ric_state_t *st)
+{
+	return st->recheck_sec * (st->probe_recheck_scale > 1 ? st->probe_recheck_scale : 1);
+}
+
+static int ric_recheck_polls(const ric_state_t *st)
+{
+	return ric_recheck_wait_sec(st) * 1000 /
+	       (st->settings.poll_interval_ms > 0 ? st->settings.poll_interval_ms : 1000);
+}
+
+/* The room read no brighter than the failed day's: recheck less often. */
+static void ric_probe_recheck_backoff(ric_state_t *st)
+{
+	if (st->probe_recheck_scale < 1)
+		st->probe_recheck_scale = 1;
+	if (st->probe_recheck_scale < RIC_PROBE_RECHECK_SCALE_MAX)
+		st->probe_recheck_scale *= 2;
+}
+
+/* The failed day's reading no longer binds: back to the plain interval,
+ * the countdown in flight included. */
+static void ric_probe_recheck_reset(ric_state_t *st)
+{
+	st->probe_recheck_scale = 1;
+	if (st->probe_recheck_polls > ric_recheck_polls(st))
+		st->probe_recheck_polls = ric_recheck_polls(st);
+}
+
+/* A day held, a person forced a mode, or the trigger re-armed: the room
+ * is a new question. */
+static void ric_probe_memory_clear(ric_state_t *st)
+{
+	st->probe_reject = false;
+	st->day_from_probe = false;
+	ric_probe_recheck_reset(st);
+}
+
+/*
+ * Is this reading at the AE floor, in the metric ric_probe_brighter()
+ * compares: ev 1 where EV is reported, else gain 1x, else (luma alone) a
+ * luma no 8-bit luma can beat by the margin? Nothing reads brighter than
+ * the floor. A day that failed there came from a transient (headlights, a
+ * lamp switched on and off), and keeping it would hold night all day on
+ * a camera whose only way back is the probe.
+ */
+static bool ric_probe_reading_at_floor(const ric_probe_reading_t *r)
+{
+	if (r->have_ev)
+		return r->ev <= 1;
+	if (r->have_gain && r->gain <= RIC_GAIN_FLOOR)
+		return true;
+	if (r->have_gx)
+		return false;
+	return (uint64_t)r->luma * 100 >= 255ULL * RIC_PROBE_BRIGHTER_PCT;
+}
+
+/*
+ * An automatic day failed (verification, or a night inside its trial).
+ * If a probe called it, remember what that probe saw: the same reading
+ * will call the same day again, so it must not be trusted twice.
+ */
+static void ric_probe_day_failed(ric_state_t *st)
+{
+	const ric_probe_reading_t *r = &st->day_probe;
+
+	if (!st->day_from_probe || st->settings.probe_reject_sec <= 0) {
+		st->day_from_probe = false;
+		return;
+	}
+	st->day_from_probe = false;
+	if (ric_probe_reading_at_floor(r)) {
+		RSS_INFO("the probe's day failed on a reading at the AE floor (ev %u gain %u "
+			 "luma %u): a transient, not kept",
+			 r->ev, r->gain, r->luma);
+		return;
+	}
+	st->probe_reject = true;
+	st->probe_reject_at = *r;
+	ric_probe_recheck_backoff(st);
+	st->probe_reject_polls =
+		st->settings.probe_reject_sec * 1000 /
+		(st->settings.poll_interval_ms > 0 ? st->settings.poll_interval_ms : 1000);
+	RSS_INFO("the probe's day failed; for %ds a probe needs a room brighter than "
+		 "ev %u gx %llu luma %u to switch",
+		 st->settings.probe_reject_sec, r->ev, (unsigned long long)r->gx, r->luma);
+}
+
+/* Does the probe's current reading beat the one whose day failed? */
+static bool ric_probe_brighter(const ric_state_t *st)
+{
+	const ric_probe_reading_t *s = &st->probe_seen, *r = &st->probe_reject_at;
+
+	if (!st->probe_reject)
+		return true;
+	/* AE can show no more light than its floor: daylight that drives
+	 * it there is brighter whatever the kept reading was. */
+	if (ric_probe_reading_at_floor(s))
+		return true;
+	if (s->have_ev && r->have_ev && r->ev > 0)
+		return (uint64_t)s->ev * 100 < (uint64_t)r->ev * RIC_PROBE_BRIGHTER_PCT;
+	/* No EV: less gain x exposure, or a luma AE could not hold down. */
+	if (s->have_gx && r->have_gx && r->gx > 0 && s->gx * 100 < r->gx * RIC_PROBE_BRIGHTER_PCT)
+		return true;
+	return (uint64_t)s->luma * RIC_PROBE_BRIGHTER_PCT > (uint64_t)r->luma * 100;
 }
 
 /*
@@ -777,6 +930,7 @@ static void ric_debounce(ric_state_t *st, bool want_night, bool want_day, uint32
 					  st->settings.hysteresis_sec);
 				if (st->settings.trigger == RIC_TRIGGER_LUMA && st->day_on_trial) {
 					int hold = ric_day_lockout_arm(st);
+					ric_probe_day_failed(st);
 					RSS_WARN("day lasted only %d polls -- the scene was dark "
 						 "without IR; next day attempt in %d polls",
 						 st->day_age_polls, hold);
@@ -800,6 +954,11 @@ static void ric_debounce(ric_state_t *st, bool want_night, bool want_day, uint32
 					 * forced one are not attempts that can fail. */
 					st->day_on_trial = true;
 					st->day_age_polls = 0;
+					/* a probe that has read the room: one started
+					 * on this very poll called nothing */
+					st->day_from_probe =
+						st->probe_active && st->probe_seen_valid;
+					st->day_probe = st->probe_seen;
 				}
 				ric_set_mode(st, RIC_MODE_DAY);
 			}
@@ -841,7 +1000,7 @@ void ric_poll_exposure(ric_state_t *st)
 	if (st->settings.opmode != RIC_AUTO && !ladder_only)
 		return;
 
-	uint32_t total_gain = 0, ae_luma = 0;
+	uint32_t total_gain = 0, ae_luma = 0, exposure_us = 0;
 	uint32_t ev = 0;
 	uint32_t valid_mask = 0;
 	bool has_valid_mask = false;
@@ -854,6 +1013,7 @@ void ric_poll_exposure(ric_state_t *st)
 	total_gain = json_get_uint(parsed, "total_gain");
 	ae_luma = json_get_uint(parsed, "ae_luma");
 	ev = json_get_uint(parsed, "ev");
+	exposure_us = json_get_uint(parsed, "exposure_us");
 	const cJSON *valid_item = cJSON_GetObjectItem(parsed, "valid_mask");
 	if (cJSON_IsNumber(valid_item)) {
 		valid_mask = (uint32_t)valid_item->valuedouble;
@@ -878,6 +1038,8 @@ void ric_poll_exposure(ric_state_t *st)
 	bool have_luma =
 		has_valid_mask ? (valid_mask & RSS_EXPOSURE_VALID_AE_LUMA) != 0 : ae_luma > 0;
 	bool have_ev = has_valid_mask ? (valid_mask & RSS_EXPOSURE_VALID_EV) != 0 : ev > 0;
+	bool have_exp =
+		has_valid_mask ? (valid_mask & RSS_EXPOSURE_VALID_TIME) != 0 : exposure_us > 0;
 
 	if (ladder_only) {
 		ric_ir_ladder_poll(st, have_gain, total_gain);
@@ -906,16 +1068,24 @@ void ric_poll_exposure(ric_state_t *st)
 	uint32_t night_gain = ric_night_gain(st);
 
 	if (st->settings.trigger != RIC_TRIGGER_ADC && !have_gain && !have_luma && !have_ev) {
-		if (!st->no_exposure_warned) {
-			RSS_WARN("no valid gain, luma or ev data from rvd -- "
+		if (st->no_exposure_polls < RIC_NO_EXPOSURE_WARN_POLLS)
+			st->no_exposure_polls++;
+		if (!st->no_exposure_warned &&
+		    st->no_exposure_polls >= RIC_NO_EXPOSURE_WARN_POLLS) {
+			RSS_WARN("no valid gain, luma or ev data from rvd in %d polls -- "
 				 "holding %s mode. This platform's HAL has no exposure "
 				 "readback; use `raptorctl ric mode day|night`, or "
 				 "trigger=adc if the board has a photoresistor",
+				 RIC_NO_EXPOSURE_WARN_POLLS,
 				 st->current_mode == RIC_MODE_NIGHT ? "night" : "day");
 			st->no_exposure_warned = true;
 		}
 		return;
 	}
+	if (st->no_exposure_warned)
+		RSS_INFO("exposure readback from rvd is back -- day/night is automatic again");
+	st->no_exposure_warned = false;
+	st->no_exposure_polls = 0;
 
 	/* Photo mode has its own state machine — bypass cooldown/hysteresis */
 	if (st->settings.trigger == RIC_TRIGGER_PHOTO) {
@@ -936,6 +1106,18 @@ void ric_poll_exposure(ric_state_t *st)
 	    ++st->day_age_polls >= RIC_DAY_LOCKOUT_FIRST) {
 		st->day_on_trial = false;
 		st->day_lockout_next = 0;
+		ric_probe_memory_clear(st);
+	}
+
+	/* A failed probe-day's reading binds for probe_reject_sec, no
+	 * longer: one that stood for good could hold night through a whole
+	 * day on a camera whose only way back is the probe. */
+	if (st->probe_reject && --st->probe_reject_polls <= 0) {
+		st->probe_reject = false;
+		ric_probe_recheck_reset(st);
+		RSS_INFO("the failed probe-day's reading expired after %ds; a probe's own "
+			 "reading decides again",
+			 st->settings.probe_reject_sec);
 	}
 
 	/* Cooldown after mode switch: wait for IR LEDs / ISP to stabilize.
@@ -959,6 +1141,7 @@ void ric_poll_exposure(ric_state_t *st)
 				 * back off so this cannot oscillate; a covered
 				 * lens re-checks rarely instead of blinking. */
 				int hold = ric_day_lockout_arm(st);
+				ric_probe_day_failed(st);
 				RSS_WARN("day verification failed: scene reads night-dark "
 					 "without IR (luma %u/%d, gain %u/%u) -- the day was "
 					 "IR reflection; reverting, next attempt in %d polls",
@@ -1015,10 +1198,7 @@ void ric_poll_exposure(ric_state_t *st)
 			st->night_ev_baseline = ev;
 			st->recheck_sec = st->settings.probe_recheck_sec;
 			st->baseline_blind = false;
-			st->probe_recheck_polls =
-				st->recheck_sec * 1000 /
-				(st->settings.poll_interval_ms > 0 ? st->settings.poll_interval_ms
-								   : 1000);
+			st->probe_recheck_polls = ric_recheck_polls(st);
 			RSS_DEBUG("night baseline: gain=%u ev=%u (day trigger < %u)",
 				  st->night_gain_baseline, st->night_ev_baseline,
 				  st->night_gain_baseline * (uint32_t)st->settings.day_gain_pct /
@@ -1112,15 +1292,6 @@ void ric_poll_exposure(ric_state_t *st)
 		 * LEDs and let the now-trustworthy luma decide. A truly
 		 * dark night sits at its baseline and never probes; a probe
 		 * that finds darkness restores the LEDs and backs off. */
-		if (st->probe_active && st->current_mode != RIC_MODE_NIGHT) {
-			/* The probe ended in a day switch; LEDs already match
-			 * day mode. Arm the holdoff anyway: if day verification
-			 * reverts this switch, an immediate re-probe would blink
-			 * the IR again. */
-			st->probe_active = false;
-			st->probe_holdoff_polls = st->settings.probe_holdoff_sec * 1000 /
-						  st->settings.poll_interval_ms;
-		}
 		/* A running probe must reach its end whatever happened to the
 		 * baseline: gain recovering mid-probe clears gain_dead while
 		 * the baseline can still be 0, and the IR would stay off. */
@@ -1170,11 +1341,7 @@ void ric_poll_exposure(ric_state_t *st)
 				st->baseline_blind = blind;
 				if (want_sec != st->recheck_sec) {
 					st->recheck_sec = want_sec;
-					st->probe_recheck_polls =
-						want_sec * 1000 /
-						(st->settings.poll_interval_ms > 0
-							 ? st->settings.poll_interval_ms
-							 : 1000);
+					st->probe_recheck_polls = ric_recheck_polls(st);
 				}
 				bool recheck_due = false;
 				if (st->recheck_sec > 0 && st->probe_recheck_polls > 0) {
@@ -1197,6 +1364,9 @@ void ric_poll_exposure(ric_state_t *st)
 					if (st->settings.ir940_enabled)
 						ric_irled_drive(st, true, false);
 					st->probe_active = true;
+					st->probe_seen_valid = false;
+					st->probe_declined = false;
+					st->probe_is_recheck = recheck_due;
 					/* Decremented before the compare below, so
 					 * +3 yields exactly SETTLE suppressed polls
 					 * and hyst+2 evaluation polls. */
@@ -1205,7 +1375,7 @@ void ric_poll_exposure(ric_state_t *st)
 					if (recheck_due)
 						RSS_INFO("interval recheck after %ds of quiet "
 							 "night: IR off for an ambient probe",
-							 st->recheck_sec);
+							 ric_recheck_wait_sec(st));
 					else
 						RSS_INFO("%s %u dipped under %d%% of night "
 							 "baseline %u: IR off for an ambient "
@@ -1218,11 +1388,38 @@ void ric_poll_exposure(ric_state_t *st)
 				}
 			} else if (st->probe_polls_left > 0) {
 				st->probe_polls_left--;
-				if (st->probe_polls_left > hyst_polls + 2) {
+				bool settling = st->probe_polls_left > hyst_polls + 2;
+				if (settling) {
 					/* AE still settling without IR */
 					want_day = false;
 					want_night = false;
-				} else if (st->probe_polls_left == 0) {
+				} else {
+					ric_probe_reading_t *s = &st->probe_seen;
+
+					st->probe_seen_valid = true;
+					s->ev = ev;
+					s->gain = total_gain;
+					s->luma = ae_luma;
+					s->have_ev = have_ev;
+					/* have_gain is false while the gain is latched dead */
+					s->have_gain = have_gain;
+					s->have_gx = have_gain && have_exp && total_gain > 0 &&
+						     exposure_us > 0;
+					s->gx = s->have_gx ? (uint64_t)total_gain * exposure_us : 0;
+					if (want_day && !ric_probe_brighter(st)) {
+						RSS_DEBUG(
+							"probe: ev %u gx %llu luma %u is no "
+							"brighter than the failed day's ev %u "
+							"gx %llu luma %u",
+							ev, (unsigned long long)s->gx, ae_luma,
+							st->probe_reject_at.ev,
+							(unsigned long long)st->probe_reject_at.gx,
+							st->probe_reject_at.luma);
+						st->probe_declined = true;
+						want_day = false;
+					}
+				}
+				if (!settling && st->probe_polls_left == 0) {
 					if (st->settings.ir850_enabled)
 						ric_irled_drive(st, false, true);
 					if (st->settings.ir940_enabled)
@@ -1235,9 +1432,19 @@ void ric_poll_exposure(ric_state_t *st)
 					 * restored IR settles. */
 					st->cooldown_remaining = 3;
 					ric_baseline_settle_begin(st);
-					RSS_INFO("probe found darkness; IR restored, next "
-						 "probe in %ds",
-						 st->settings.probe_holdoff_sec);
+					if (st->probe_is_recheck && st->probe_reject)
+						ric_probe_recheck_backoff(st);
+					char next[40] = "";
+					if (st->recheck_sec > 0)
+						snprintf(next, sizeof(next),
+							 ", next recheck in %ds",
+							 ric_recheck_wait_sec(st));
+					RSS_INFO("probe found %s; IR restored, next probe in %ds%s",
+						 st->probe_declined
+							 ? "the room no brighter than the "
+							   "failed day's"
+							 : "darkness",
+						 st->settings.probe_holdoff_sec, next);
 				}
 			}
 		}

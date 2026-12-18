@@ -191,6 +191,9 @@ typedef struct {
 	int probe_blind_sec;   /* the same when the night baseline sits at the AE floor
 				* (nothing to dip under) and probe_recheck_sec is 0;
 				* 0 = never (default 300) */
+	int probe_reject_sec;  /* after a probe's day fails, later probes need a
+				* clearly brighter room for this long; 0 = never
+				* (default 7200) */
 
 	/* Gain trigger thresholds (legacy, trigger=gain only) */
 	int night_threshold; /* gain above this → night */
@@ -243,6 +246,13 @@ static inline bool ric_ir_ladder_on(const ric_config_t *c)
 {
 	return c->ir_level_count > 0 && c->pwm_irled >= 0;
 }
+
+/* What an ambient probe read on one evaluation poll. */
+typedef struct {
+	uint32_t ev, gain, luma;
+	uint64_t gx; /* gain x exposure time: EV's stand-in where it is not reported */
+	bool have_ev, have_gain, have_gx;
+} ric_probe_reading_t;
 
 /* Global state */
 typedef struct {
@@ -300,6 +310,25 @@ typedef struct {
 	int probe_recheck_polls; /* countdown to the next interval recheck */
 	int recheck_sec;	 /* interval in force: probe_recheck_sec, or the blind fallback */
 	bool baseline_blind;	 /* the dip threshold is at the AE floor (logged once) */
+	bool probe_is_recheck;	 /* the running probe was the interval recheck */
+	int probe_recheck_scale; /* recheck interval multiplier while a failed
+				  * probe-day's reading binds (1 otherwise) */
+
+	/* What a probe saw, and the probe a failed day came from. On some
+	 * sensors the night table with the IR off and the day table read
+	 * one room far apart (T41: gain 5.9x against 94x under a
+	 * screen's light), so a probe can call day where the day table's
+	 * own test calls night, the same way every time. After such a day
+	 * fails, a probe may switch again only when the room reads clearly
+	 * brighter than that one did, for probe_reject_sec at most. */
+	ric_probe_reading_t probe_seen; /* the running probe's last evaluation poll */
+	bool probe_seen_valid;		/* ...taken by this probe */
+	bool probe_declined;		/* this probe's day was held back by it */
+	bool day_from_probe;		/* this day was a probe's... */
+	ric_probe_reading_t day_probe;	/* ...and what that probe saw */
+	bool probe_reject;		/* a probe's day failed: its reading binds */
+	ric_probe_reading_t probe_reject_at;
+	int probe_reject_polls; /* polls until it stops binding */
 
 	/* IR level ladder: the rung in use (index into ir_levels), and the
 	 * run of polls that found the scene still dark on it. */
@@ -339,6 +368,8 @@ typedef struct {
 	/* One-shot diagnostics: a missing signal is worth saying once, and
 	 * saying every poll instead is how a log stops being read. */
 	bool no_exposure_warned;
+	/* consecutive polls with no readback, up to the warning's threshold */
+	int no_exposure_polls;
 
 	/* Control */
 	rss_ctrl_t *ctrl;

@@ -1181,8 +1181,14 @@ static Compy_ControlFlow rsd_client_t_before(VSelf, Compy_Context *ctx, const Co
 	VSELF(rsd_client_t);
 
 	if (self->srv->auth) {
-		if (compy_auth_check(self->srv->auth, ctx, req) != 0)
+		bool retry =
+			self->deferred && self->auth_retry_ok && self->auth_retry_cseq == req->cseq;
+		if (!retry && compy_auth_check(self->srv->auth, ctx, req) != 0) {
+			self->auth_retry_ok = false;
 			return Compy_ControlFlow_Break;
+		}
+		self->auth_retry_ok = true;
+		self->auth_retry_cseq = req->cseq;
 	}
 	self->authed = true;
 

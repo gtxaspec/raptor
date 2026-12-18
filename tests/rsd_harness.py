@@ -610,6 +610,55 @@ def leg_describe_params():
     stop_rings(rings)
 
 
+def digest_answer(chal, method, uri, user, pw, nc=None, cnonce=None):
+    """A Digest Authorization value for the challenge: qop=auth when nc is given."""
+    import hashlib
+    md5 = lambda x: hashlib.md5(x.encode()).hexdigest()
+    realm = re.search(r'realm="([^"]*)"', chal).group(1)
+    nonce = re.search(r'nonce="([^"]*)"', chal).group(1)
+    ha1, ha2 = md5("%s:%s:%s" % (user, realm, pw)), md5("%s:%s" % (method, uri))
+    if nc is None:
+        return 'Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s"' % (
+            user, realm, nonce, uri, md5("%s:%s:%s" % (ha1, nonce, ha2)))
+    resp = md5("%s:%s:%s:%s:auth:%s" % (ha1, nonce, nc, cnonce, ha2))
+    return ('Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", '
+            'qop=auth, nc=%s, cnonce="%s"' % (user, realm, nonce, uri, resp, nc, cnonce))
+
+
+def leg_describe_params_auth():
+    print("== An authenticated DESCRIBE that waits for the parameter sets")
+    release = os.path.join(WORK, "release-idr-auth")
+    if os.path.exists(release):
+        os.unlink(release)
+    rings = start_rings("--hold-idr", release)
+    lab = Lab("descauth", "username = cam\npassword = secret\n")
+    uri = "rtsp://127.0.0.1:%d/stream0" % PORT
+    a = Rtsp(timeout=5)
+    chal = a.req("OPTIONS", "*") or ""
+    qop = 'qop="auth"' in chal
+    form = "qop=auth" if qop else "the RFC 2069 form"
+    check("descauth: the challenge carries a nonce", "nonce=" in chal, status(chal))
+    auth = digest_answer(chal, "DESCRIBE", uri, "cam", "secret",
+                         *(("00000001", "descauth1") if qop else ()))
+    extra = "Accept: application/sdp\r\nAuthorization: %s\r\n" % auth
+    a.send("DESCRIBE", "/stream0", extra)
+    check("descauth: the DESCRIBE waits for the parameter sets", a.reply(0.4) is None)
+    open(release, "w").close()
+    r = a.reply(2)
+    # rsd dispatches a parked request again until it can answer; a second
+    # auth check would take a qop answer's counter for a replay
+    check("descauth: the waiting DESCRIBE is answered once ready (%s)" % form,
+          ok(r) and "sprop-parameter-sets=" in r, status(r))
+    if qop:
+        a.send("DESCRIBE", "/stream0", extra)
+        r = a.reply(2)
+        check("descauth: the same qop answer sent again is a replay (401)",
+              r is not None and " 401 " in r.split("\r\n")[0], status(r))
+    a.close()
+    lab.finish()
+    stop_rings(rings)
+
+
 def video_packets(c, seconds):
     """(rtp timestamp, first NAL type) of each RTP packet on interleaved channel 0.
     The NAL type is the fragment's for FU-A and the first aggregated unit's for STAP-A."""
@@ -682,7 +731,7 @@ def leg_reader_overflow():
 def main():
     os.makedirs(WORK, exist_ok=True)
     SHARED[0] = rings = start_rings()
-    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_reader_overflow]
+    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow]
     only = sys.argv[1:]
     try:
         for leg in legs:

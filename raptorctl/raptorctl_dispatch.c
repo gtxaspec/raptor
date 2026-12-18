@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <cJSON.h>
 
@@ -536,7 +537,16 @@ int build_generic_set(const char *cmd, int argc, char **argv, char *json, int js
 	cJSON *j = jcmd(cmd);
 	if (!j)
 		return -1;
-	jadd_i(j, "value", val_arg);
+	/* A number goes as a number. Anything else -- "auto", which hands an
+	 * image knob back to the tuning, or a typo -- goes as a word for rvd to
+	 * accept or refuse: through strtol it arrived as 0, a valid and very
+	 * different request. */
+	char *end;
+	(void)strtol(val_arg, &end, 10);
+	if (*val_arg && !*end)
+		jadd_i(j, "value", val_arg);
+	else
+		jadd_s(j, "value", val_arg);
 	if (sensor_idx >= 0)
 		cJSON_AddNumberToObject(j, "sensor", (double)sensor_idx);
 	jstr(j, json, json_size);

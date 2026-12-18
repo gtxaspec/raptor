@@ -169,6 +169,12 @@ typedef struct rsd_client {
 	int64_t last_activity; /* monotonic timestamp (us) */
 	int64_t connected_us;  /* when it was accepted */
 	bool authed;	       /* a request has passed the auth check (or none is set) */
+	/* A parked request is dispatched again, whole, until it can be answered
+	 * (a DESCRIBE waiting for parameter sets): its auth check is not repeated.
+	 * A Digest answer with qop=auth carries a counter the second check would
+	 * take for a replay. */
+	bool auth_retry_ok;
+	uint32_t auth_retry_cseq;
 
 	/* Write mutex — serializes RTP data (send thread) and RTSP
 	 * responses (server thread) on TCP interleaved connections. */

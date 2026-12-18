@@ -374,14 +374,18 @@ static int start_segment(rmr_track_t *t)
 	int fd = rmr_storage_open_file_at(st->storage, name_rt, st->segment_name.utc_off_s, t->tag,
 					  t->segment_path, sizeof(t->segment_path));
 	slow_storage("open", t->segment_path, t0);
-	if (fd < 0)
+	if (fd < 0) {
+		rmr_io_watch_fail(&t->segment_watch);
 		return -1;
+	}
 
 	t->mux = rmr_mux_create(direct_write, t);
 	if (!t->mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &t->segment_watch) < 0)
+		RSS_WARN("%s: segment not watched for \"stalled\"", t->ring_name);
 
 	setup_mux_tracks(t->mux, t);
 	rmr_mux_enable_index(t->mux, index_capacity(seg_len), SIDX_GROUP_MS);
@@ -477,14 +481,18 @@ static int open_clip(rmr_track_t *t)
 		rmr_name_stamp_take(&st->clip_name, &t->clip_stamp, now, rss_wallclock_us(), until);
 	int fd = rmr_storage_open_file_at(st->clip_storage, name_rt, st->clip_name.utc_off_s,
 					  t->tag, t->clip_path, sizeof(t->clip_path));
-	if (fd < 0)
+	if (fd < 0) {
+		rmr_io_watch_fail(&t->clip_watch);
 		return -1;
+	}
 
 	t->clip_mux = rmr_mux_create(clip_write, t);
 	if (!t->clip_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &t->clip_watch) < 0)
+		RSS_WARN("%s: clip not watched for \"stalled\"", t->ring_name);
 
 	t->clip_fd = fd;
 	if (st->direct_io)
@@ -867,7 +875,7 @@ static int open_clip_with_prebuffer(rmr_track_t *t)
 
 /* ── Control socket handler ── */
 
-static cJSON *tracks_json(const rmr_state_t *st)
+static cJSON *tracks_json(const rmr_state_t *st, const bool *stalled)
 {
 	cJSON *arr = cJSON_CreateArray();
 	if (!arr)
@@ -889,9 +897,34 @@ static cJSON *tracks_json(const rmr_state_t *st)
 		cJSON_AddNumberToObject(o, "bytes", (double)t->bytes_written);
 		cJSON_AddNumberToObject(o, "frames_lost", (double)t->frames_lost);
 		cJSON_AddStringToObject(o, "clip", t->clip_mux ? t->clip_path : "");
+		cJSON_AddBoolToObject(o, "stalled", stalled[i]);
 		cJSON_AddItemToArray(arr, o);
 	}
 	return arr;
+}
+
+static bool segment_wanted(rmr_state_t *st);
+static bool clip_wanted(rmr_state_t *st);
+
+/* "stalled", per track: what is wanted now (segments, or a clip while its
+ * trigger holds) is not reaching the storage. A storage that is not
+ * writable stalls every track; otherwise a track is stalled while a file
+ * of its failed to open, write, sync or close and no sync or close queued
+ * since has run clean, and only while it has frames coming. Returns
+ * whether any is, or recording stopped on a full card. */
+static bool rmr_stalled(rmr_state_t *st, bool *stalled)
+{
+	bool seg = segment_wanted(st), clip = clip_wanted(st);
+	bool down = (seg && !st->storage_ok) || (clip && !st->clip_storage_ok);
+	bool any = st->full_stop;
+	for (int i = 0; i < st->track_count; i++) {
+		const rmr_track_t *t = &st->tracks[i];
+		stalled[i] = down || (t->ring && !t->idle &&
+				      ((seg && rmr_io_watch_failing(&t->segment_watch)) ||
+				       (clip && rmr_io_watch_failing(&t->clip_watch))));
+		any |= stalled[i];
+	}
+	return any;
 }
 
 static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata)
@@ -909,6 +942,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "missing cmd");
 
 	if (strcmp(cmd, "enable") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->armed, true);
 		atomic_store(&st->recording, true);
 		if (st->mode == RMR_MODE_BOTH)
@@ -917,6 +951,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	}
 
 	if (strcmp(cmd, "disable") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->armed, false);
 		atomic_store(&st->recording, false);
 		atomic_store(&st->clip_recording, false);
@@ -926,6 +961,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	/* Continuous recording only: clips still start on events (a parked
 	 * dashcam records impacts, not the empty car park). */
 	if (strcmp(cmd, "pause") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->recording, false);
 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
@@ -935,6 +971,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		 * config) it must not switch recording back on. */
 		if (!atomic_load(&st->armed))
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "recording is off");
+		st->full_stop = false;
 		atomic_store(&st->recording, true);
 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
@@ -983,6 +1020,8 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddBoolToObject(r, "recording", atomic_load(&st->recording));
 		cJSON_AddBoolToObject(r, "clip", atomic_load(&st->clip_recording));
 		cJSON_AddBoolToObject(r, "enabled", atomic_load(&st->armed));
+		bool stalled[RMR_MAX_TRACKS];
+		cJSON_AddBoolToObject(r, "stalled", rmr_stalled(st, stalled));
 		cJSON_AddStringToObject(r, "mode", mode_names[st->mode]);
 		cJSON_AddStringToObject(r, "storage_path", rmr_storage_path(st->storage));
 		cJSON_AddStringToObject(r, "file", t0->segment_path);
@@ -998,7 +1037,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		if (st->direct_io)
 			cJSON_AddNumberToObject(r, "io_direct_files", rmr_io_direct_files(st->io));
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
-		cJSON *tracks = tracks_json(st);
+		cJSON *tracks = tracks_json(st, stalled);
 		if (!tracks) {
 			cJSON_Delete(r);
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
@@ -1113,11 +1152,14 @@ static void io_service(rmr_state_t *st)
 			    !rmr_storage_loops(st->storage)) {
 				RSS_ERROR("storage full, stopping recording");
 				atomic_store(&st->recording, false);
+				st->full_stop = true;
 			}
+			rmr_io_watch_fail(&t->segment_watch);
 			close_segment(t);
 		}
 		if (t->clip_fd >= 0 && (err = rmr_io_error(st->io, t->clip_fd)) != 0) {
 			RSS_ERROR("clip write failed: %s", strerror(err));
+			rmr_io_watch_fail(&t->clip_watch);
 			close_clip(t);
 		}
 	}
@@ -1455,7 +1497,8 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 	rmr_state_t *st = t->st;
 
 	/* Start clip with pre-buffer */
-	if (clip_want && !t->clip_mux && rmr_storage_available(st->clip_storage)) {
+	if (clip_want && !t->clip_mux &&
+	    (st->clip_storage_ok = rmr_storage_available(st->clip_storage))) {
 		if (open_clip_with_prebuffer(t) == 0)
 			RSS_INFO("motion clip active");
 	}
@@ -1837,8 +1880,10 @@ static void record_loop(rmr_state_t *st)
 		 * consumer quality at a fixed bitrate. Poll for media at 1Hz;
 		 * the reconnect paths below reattach when it appears, and
 		 * pre-roll staleness is age-bounded by the prebuffer window. */
-		bool have_dest = rmr_storage_available(st->storage) ||
-				 rmr_storage_available(st->clip_storage);
+		st->storage_ok = rmr_storage_available(st->storage);
+		if (!st->storage_ok)
+			st->clip_storage_ok = rmr_storage_available(st->clip_storage);
+		bool have_dest = st->storage_ok || st->clip_storage_ok;
 		if (!have_dest) {
 			if (!standby) {
 				standby = true;
@@ -1940,13 +1985,15 @@ int main(int argc, char **argv)
 	st.running = dctx.running;
 	st.tl_fd = -1;
 	st.tl_enabled = tl_enabled;
+	st.storage_ok = true; /* until the main loop's first look */
+	st.clip_storage_ok = true;
 	atomic_store(&st.armed, rec_enabled);
 	rmr_tl_init(&st.tl, rss_config_get_int(dctx.cfg, "timelapse", "interval", 10),
 		    rss_config_get_int(dctx.cfg, "timelapse", "playback_fps", 30),
 		    rss_config_get_int(dctx.cfg, "timelapse", "file_frames", 0));
 	st.audio_enabled = rss_config_get_bool(dctx.cfg, "recording", "audio", true);
 	st.sei_timecode = rss_config_get_bool(dctx.cfg, "recording", "sei_timecode", true);
-	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 0);
+	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 10000);
 	st.direct_io = rss_config_get_bool(dctx.cfg, "recording", "direct_io", false);
 	tracks_init(&st);
 	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);
