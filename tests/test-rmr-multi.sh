@@ -9,8 +9,10 @@
 # segment and clip files pair (X.mp4 + X_R.mp4) and verify, no frame is
 # lost on either track, the front keeps recording while the rear camera
 # is gone and the rear resumes when it returns, every closed file has
-# its one catalog line (index/), and a legacy one-stream config keeps its
-# file names and status fields.
+# its one catalog line (index/), which a catalog-rebuild leaves as it is,
+# a file left open by a SIGKILL gets its line at a start half a second
+# later, unasked,
+# and a legacy one-stream config keeps its file names and status fields.
 #
 # Requires: asan-out (./build-asan.sh), python3, ffmpeg with libx264.
 
@@ -459,6 +461,25 @@ done
 "$OUT/raptorctl" rmr timelapse-disable > /dev/null 2>&1
 [ "${TLF:-0}" -ge 2 ] && pass "a timelapse file of $TLF frames, closed" || fail "timelapse frames: $TLF"
 
+echo "--- catalog rebuild ---"
+# Every line rmr wrote agrees with what its file says: a rebuild fixes none
+"$OUT/raptorctl" rmr catalog-rebuild > /dev/null 2>&1
+CR=
+for _ in $(seq 150); do
+	CR=$("$OUT/raptorctl" rmr catalog-status 2> /dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+r = d.get("last_result")
+if d.get("job") == "idle" and r:
+    print("result=%s fixed=%d errors=%d added=%d removed=%d" % (r["result"], r["fixed"], r["errors"], r["added"], r["removed"]))' 2> /dev/null)
+	[ -n "$CR" ] && break
+	sleep 0.2
+done
+case "$CR" in
+	"result=ok fixed=0 errors=0 "*) pass "catalog-rebuild fixes no line rmr wrote ($CR)" ;;
+	*) fail "catalog-rebuild: ${CR:-no result} $("$OUT/raptorctl" rmr catalog-status 2> /dev/null)" ;;
+esac
+
 kill "$RMR_PID"
 wait "$RMR_PID" 2> /dev/null
 RC=$?
@@ -526,6 +547,46 @@ done
 echo "$CAT" | grep -q "tags=-,R " && pass "catalog: lines of both tracks" || fail "catalog tags: $CAT"
 echo "$CAT" | grep -qE "locked=[1-9]" && pass "catalog: the locked files' locked/ lines" ||
 	fail "catalog: no locked/ line ($CAT)"
+
+echo "--- segments rmr never closed: indexed after a restart, unasked ---"
+# A SIGKILL (a crash, a power cut) leaves the open files with no line;
+# the count at the next start finds them and indexes them itself, even
+# when that start comes within the 5 s a job passes over a fresh file
+start rmr-killed "$OUT/rmr" -c "$WORK/multi.conf" -f -d
+RMR_PID=$LAST_PID
+wait_for 15 "len(d['tracks']) == 2 and all(t['file'] and t['frames'] > 0 for t in d['tracks'])" ||
+	fail "rmr not recording again: $(status)"
+KILLED=$(st_get "' '.join(t['file'] for t in d['tracks'])")
+sleep 2
+kill -9 "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
+sleep 0.5 # restarted at once: a watch loop restarts rmr 0-5 s after it dies
+start rmr-after "$OUT/rmr" -c "$WORK/multi.conf" -f -d
+RMR_PID=$LAST_PID
+CS=
+for _ in $(seq 150); do
+	CS=$("$OUT/raptorctl" rmr catalog-status 2> /dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+r = d.get("last_result")
+if d.get("job") == "idle" and r and r["job"] == "index":
+    print("result=%s added=%d unindexed=%d" % (r["result"], r["added"], d["unindexed_files"]))' 2> /dev/null)
+	[ -n "$CS" ] && break
+	sleep 0.2
+done
+case "$CS" in
+	"result=ok added="[1-9]*" unindexed=0") pass "the count at start indexed what the kill left ($CS)" ;;
+	*) fail "no index after the restart: ${CS:-none} $("$OUT/raptorctl" rmr catalog-status 2> /dev/null)" ;;
+esac
+MISS=
+for f in $KILLED; do
+	rel=${f#"$WORK/rec/"}
+	grep -qh " $rel\$" "$WORK"/rec/index/*.idx || MISS="$MISS $rel"
+done
+[ -n "$KILLED" ] && [ -z "$MISS" ] && pass "the killed segments have their lines ($(echo $KILLED | wc -w))" ||
+	fail "killed segments with no line:$MISS (killed: $KILLED)"
+kill "$RMR_PID"
+wait "$RMR_PID" 2> /dev/null
 
 echo "--- legacy single stream ---"
 start rmr-legacy "$OUT/rmr" -c "$WORK/legacy.conf" -f -d

@@ -387,6 +387,7 @@ static int start_segment(rmr_track_t *t)
 	}
 	if (rmr_io_watch(st->io, fd, &t->segment_watch) < 0)
 		RSS_WARN("%s: segment not watched for \"stalled\"", t->ring_name);
+	rmr_catalog_hold(st->catalog, t->segment_path);
 
 	setup_mux_tracks(t->mux, t);
 	rmr_mux_enable_index(t->mux, index_capacity(seg_len), SIDX_GROUP_MS);
@@ -514,6 +515,7 @@ static int open_clip(rmr_track_t *t)
 	}
 	if (rmr_io_watch(st->io, fd, &t->clip_watch) < 0)
 		RSS_WARN("%s: clip not watched for \"stalled\"", t->ring_name);
+	rmr_catalog_hold(st->catalog, t->clip_path);
 
 	t->clip_fd = fd;
 	if (st->direct_io)
@@ -652,6 +654,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 	}
 	if (rmr_io_watch(st->io, fd, &st->tl_watch) < 0)
 		RSS_WARN("timelapse: file not watched, it gets no catalog line");
+	rmr_catalog_hold(st->catalog, st->tl_path);
 
 	st->tl_fd = fd;
 	st->tl_bytes = 0;
@@ -932,6 +935,68 @@ static int open_clip_with_prebuffer(rmr_track_t *t)
 	return 0;
 }
 
+/* ── Catalog jobs ── */
+
+/* The writer has this much queued: the card is behind, the job waits */
+#define CATALOG_BUSY_BYTES (64 * 1024)
+
+static bool catalog_busy(void *ctx)
+{
+	const rmr_state_t *st = ctx;
+	return rmr_io_pending(st->io) > CATALOG_BUSY_BYTES;
+}
+
+static int catalog_status_reply(rmr_state_t *st, char *resp_buf, int resp_buf_size)
+{
+	static const char *const jobs[] = {"idle", "scan", "index", "rebuild"};
+	static const char *const results[] = {"ok", "failed", "stopped"};
+	rmr_cat_status_t s;
+	rmr_catalog_status(st->catalog, &s);
+
+	cJSON *r = cJSON_CreateObject();
+	if (!r)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
+	cJSON_AddBoolToObject(r, "catalog", s.available);
+	cJSON_AddBoolToObject(r, "scanned", s.scanned);
+	cJSON_AddBoolToObject(r, "scan_failed", s.scan_failed);
+	cJSON_AddNumberToObject(r, "unindexed_days", s.unindexed_days);
+	cJSON_AddNumberToObject(r, "unindexed_files", s.unindexed_files);
+	cJSON *keys = cJSON_AddArrayToObject(r, "unindexed_day_keys");
+	for (int i = 0; keys && i < s.nkeys; i++)
+		cJSON_AddItemToArray(keys, cJSON_CreateString(s.unindexed_keys[i]));
+	cJSON_AddBoolToObject(r, "unindexed_day_keys_cut", s.keys_cut);
+	cJSON_AddStringToObject(r, "job", jobs[s.job]);
+	cJSON_AddNumberToObject(r, "done_files", s.done_files);
+	cJSON_AddNumberToObject(r, "total_files", s.total_files);
+	cJSON *last = s.has_last ? cJSON_AddObjectToObject(r, "last_result")
+				 : cJSON_AddNullToObject(r, "last_result");
+	if (s.has_last && last) {
+		cJSON_AddStringToObject(last, "job", jobs[s.last.job]);
+		cJSON_AddStringToObject(last, "result", results[s.last.result]);
+		cJSON_AddNumberToObject(last, "days", s.last.days);
+		cJSON_AddNumberToObject(last, "added", s.last.added);
+		cJSON_AddNumberToObject(last, "fixed", s.last.fixed);
+		cJSON_AddNumberToObject(last, "removed", s.last.removed);
+		cJSON_AddNumberToObject(last, "skipped", s.last.skipped);
+		cJSON_AddNumberToObject(last, "errors", s.last.errors);
+	}
+	return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
+}
+
+static int catalog_job_reply(rmr_state_t *st, rmr_cat_job_t job, char *resp_buf, int resp_buf_size)
+{
+	if (!st->catalog)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "catalog is off");
+	int r = rmr_catalog_job_start(st->catalog, job);
+	if (r == -EBUSY)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "a job is running");
+	if (r == -ENOENT)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "no storage");
+	if (r < 0)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "cannot start the job");
+	return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+}
+
 /* ── Control socket handler ── */
 
 static cJSON *tracks_json(const rmr_state_t *st, const bool *stalled)
@@ -1070,6 +1135,13 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "after_sec", after);
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
+
+	if (strcmp(cmd, "catalog-status") == 0)
+		return catalog_status_reply(st, resp_buf, resp_buf_size);
+	if (strcmp(cmd, "catalog-index") == 0)
+		return catalog_job_reply(st, RMR_CAT_JOB_INDEX, resp_buf, resp_buf_size);
+	if (strcmp(cmd, "catalog-rebuild") == 0)
+		return catalog_job_reply(st, RMR_CAT_JOB_REBUILD, resp_buf, resp_buf_size);
 
 	if (strcmp(cmd, "status") == 0) {
 		static const char *mode_names[] = {"continuous", "motion", "both"};
@@ -2175,6 +2247,10 @@ int main(int argc, char **argv)
 			rmr_catalog_watch(st.catalog, &st.tracks[i].clip_watch);
 		}
 		rmr_catalog_watch(st.catalog, &st.tl_watch);
+		for (int i = 0; i < st.track_count; i++)
+			rmr_catalog_add_track(st.catalog, st.tracks[i].ring_name, st.tracks[i].tag);
+		rmr_catalog_set_busy(st.catalog, catalog_busy, &st);
+		rmr_catalog_set_auto_index(st.catalog, true);
 	}
 	if (st.catalog) {
 		scfg.on_delete = catalog_deleted;
@@ -2289,6 +2365,11 @@ int main(int argc, char **argv)
 	else
 		RSS_INFO("mode=motion — waiting for trigger");
 
+	/* Count what has no line, for catalog-status (nothing to do without
+	 * a card: a later status request starts it) */
+	if (st.catalog)
+		rmr_catalog_job_start(st.catalog, RMR_CAT_JOB_SCAN);
+
 	/* Run main loop */
 	record_loop(&st);
 
@@ -2297,6 +2378,7 @@ int main(int argc, char **argv)
 cleanup:
 	if (st.ctrl)
 		rss_ctrl_destroy(st.ctrl);
+	rmr_catalog_job_stop(st.catalog); /* asks st.io: before it goes */
 	close_all_files(&st);
 	if (st.tl_mux)
 		close_timelapse(&st);

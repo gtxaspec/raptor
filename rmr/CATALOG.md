@@ -3,7 +3,8 @@
 rmr keeps one text line per closed recording file under its storage root,
 so a reader (the WebUI's CGI, a shell) can list and search recordings by
 time, stream, kind and tag without walking the folders. `rmr/rmr_catalog.c`
-keeps the lines.
+keeps the lines, `rmr/rmr_reindex.c` runs the jobs that read them back from
+the files, `rmr/rmr_probe.c` reads a file.
 
 ## Where it is
 
@@ -13,10 +14,17 @@ keeps the lines.
 - One file per day: `{root}/index/YYYY-MM-DD.idx`. The day is the
   `YYYY-MM-DD` folder in the file's path (rmr's day folders, local time).
   A file with no such folder goes to `undated.idx`.
+- So `index/` holds a day file for each day rmr wrote a line to, and keeps
+  it after retention deletes the day's recordings, until an index or a
+  rebuild removes it (see "Jobs"): rmr notes such a day when retention
+  deletes its last recording, or when its count at start-up finds one, and
+  its automatic index removes the day file.
 - Switched off by `[recording] catalog = false`.
 - `index/` is created with the first line written, and the storage root is
   never created by the catalog: with no card nothing is made on the root
   filesystem.
+- `index/skipped.lst`: the files a job found unplayable, one `size path` per
+  line (see "Files a job skips").
 - rmr opens nothing under `index/` through a symbolic link, `index/` itself
   included, and writes only to a regular file with one name. The card can
   be written by anyone who holds it: a link there makes the write fail, it
@@ -54,7 +62,8 @@ Example, two lines of one day file:
 
 ## How lines are written and kept
 
-rmr only appends to a day file; it never rewrites one.
+rmr only appends to a day file. The index and rebuild jobs are the only
+writers that rewrite one.
 
 - One line per closed file, written after the close succeeds (every write
   reached the file and its close-time fsync held). A failed close writes no
@@ -73,16 +82,25 @@ rmr only appends to a day file; it never rewrites one.
   is gone, so rule 3 skips it. A file still open, or closed and not yet
   written, gets its one line at the new path.
 - So a day file can hold lines for files that are gone, and, should a path
-  be used again, two lines with the same path.
+  be used again, two lines with the same path. The next rebuild, or the
+  next index that rewrites the day (one with a file that has no line),
+  compacts it, and an index removes a day file that names no file left
+  (see "Jobs").
 - A catalog that cannot be written logs once per outage and recording goes
   on. rmr's main thread never waits on the catalog's card I/O, except in
-  a lock, which makes one append and can wait for one other append.
+  a lock, which makes one append and can wait for one other append or a
+  job's rename, and in the catalog commands, which run on rmr's main loop
+  and `stat` the root (`catalog-status` also resolves it and reads
+  `/proc/self/mountinfo`): cheap on a card that answers.
 - Files on a card from before the catalog, or recorded while it was off,
-  have no line; rmr adds none for them. Neither does a lock of a file whose
-  line is not among the last 32 lines rmr wrote since it started.
+  have no line until an index job adds one (see "Jobs"); rmr starts one
+  itself when its count at start-up finds such files. Neither does a lock
+  of a file whose line is not among the last 32 lines rmr wrote since it
+  started: the file is counted as unindexed instead.
 - A file rmr did not close (a crash, a power cut: the last segment of a
-  drive on a dashcam) has no line either. So a day file can lack files
-  that are in the day's folders.
+  drive on a dashcam) has no line either, until that index. So a day file
+  can lack files that are in the day's folders; `catalog-status` lists
+  those days (reader rule 5).
 
 ## Reader rules
 
@@ -109,9 +127,15 @@ A reader must:
    time, so the neighbouring days can hold lines inside the window.
 5. For a day with no index file, or an empty one, scan the day folder for
    files (`{root}/YYYY-MM-DD/`, `{root}/clips/YYYY-MM-DD/`) and list them,
-   with the start and length unknown.
-6. Lines are in the order rmr closed the files, not in start order: sort
-   if the order matters.
+   with the start and length unknown, or offer the index job. Do the same
+   for a day that `catalog-status` lists in `unindexed_day_keys`: its day
+   file lacks files that are in its folders (files rmr did not close, or
+   from before the catalog), so list the files that have no line besides
+   the lines. The list names the latest days, at most 32; when
+   `unindexed_day_keys_cut` is true there are more, and a reader that
+   needs an older day compares its folders with its day file.
+6. Lines are in start order after a job. Lines rmr appends afterwards go at
+   the end: sort if the order matters.
 
 ## Searching with BusyBox awk
 
@@ -133,6 +157,176 @@ still dropped by the field checks, or, torn inside its path, by the
 and it does not refuse a `..` or an absolute path outside the roots. A
 reader that serves files applies rules 1 and 3 in full.
 
+## Commands
+
+Through the control socket, as `raptorctl rmr <command>`. rmr must be
+running (recording or timelapse enabled). The commands run on rmr's main
+loop; each `stat`s the root.
+
+| Command | What it does | Reply |
+|---|---|---|
+| `catalog-status` | State, from memory, a `stat` of the root and `/proc/self/mountinfo`: no walk. | the object below |
+| `catalog-index` | Starts the index job. | `{"status":"ok"}` or `{"status":"error","reason":...}` |
+| `catalog-rebuild` | Starts the rebuild job. | the same |
+
+Error reasons: `catalog is off` (`[recording] catalog = false`),
+`a job is running`, `no storage` (the root is not there),
+`cannot start the job` (no thread). Index and rebuild reply when the job is
+queued, not when it is done: poll `catalog-status`.
+
+    {"catalog":true,"scanned":true,"scan_failed":false,"unindexed_days":2,
+     "unindexed_files":57,"unindexed_day_keys":["2026-12-12","2026-12-13"],
+     "unindexed_day_keys_cut":false,"job":"idle","done_files":0,
+     "total_files":0,"last_result":null}
+
+| Field | Meaning |
+|---|---|
+| `catalog` | The catalog is on and the storage root is there. |
+| `scanned` | The two counts are known. False for a moment after start-up or a card change, while rmr counts in the background (listing every day folder and reading every day file), and after a count that failed. While it is false, the counts and the day list below hold only what is known so far (the days counted, and closes that failed), not the card. |
+| `scan_failed` | The last count, or the last job, could not read every day (a folder or a day file that cannot be read) or write one: the counts are not known. rmr does not count again by itself until a status after the card changes; `catalog-index` or `catalog-rebuild` tries again. |
+| `unindexed_days` | Days with at least one recording that has no line. |
+| `unindexed_files` | Those recordings. Skipped files and files being recorded are not counted. |
+| `unindexed_day_keys` | Those days, the latest 32, oldest first: their day files lack recordings that are in their folders (reader rule 5). Partial while `scanned` is false. |
+| `unindexed_day_keys_cut` | There are more such days than listed. |
+| `job` | `idle`, `index` or `rebuild`. The background count is not a job here; the index it starts is. |
+| `done_files`, `total_files` | Progress of the running job; both 0 when idle, and `total_files` 0 while the job is still counting. |
+| `last_result` | `null`, or what the last job since rmr started did. |
+
+`last_result` holds `job` (`index`, `rebuild`), `result` (`ok`; `failed`: a
+folder could not be read or a day file not written, those days are as they
+were; `stopped`: rmr stopped), `days` (day files written or removed),
+`added` (lines for files that had none), `fixed` (lines replaced by what the
+file says), `removed` (lines dropped: no file, torn, malformed, duplicate),
+`skipped` (unplayable files, no line) and `errors` (files or folders that
+could not be read or written). A day file can be rewritten with all of
+`added`, `fixed` and `removed` at 0: its lines were only put in start
+order, which a rebuild does as it writes a day.
+
+## Jobs
+
+One at a time, on one thread at nice 19, day by day; between two files the
+job waits (up to 2 s) while the recorder's writer has more than 64 KB
+queued. Those two keep a job behind the recording. The thread also asks for
+the idle I/O class, which only the CFQ and BFQ schedulers honour (and
+mq-deadline from Linux 5.14); Thingino's kernels use none of them (noop,
+none, or mq-deadline on 5.10), so there it changes nothing. A file rmr does
+not hold, modified in the last 5 s (not ahead of the clock: that is a clock
+that moved) and since rmr started, is passed over, as one rmr may be
+opening: it is neither counted, probed nor skipped, and a count runs again
+6 s after the job that passed it over (once; a job asked for later gets its
+own), timed on the monotonic clock. A file last written before rmr started
+is not one it is opening: the start-up count takes it, or, when it was last
+written in the 2 s before rmr started, the recount a few seconds later, so
+the segment a crash left open gets its line however soon rmr is restarted.
+rmr's start is read on the clock file times come from and taken down to
+even seconds, as FAT keeps them; a job that finds the clock before it
+(stepped back, as NTP does at boot) takes the clock as the start from then
+on. A day's new file is put together in memory, written and flushed to
+`index/YYYY-MM-DD.idx.new`, then renamed over the day file, and the folder
+is flushed. The lines rmr appends to that day while the job works on it are
+carried over: those appended before the job puts the day together are in
+the new file, and those appended after it are appended to the new file
+right after the rename. The rename and that append take the lock that
+orders rmr's appends, so each line lands in one file or the other, once.
+The job takes rmr's other lock only to copy what rmr noted, never over card
+I/O. The job's reads and writes do share the card with the recording.
+
+- **Index** works on the days that have a file with no line. rmr starts it
+  itself when a count (at start-up, or after a card change at the next
+  `catalog-status`) reads every day and finds such files: a file rmr did
+  not close (a crash, a power cut) gets its line at the next start,
+  unasked. After an upgrade, the first start indexes the whole card in the
+  background: on a T31, about 0.15 s per one-minute file, so a week of one
+  track of one-minute files (10,080 files) took about 25 minutes; a week of
+  one track of 5-minute segments (the default) would take about 17 minutes
+  (those files took about 0.5 s each), and two tracks of one-minute files
+  about 50. It keeps one line for each file that exists, as it is, and adds
+  the missing ones. A day with nothing missing has its day file read and
+  its files not probed, and is not rewritten. A day file whose recordings
+  are all gone (no file of the day in any tree, and no line naming a file
+  that exists) is removed. rmr notes such a day when retention deletes its
+  last recording (the job thread then looks in the day's folders, up to
+  their first recording) and when its count finds one, and the index it
+  starts itself removes the day file, so a camera that runs for months
+  without a restart keeps none.
+- **Rebuild** checks every day with a folder or a day file, and rewrites
+  only a day file that differs from what it puts together. A line is kept
+  as rmr wrote it when it agrees with the file: same size, kind and tag;
+  a start within 10 s either side of the file's first capture time (a
+  timelapse: from a day before it to 10 s after, since it opens up to an
+  interval before its first sample); without a capture time, a start that
+  is within 5 s of the name's local time plus a whole number of quarter
+  hours (any zone offset, up to 27 h); and a length within 15 s of the
+  video in the complete fragments (a timelapse: wall time, at least the
+  span between its first and last capture times less 10 s, at most 7
+  days). Otherwise the line is derived again. A day whose files are all
+  gone loses its day file.
+- Both drop the lines of files that are gone, and keep one line for a path
+  that has two.
+- A day that cannot be listed, read or written is left as it is: it counts
+  in `errors`, the job goes on to the next day, and its result is
+  `failed`. A day file that is a link, or not a regular file, is read as
+  no day file, and the job's new file takes its place. A folder there, or
+  at the day's `.new`, is removed when it is empty; one with files in it
+  leaves the day as it is.
+- Both are safe to stop or cut at any point and to run again: each day file
+  is the old one or the new one. A leftover `.new` is removed by the next
+  job.
+- Files rmr has open, or has closed and not yet written the line of, are
+  left alone.
+- Lines for files outside the root (absolute paths) stay while the file
+  exists and lies under one of rmr's storage roots (rule 3). Those files
+  are not listed, so none is added for them.
+- `undated.idx` is not touched.
+
+A job opens the root's folder when it starts and does all its reads and
+writes under that folder, so a card put in the slot while it runs is never
+written by it; a job that finds another card at the root stops with
+`failed`. The status takes another card for a card change when the root's
+device number, the root folder's inode or its mount's id
+(`/proc/self/mountinfo`) differs from the last count's. A card whose mount
+gets the same id, in the same slot, with a root folder of the same inode,
+is taken for the same card: its counts are corrected by the next job.
+rmr does not watch the slot: a card change, or a card put in after rmr
+started, is noticed at the next `catalog-status`, which starts the count
+(and the index after it); until a status is asked, neither runs.
+
+A job looks at `{root}/`, `{root}/clips/`, `{root}/locked/` and
+`{root}/timelapse/`, in their `YYYY-MM-DD/[HH/]` folders, for files named as
+rmr names them: `HH-MM-SS[_tag][.1-9].mp4`. Other files are ignored.
+
+### What a derived line holds
+
+| Field | From | Not exact when |
+|---|---|---|
+| `size` | the file | |
+| `kind` | the tree: `clips/` clip, `timelapse/` timelapse, the root and `locked/` segment | |
+| `tag` | the name | |
+| `stream` | the old line for that path; else the configured track with that tag (no tag: the first track); else `unknown` | the stream settings changed since the recording: the file does not say which ring it came from |
+| `start_us` | the capture time in the first video frame's timecode SEI (`sei_timecode`, on by default); else the old line's start when it agrees with the name; else the name and day folder as local time in the zone set now; else the file's mtime less its length | no SEI and the zone changed since (off by the difference); a second track that attached late shares the first one's name time |
+| `length_us` | segment, clip: the video in the complete fragments. timelapse: last capture time less first; without SEI, the file's mtime less the start, or 0 | |
+
+A clip line, rmr's or a derived one, starts at the clip's first frame,
+the pre-roll's, and lasts as long as the file plays.
+
+A derived segment or timelapse line starts at the capture time of its
+first frame, which can be a little after the open rmr's line gives; the
+tolerances above keep rmr's line.
+
+### Files a job skips
+
+A file with no playable recording in it gets no line: empty, not MP4, no
+`moov`, or not one complete video fragment (cut off before the first one
+ended). rmr logs each (the first 20 of a job), counts them in `skipped`, and
+lists them in `index/skipped.lst` so that they are not counted as unindexed
+again while their size stays the same. Skipped files are not deleted.
+
+A file cut off later (a power cut) gets a line: its size is the file's, its
+length that of the complete fragments.
+
+A file that cannot be read (an I/O error) keeps the line it has; with none
+it stays counted as unindexed, and `errors` counts it.
+
 ## Power cut
 
 rmr's own writes are appends:
@@ -150,7 +344,12 @@ rmr's own writes are appends:
   would delay the closes). Whether a line survives a cut depends on the
   filesystem's own write ordering. Not measured on a card.
 
-The recording itself is not affected.
+A job's rewrite is flushed before its rename, and the folder after it. On
+FAT and exFAT a rename is not guaranteed across a power cut: the day file
+can be the old one, the new one, or gone, and lines rmr appended in the
+moment around the rename can be lost. A day file lost this way shows its
+files as unindexed again (rule 5). The recording itself is not affected,
+and an index or rebuild puts such a day right.
 
 ## Limits
 

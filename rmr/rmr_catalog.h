@@ -2,7 +2,8 @@
  * rmr_catalog.h -- text index of the recordings under one storage root
  *
  * One line per closed file, one file per day: {root}/index/YYYY-MM-DD.idx.
- * The format, the day keys and the reader's rules are in CATALOG.md.
+ * The format, the day keys, the reader's rules and the jobs that index
+ * or rebuild from the files are in CATALOG.md.
  * Best effort: a catalog that cannot open or write is logged and skipped;
  * recording goes on without it.
  */
@@ -55,7 +56,7 @@ void rmr_catalog_close(rmr_catalog_t *c);
 
 /* Another storage root whose files can have lines (clips on another
  * card): an absolute path in a line is believed only under the root or
- * one of these. Call before the first find. */
+ * one of these. Call before the first job or find. */
 void rmr_catalog_add_root(rmr_catalog_t *c, const char *root);
 
 /* Append the file's line to its day's index, on the card, before it
@@ -72,6 +73,10 @@ int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row);
 int rmr_catalog_find(rmr_catalog_t *c, const rmr_cat_query_t *q, rmr_catalog_visit_fn fn,
 		     void *ctx);
 
+/* A file was opened for recording: the jobs leave it alone until its
+ * close (rmr_catalog_close_file) has written its line. */
+void rmr_catalog_hold(rmr_catalog_t *c, const char *path);
+
 /* A file was deleted. Nothing is written: its line stays, and readers
  * pass over a line whose file is gone (CATALOG.md). Memory only, so a
  * delete never waits for the card. */
@@ -79,7 +84,7 @@ void rmr_catalog_forget(rmr_catalog_t *c, const char *path);
 
 /* A file moved (a lock): its line is appended again with the new path.
  * One append; the old line's file is gone. A line rmr did not write
- * since it started is not known, and none is appended. */
+ * since it started is not known: the file is counted as unindexed. */
 void rmr_catalog_moved(rmr_catalog_t *c, const char *from, const char *to);
 
 /* The closes of the files that report to w (rmr_io_watch) can write
@@ -93,5 +98,79 @@ void rmr_catalog_watch(rmr_catalog_t *c, rmr_io_watch_t *w);
  * line. c may be NULL: then only the close. */
 void rmr_catalog_close_file(rmr_io_t *io, int fd, rmr_io_watch_t *w, rmr_catalog_t *c,
 			    const rmr_cat_row_t *row);
+
+/* ── Jobs: the catalog from the files on the card ── */
+
+typedef enum {
+	RMR_CAT_JOB_IDLE,
+	RMR_CAT_JOB_SCAN,    /* count the files with no line; writes nothing */
+	RMR_CAT_JOB_INDEX,   /* add lines for those */
+	RMR_CAT_JOB_REBUILD, /* rewrite every day file from the files */
+} rmr_cat_job_t;
+
+typedef enum {
+	RMR_CAT_OK,
+	RMR_CAT_FAILED,	 /* a folder could not be read or a day file not written */
+	RMR_CAT_STOPPED, /* rmr was stopping */
+} rmr_cat_result_t;
+
+/* What the last index or rebuild did */
+typedef struct {
+	rmr_cat_job_t job;
+	rmr_cat_result_t result;
+	int days;    /* day files written or removed */
+	int added;   /* lines for files that had none */
+	int fixed;   /* lines replaced by what the file says */
+	int removed; /* lines dropped: no file, torn, malformed, duplicate */
+	int skipped; /* files left without a line: not playable */
+	int errors;  /* files or folders that could not be read or written */
+} rmr_cat_report_t;
+
+#define RMR_CAT_DAYS_LISTED 32
+
+typedef struct {
+	bool available;	  /* the storage root is there */
+	bool scanned;	  /* the unindexed counts are known */
+	bool scan_failed; /* the last count could not read every day */
+	int unindexed_days, unindexed_files;
+	/* Those days, the latest RMR_CAT_DAYS_LISTED, oldest first; cut when
+	 * there are more */
+	char unindexed_keys[RMR_CAT_DAYS_LISTED][16];
+	int nkeys;
+	bool keys_cut;
+	rmr_cat_job_t job; /* index or rebuild, queued or running; else idle */
+	int done_files, total_files;
+	bool has_last;
+	rmr_cat_report_t last;
+} rmr_cat_status_t;
+
+/* The recorded tracks, to name the stream of a file from its tag; call
+ * before the first job. ring and tag strings are copied. */
+void rmr_catalog_add_track(rmr_catalog_t *c, const char *ring, const char *tag);
+
+/* Asked between files: true while the recorder's writer is behind, and
+ * the job waits (up to 2 s a file). Runs on the job thread. */
+void rmr_catalog_set_busy(rmr_catalog_t *c, bool (*busy)(void *ctx), void *ctx);
+
+/* A count (at start-up, or at the first status after a card change)
+ * that finds files with no line, or day files that name no file left,
+ * starts the index job itself: a file rmr did not close (a crash, a
+ * power cut) gets its line without being asked. Off until set. */
+void rmr_catalog_set_auto_index(rmr_catalog_t *c, bool on);
+
+/* Start a job on the background thread. A scan gives way to an index or
+ * a rebuild. 0, -EBUSY while one of those is queued or running, -ENOENT
+ * with no storage root, or -errno when no thread starts. */
+int rmr_catalog_job_start(rmr_catalog_t *c, rmr_cat_job_t job);
+
+/* Wait until no job is queued or running */
+void rmr_catalog_job_wait(rmr_catalog_t *c);
+
+/* Stop the running job (between two files) and end its thread */
+void rmr_catalog_job_stop(rmr_catalog_t *c);
+
+/* From memory, a stat of the root and /proc/self/mountinfo: no walk.
+ * Starts the scan when the counts are not known and the root is there. */
+void rmr_catalog_status(rmr_catalog_t *c, rmr_cat_status_t *out);
 
 #endif /* RMR_CATALOG_H */

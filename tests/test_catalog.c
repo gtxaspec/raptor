@@ -282,7 +282,7 @@ TEST catalog_forget_and_move_follow_the_files(void)
 	rmr_catalog_close(c);
 
 	/* a lock of a file whose line this run did not write appends nothing:
-	 * the line is not known */
+	 * the line is not known (the index job adds one) */
 	c = rmr_catalog_open(root);
 	ASSERT(c != NULL);
 	char a2[320];
@@ -475,6 +475,10 @@ TEST catalog_bad_input_refused(void)
 	rmr_cat_row_t nc = {RMR_CAT_SEGMENT, "main", "", under, T0, MIN, 10};
 	ASSERT(rmr_catalog_write(c, &nc) < 0);
 	ASSERT(access(gone, F_OK) != 0);
+	rmr_cat_status_t st;
+	rmr_catalog_status(c, &st);
+	ASSERT(!st.available && !st.scanned);
+	ASSERT_EQ(-ENOENT, rmr_catalog_job_start(c, RMR_CAT_JOB_INDEX));
 	rmr_catalog_close(c);
 	ASSERT(rmr_catalog_open("") == NULL);
 	root_free();

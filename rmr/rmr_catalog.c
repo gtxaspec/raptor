@@ -12,21 +12,22 @@
  * path (rmr's day folders), or "undated". CATALOG.md has the reader's
  * rules.
  *
- * rmr only appends. A delete writes nothing (a reader passes over a line
- * whose file is gone) and a lock appends the line again with the new
- * path.
+ * The recorder only appends. A delete writes nothing (a reader passes
+ * over a line whose file is gone) and a lock appends the line again with
+ * the new path. Only the jobs (rmr_reindex.c) rewrite a day file, put
+ * together aside and renamed over it.
  *
  * Every file under index/ is opened through a descriptor of index/ that
  * is not a symbolic link, and is itself never one: the card can be
  * written by anyone who holds it.
  *
  * Threads: the close lines come from the io sync thread, deletes from the
- * storage cleanup thread, closes and locks from the main thread. c->lock
- * guards memory only and is never held over card I/O; c->append orders
- * the appends.
+ * storage cleanup thread, holds, locks and status from the main thread,
+ * and the jobs run on their own. c->lock guards memory only and is never
+ * held over card I/O; c->append orders the appends and a job's rename.
  */
 
-#include "rmr_catalog.h"
+#include "rmr_catalog_int.h"
 
 #include "rmr_io.h"
 
@@ -37,67 +38,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-#define CAT_PATH   512	/* a path or a day file name */
-#define CAT_LINE   1024 /* a whole line, path included */
-#define CAT_KEY	   16	/* "YYYY-MM-DD", "undated" */
-#define CAT_RECENT 32	/* lines rmr wrote last, for a lock to find */
-#define CAT_ROOTS  4	/* storage roots besides the catalog's own */
-
-/* A parsed line; strings are copies */
-typedef struct {
-	long long start_us, length_us;
-	unsigned long long size;
-	rmr_cat_kind_t kind;
-	char stream[64];
-	char tag[64];
-	char path[CAT_PATH];
-} rmr_cat_line_t;
-
-/* A file closed and not yet written: the line's fields until the io sync
- * thread says how the close went */
-typedef struct cat_hold {
-	struct cat_hold *next;
-	bool closing; /* its close is queued */
-	bool gone;    /* deleted meanwhile: no line */
-	rmr_io_watch_t *w;
-	uint32_t num; /* the close's number on w */
-	rmr_cat_kind_t kind;
-	int64_t start_us, length_us;
-	uint64_t size;
-	char stream[64];
-	char tag[64];
-	char path[CAT_PATH]; /* where it is now: a lock moves it */
-} cat_hold_t;
-
-struct rmr_catalog {
-	char root[256];
-	char dir[280];
-	/* Never held over card I/O: the holds, the lines rmr wrote last.
-	 * The recorder's main thread takes only this. */
-	pthread_mutex_t lock;
-	/* One append at a time; taken before lock, never while it is held */
-	pthread_mutex_t append;
-	bool warned; /* append: a failure is logged until the next success */
-	cat_hold_t *holds;
-
-	/* The lines rmr wrote last, for a lock that moves one */
-	char *recent[CAT_RECENT];
-	int recent_at;
-
-	/* Other storage roots (clips on another card): an absolute path in
-	 * a line is believed only under one of them or the root. Set
-	 * before the first find; read without the lock. */
-	char roots[CAT_ROOTS][256];
-	int nroots;
-};
 
 static const char *const kind_names[] = {"segment", "clip", "timelapse"};
 
@@ -111,6 +56,52 @@ static void fail_log(rmr_catalog_t *c, const char *what, int err)
 		 strerror(err));
 }
 
+int strs_add(strs_t *s, const char *str)
+{
+	if (s->n == s->cap) {
+		int cap = s->cap ? s->cap * 2 : 16;
+		char **v = realloc(s->v, (size_t)cap * sizeof(*v));
+		if (!v)
+			return -1;
+		s->v = v;
+		s->cap = cap;
+	}
+	char *d = strdup(str);
+	if (!d)
+		return -1;
+	s->v[s->n++] = d;
+	return 0;
+}
+
+void strs_drop(strs_t *s, int i)
+{
+	free(s->v[i]);
+	s->v[i] = s->v[--s->n];
+}
+
+void strs_free(strs_t *s)
+{
+	for (int i = 0; i < s->n; i++)
+		free(s->v[i]);
+	free(s->v);
+	*s = (strs_t){0};
+}
+
+void strs_take(strs_t *s, const char *str)
+{
+	for (int i = s->n - 1; i >= 0; i--)
+		if (!strcmp(s->v[i], str))
+			strs_drop(s, i);
+}
+
+bool strs_has(const strs_t *s, const char *str)
+{
+	for (int i = 0; i < s->n; i++)
+		if (!strcmp(s->v[i], str))
+			return true;
+	return false;
+}
+
 static bool token_ok(const char *s)
 {
 	if (!s || !*s)
@@ -122,7 +113,7 @@ static bool token_ok(const char *s)
 }
 
 /* The path relative to the root, or the path itself when it lies outside */
-static void cat_rel_of(const rmr_catalog_t *c, const char *path, char *out, size_t cap)
+void cat_rel_of(const rmr_catalog_t *c, const char *path, char *out, size_t cap)
 {
 	size_t n = strlen(c->root);
 	if (n && strncmp(path, c->root, n) == 0 && path[n] == '/') {
@@ -141,7 +132,7 @@ static bool under(const char *path, const char *dir)
 	return n && !strncmp(path, dir, n) && path[n] == '/';
 }
 
-static bool cat_path_ok(const rmr_catalog_t *c, const char *path)
+bool cat_path_ok(const rmr_catalog_t *c, const char *path)
 {
 	size_t n = strlen(path);
 	if (n < 4 || strcmp(path + n - 4, ".mp4"))
@@ -165,7 +156,7 @@ static bool cat_path_ok(const rmr_catalog_t *c, const char *path)
 	return false;
 }
 
-static bool cat_is_day(const char *s, size_t n)
+bool cat_is_day(const char *s, size_t n)
 {
 	if (n != 10)
 		return false;
@@ -181,7 +172,7 @@ static bool cat_is_day(const char *s, size_t n)
 }
 
 /* The day key of a relative path: its first YYYY-MM-DD folder */
-static void cat_day_key(const char *rel, char *out, size_t cap)
+void cat_day_key(const char *rel, char *out, size_t cap)
 {
 	const char *p = rel;
 	for (;;) {
@@ -197,19 +188,19 @@ static void cat_day_key(const char *rel, char *out, size_t cap)
 	snprintf(out, cap, "undated");
 }
 
-static void cat_day_name(const char *key, char *out, size_t cap)
+void cat_day_name(const char *key, char *out, size_t cap)
 {
 	snprintf(out, cap, "%s.idx", key);
 }
 
-static const char *cat_kind_name(rmr_cat_kind_t k)
+const char *cat_kind_name(rmr_cat_kind_t k)
 {
 	return (unsigned)k <= RMR_CAT_TIMELAPSE ? kind_names[k] : NULL;
 }
 
 /* ── Files under index/ ── */
 
-static int cat_dir_open(const rmr_catalog_t *c, bool make)
+int cat_dir_open(const rmr_catalog_t *c, bool make)
 {
 	/* Only index/, never the root above it: with no card that would put
 	 * the folder, and then the recordings, on the root filesystem.
@@ -219,7 +210,7 @@ static int cat_dir_open(const rmr_catalog_t *c, bool make)
 	return open(c->dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-static int cat_open(int dfd, const char *name, int flags)
+int cat_open(int dfd, const char *name, int flags)
 {
 	struct stat st;
 	if (flags & O_EXCL) {
@@ -253,7 +244,7 @@ static int cat_open(int dfd, const char *name, int flags)
 	return fd;
 }
 
-static FILE *cat_fopen_read(int dfd, const char *name)
+FILE *cat_fopen_read(int dfd, const char *name)
 {
 	int fd = cat_open(dfd, name, O_RDONLY);
 	if (fd < 0)
@@ -293,7 +284,7 @@ static bool take_number(const char **s, unsigned long long max, unsigned long lo
 }
 
 /* A complete line, no newline, or false */
-static bool cat_parse_line(const char *line, rmr_cat_line_t *p)
+bool cat_parse_line(const char *line, rmr_cat_line_t *p)
 {
 	unsigned long long start, length, size;
 	char kind[16], tag[64];
@@ -318,7 +309,7 @@ static bool cat_parse_line(const char *line, rmr_cat_line_t *p)
 }
 
 /* A line with no newline is torn and is not returned */
-static bool cat_next_line(FILE *f, char *out, size_t cap, int *bad)
+bool cat_next_line(FILE *f, char *out, size_t cap, int *bad)
 {
 	size_t n = 0;
 	bool skip = false;
@@ -377,7 +368,195 @@ static bool row_copy(cat_hold_t *f, const rmr_cat_row_t *row)
 	       snprintf(f->path, sizeof(f->path), "%s", row->path) < (int)sizeof(f->path);
 }
 
-/* ── Lock held: holds and the lines rmr wrote last ── */
+/* ── Lock held: holds, counts and what a job is told ── */
+
+static uint32_t path_hash(const char *s)
+{
+	uint32_t h = 2166136261u; /* FNV-1a */
+	for (; *s; s++)
+		h = (h ^ (uint8_t)*s) * 16777619u;
+	return h;
+}
+
+static cat_day_t *day_find(rmr_catalog_t *c, const char *key)
+{
+	for (int i = 0; i < c->ndays; i++)
+		if (!strcmp(c->days[i].key, key))
+			return &c->days[i];
+	return NULL;
+}
+
+static void day_drop(rmr_catalog_t *c, cat_day_t *d)
+{
+	free(d->h);
+	*d = c->days[--c->ndays];
+}
+
+void cat_day_drop_locked(rmr_catalog_t *c, int i)
+{
+	day_drop(c, &c->days[i]);
+}
+
+static void day_add(rmr_catalog_t *c, const char *key, uint32_t h)
+{
+	cat_day_t *d = day_find(c, key);
+	if (!d) {
+		if (c->ndays == c->days_cap) {
+			int cap = c->days_cap ? c->days_cap * 2 : 16;
+			cat_day_t *v = realloc(c->days, (size_t)cap * sizeof(*v));
+			if (!v)
+				return;
+			c->days = v;
+			c->days_cap = cap;
+		}
+		d = &c->days[c->ndays++];
+		*d = (cat_day_t){0};
+		snprintf(d->key, sizeof(d->key), "%s", key);
+	}
+	if (d->n == d->cap) {
+		int cap = d->cap ? d->cap * 2 : 16;
+		uint32_t *v = realloc(d->h, (size_t)cap * sizeof(*v));
+		if (!v) {
+			if (!d->n)
+				day_drop(c, d);
+			return;
+		}
+		d->h = v;
+		d->cap = cap;
+	}
+	d->h[d->n++] = h;
+}
+
+/* Takes rel off its day's count; whether it was on it */
+static bool day_take(rmr_catalog_t *c, const char *rel)
+{
+	char key[CAT_KEY];
+	cat_day_key(rel, key, sizeof(key));
+	cat_day_t *d = day_find(c, key);
+	if (!d)
+		return false;
+	uint32_t h = path_hash(rel);
+	for (int i = 0; i < d->n; i++)
+		if (d->h[i] == h) {
+			d->h[i] = d->h[--d->n];
+			if (!d->n)
+				day_drop(c, d);
+			return true;
+		}
+	return false;
+}
+
+/* One lookup of the day, then its hashes in one array: the main thread
+ * waits on this lock */
+void cat_day_set_locked(rmr_catalog_t *c, const char *key, const strs_t *rels)
+{
+	cat_day_t *d = day_find(c, key);
+	if (d)
+		day_drop(c, d);
+	if (!rels->n)
+		return;
+	uint32_t *h = malloc((size_t)rels->n * sizeof(*h));
+	if (!h)
+		return;
+	for (int i = 0; i < rels->n; i++)
+		h[i] = path_hash(rels->v[i]);
+	if (c->ndays == c->days_cap) {
+		int cap = c->days_cap ? c->days_cap * 2 : 16;
+		cat_day_t *v = realloc(c->days, (size_t)cap * sizeof(*v));
+		if (!v) {
+			free(h);
+			return;
+		}
+		c->days = v;
+		c->days_cap = cap;
+	}
+	d = &c->days[c->ndays++];
+	*d = (cat_day_t){.h = h, .n = rels->n, .cap = rels->n};
+	snprintf(d->key, sizeof(d->key), "%s", key);
+}
+
+/* A file has no line: its close or the line's write failed */
+void cat_mark_unindexed_locked(rmr_catalog_t *c, const char *rel)
+{
+	char key[CAT_KEY];
+	cat_day_key(rel, key, sizeof(key));
+	if (!strcmp(key, "undated"))
+		return;
+	if (!strcmp(key, c->ev.key)) {
+		strs_take(&c->ev.removed, rel); /* made again since */
+		if (!strs_has(&c->ev.lost, rel))
+			strs_add(&c->ev.lost, rel);
+	}
+	day_take(c, rel);
+	day_add(c, key, path_hash(rel));
+}
+
+void cat_ev_clear_locked(rmr_catalog_t *c)
+{
+	for (int i = 0; i < c->ev.nwritten; i++)
+		free(c->ev.written[i].line);
+	free(c->ev.written);
+	c->ev.written = NULL;
+	c->ev.nwritten = c->ev.written_cap = 0;
+	strs_free(&c->ev.removed);
+	strs_free(&c->ev.lost);
+}
+
+static bool line_path(const char *line, char *out, size_t cap)
+{
+	rmr_cat_line_t p;
+	if (!cat_parse_line(line, &p))
+		return false;
+	snprintf(out, cap, "%s", p.path);
+	return true;
+}
+
+/* An earlier note of the same file is superseded */
+static void ev_unwrite(rmr_catalog_t *c, const char *rel)
+{
+	char path[CAT_PATH];
+	for (int i = c->ev.nwritten - 1; i >= 0; i--)
+		if (line_path(c->ev.written[i].line, path, sizeof(path)) && !strcmp(path, rel)) {
+			free(c->ev.written[i].line);
+			memmove(&c->ev.written[i], &c->ev.written[i + 1],
+				(size_t)(c->ev.nwritten - i - 1) * sizeof(c->ev.written[0]));
+			c->ev.nwritten--;
+		}
+}
+
+static void ev_removed(rmr_catalog_t *c, const char *rel)
+{
+	char key[CAT_KEY];
+	cat_day_key(rel, key, sizeof(key));
+	if (strcmp(key, c->ev.key))
+		return;
+	ev_unwrite(c, rel);
+	strs_take(&c->ev.lost, rel);
+	if (!strs_has(&c->ev.removed, rel))
+		strs_add(&c->ev.removed, rel);
+}
+
+/* line has no newline */
+static void ev_written(rmr_catalog_t *c, const char *key, const char *rel, const char *line)
+{
+	if (strcmp(key, c->ev.key))
+		return;
+	strs_take(&c->ev.removed, rel);
+	strs_take(&c->ev.lost, rel);
+	ev_unwrite(c, rel);
+	if (c->ev.nwritten == c->ev.written_cap) {
+		int cap = c->ev.written_cap ? c->ev.written_cap * 2 : 16;
+		cat_note_t *v = realloc(c->ev.written, (size_t)cap * sizeof(*v));
+		if (!v)
+			return;
+		c->ev.written = v;
+		c->ev.written_cap = cap;
+	}
+	char *d = strdup(line);
+	if (!d)
+		return;
+	c->ev.written[c->ev.nwritten++] = (cat_note_t){.line = d, .seq = ++c->ev.seq};
+}
 
 static void recent_add(rmr_catalog_t *c, const char *line)
 {
@@ -400,6 +579,37 @@ static bool recent_find(const rmr_catalog_t *c, const char *rel, rmr_cat_line_t 
 	return false;
 }
 
+int cat_skip_find_locked(const rmr_catalog_t *c, const char *rel)
+{
+	for (int i = 0; i < c->nskips; i++)
+		if (!strcmp(c->skips[i].rel, rel))
+			return i;
+	return -1;
+}
+
+void cat_skip_drop_locked(rmr_catalog_t *c, int i)
+{
+	free(c->skips[i].rel);
+	c->skips[i] = c->skips[--c->nskips];
+}
+
+int cat_skip_add_locked(rmr_catalog_t *c, const char *rel, unsigned long long size)
+{
+	if (c->nskips == c->skips_cap) {
+		int cap = c->skips_cap ? c->skips_cap * 2 : 16;
+		cat_skip_t *v = realloc(c->skips, (size_t)cap * sizeof(*v));
+		if (!v)
+			return -1;
+		c->skips = v;
+		c->skips_cap = cap;
+	}
+	char *d = strdup(rel);
+	if (!d)
+		return -1;
+	c->skips[c->nskips++] = (cat_skip_t){.size = size, .rel = d};
+	return 0;
+}
+
 static cat_hold_t *hold_find(const rmr_catalog_t *c, const char *rel, bool closing_too)
 {
 	for (cat_hold_t *h = c->holds; h; h = h->next) {
@@ -411,6 +621,11 @@ static cat_hold_t *hold_find(const rmr_catalog_t *c, const char *rel, bool closi
 			return h;
 	}
 	return NULL;
+}
+
+bool cat_held_locked(const rmr_catalog_t *c, const char *rel)
+{
+	return hold_find(c, rel, true) != NULL;
 }
 
 static cat_hold_t *hold_add(rmr_catalog_t *c, const char *path)
@@ -476,16 +691,24 @@ static int append_line(rmr_catalog_t *c, const char *key, const char *line, int 
 	return 0;
 }
 
-/* c->append held, c->lock not: append a file's line and keep it */
+/* c->append held, c->lock not: append a file's line and note it */
 static int write_file_line(rmr_catalog_t *c, const char *key, char *line, int l)
 {
 	int ret = append_line(c, key, line, l);
 	line[l - 1] = '\0';
+	char rel[CAT_PATH];
+	bool named = line_path(line, rel, sizeof(rel));
+	pthread_mutex_lock(&c->lock);
 	if (ret == 0) {
-		pthread_mutex_lock(&c->lock);
 		recent_add(c, line);
-		pthread_mutex_unlock(&c->lock);
+		if (named) {
+			day_take(c, rel); /* counted before a lock wrote it */
+			ev_written(c, key, rel, line);
+		}
+	} else if (named) {
+		cat_mark_unindexed_locked(c, rel);
 	}
+	pthread_mutex_unlock(&c->lock);
 	return ret;
 }
 
@@ -502,17 +725,49 @@ rmr_catalog_t *rmr_catalog_open(const char *root)
 	snprintf(c->dir, sizeof(c->dir), "%s/index", c->root);
 	pthread_mutex_init(&c->lock, NULL);
 	pthread_mutex_init(&c->append, NULL);
+	/* monotonic: NTP steps the wall clock back at boot, which would
+	 * hold a timed wait back by as much */
+	pthread_condattr_t ca;
+	pthread_condattr_init(&ca);
+	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+	pthread_cond_init(&c->wake, &ca);
+	pthread_condattr_destroy(&ca);
+	pthread_cond_init(&c->idle, NULL);
+	c->fresh_s = 5;
+	c->open_ns = cat_file_clock_ns();
 	return c;
+}
+
+int64_t cat_file_clock_ns(void)
+{
+	struct timespec ts;
+#ifdef CLOCK_REALTIME_COARSE
+	if (clock_gettime(CLOCK_REALTIME_COARSE, &ts) != 0)
+#endif
+		clock_gettime(CLOCK_REALTIME, &ts);
+	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 void rmr_catalog_close(rmr_catalog_t *c)
 {
 	if (!c)
 		return;
+	rmr_catalog_job_stop(c);
 	while (c->holds)
 		hold_del(c, c->holds);
+	while (c->nskips)
+		cat_skip_drop_locked(c, 0);
+	free(c->skips);
+	while (c->ndays)
+		day_drop(c, &c->days[0]);
+	free(c->days);
+	strs_free(&c->gone);
+	strs_free(&c->check);
 	for (int i = 0; i < CAT_RECENT; i++)
 		free(c->recent[i]);
+	cat_ev_clear_locked(c);
+	pthread_cond_destroy(&c->idle);
+	pthread_cond_destroy(&c->wake);
 	pthread_mutex_destroy(&c->append);
 	pthread_mutex_destroy(&c->lock);
 	free(c);
@@ -544,6 +799,15 @@ int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row)
 	return ret;
 }
 
+void rmr_catalog_hold(rmr_catalog_t *c, const char *path)
+{
+	if (!c || !path)
+		return;
+	pthread_mutex_lock(&c->lock);
+	hold_add(c, path);
+	pthread_mutex_unlock(&c->lock);
+}
+
 void rmr_catalog_forget(rmr_catalog_t *c, const char *path)
 {
 	if (!c || !path)
@@ -553,7 +817,18 @@ void rmr_catalog_forget(rmr_catalog_t *c, const char *path)
 	pthread_mutex_lock(&c->lock);
 	cat_hold_t *h = hold_find(c, rel, true);
 	if (h)
-		h->gone = true; /* its close writes no line */
+		h->gone = true;
+	ev_removed(c, rel);
+	int s = cat_skip_find_locked(c, rel);
+	if (s >= 0)
+		cat_skip_drop_locked(c, s);
+	day_take(c, rel); /* a file that had no line is one less to index */
+	/* the day's last file, maybe: the job thread looks at its folders */
+	char key[CAT_KEY];
+	cat_day_key(rel, key, sizeof(key));
+	if (c->thr_started && strcmp(key, "undated") && !strs_has(&c->check, key) &&
+	    c->check.n < 64 && strs_add(&c->check, key) == 0)
+		pthread_cond_signal(&c->wake);
 	pthread_mutex_unlock(&c->lock);
 }
 
@@ -561,8 +836,9 @@ void rmr_catalog_moved(rmr_catalog_t *c, const char *from, const char *to)
 {
 	if (!c || !from || !to)
 		return;
-	char rel[CAT_PATH];
+	char rel[CAT_PATH], to_rel[CAT_PATH];
 	cat_rel_of(c, from, rel, sizeof(rel));
+	cat_rel_of(c, to, to_rel, sizeof(to_rel));
 	/* c->append first: a close writing this file's line is done with it */
 	pthread_mutex_lock(&c->append);
 	pthread_mutex_lock(&c->lock);
@@ -575,9 +851,14 @@ void rmr_catalog_moved(rmr_catalog_t *c, const char *from, const char *to)
 			held = true;
 		}
 	}
-	/* a line rmr did not write since it started is not known: none */
+	ev_removed(c, rel);
 	rmr_cat_line_t p;
 	bool found = !held && recent_find(c, rel, &p);
+	if (!held && !found) {
+		/* no line rmr knows of: the file is one to index, at its new path */
+		day_take(c, rel);
+		cat_mark_unindexed_locked(c, to_rel);
+	}
 	pthread_mutex_unlock(&c->lock);
 	if (found) {
 		cat_hold_t f = {.kind = p.kind,
@@ -787,16 +1068,20 @@ static void close_done(rmr_io_watch_t *w, uint32_t num, bool ok)
 	cat_hold_t *h = c->holds;
 	while (h && !(h->closing && h->w == w && h->num == num))
 		h = h->next;
-	char key[CAT_KEY], line[CAT_LINE];
+	char key[CAT_KEY], line[CAT_LINE], rel[CAT_PATH];
 	int l = -1;
 	if (h && !h->gone) {
-		if (ok) /* at the path a lock has moved it to */
+		cat_rel_of(c, h->path, rel, sizeof(rel)); /* where a lock has moved it */
+		if (ok)
 			l = format_line(c, h, line, sizeof(line), key, sizeof(key));
 		else
 			RSS_DEBUG("catalog: no line for %s, its close failed", h->path);
+		if (l < 0)
+			cat_mark_unindexed_locked(c, rel);
 	}
 	pthread_mutex_unlock(&c->lock);
-	/* The hold stays until the line is there: a lock waits on c->append */
+	/* The hold stays until the line is there: a job leaves the file
+	 * alone meanwhile, and a lock waits on c->append */
 	if (l > 0)
 		write_file_line(c, key, line, l);
 	pthread_mutex_lock(&c->lock);
@@ -838,6 +1123,8 @@ void rmr_catalog_close_file(rmr_io_t *io, int fd, rmr_io_watch_t *w, rmr_catalog
 		h->closing = true;
 		h->w = w;
 		h->num = num;
+	} else {
+		cat_mark_unindexed_locked(c, rel);
 	}
 	pthread_mutex_unlock(&c->lock);
 	if (rmr_io_close(io, fd) == num || !h)
@@ -845,5 +1132,6 @@ void rmr_catalog_close_file(rmr_io_t *io, int fd, rmr_io_watch_t *w, rmr_catalog
 	/* fd reports to no watch: no word of its close will come */
 	pthread_mutex_lock(&c->lock);
 	hold_del(c, h);
+	cat_mark_unindexed_locked(c, rel);
 	pthread_mutex_unlock(&c->lock);
 }

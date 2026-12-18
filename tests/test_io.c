@@ -78,8 +78,13 @@ int __wrap_fdatasync(int fd)
 	return __real_fdatasync(fd);
 }
 
+/* Another suite's way into a flush (test_reindex.c) */
+void (*test_fsync_hook)(int fd);
+
 int __wrap_fsync(int fd)
 {
+	if (test_fsync_hook)
+		test_fsync_hook(fd);
 	if (sync_delay_ms)
 		usleep((useconds_t)sync_delay_ms * 1000);
 	log_sync('f', fd);
