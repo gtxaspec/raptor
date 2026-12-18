@@ -783,9 +783,20 @@ static bool is_rec_mp4(const char *n)
 	return strcmp(p, ".mp4") == 0;
 }
 
+/* A lock that found the card full: free by the recordings' limit, as an
+ * open does. errno is kept for the caller when nothing was freed. */
+static bool room_freed(rmr_storage_t *room)
+{
+	int err = errno;
+	bool freed = err == ENOSPC && room && enforce_when_full(room) > 0;
+	errno = err;
+	return freed;
+}
+
 /* Moves a recording into the locked tree, keeping its YYYY-MM-DD[/HH]/name
  * part. The same filesystem: a rename, so an open file goes on being written. */
-int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *out, int out_size)
+int rmr_storage_lock_file(const rmr_storage_t *locked, rmr_storage_t *room, const char *path,
+			  char *out, int out_size)
 {
 	if (!locked || !path || !out)
 		return -1;
@@ -823,8 +834,19 @@ int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *o
 	char dir[512];
 	snprintf(dir, sizeof(dir), "%s", dst);
 	*strrchr(dir, '/') = '\0';
-	rss_mkdir_p(dir);
-	if (rename(path, dst) < 0)
+	/* Held open while it moves: freeing room deletes no file rmr holds
+	 * open, and this one is in the tree that frees. */
+	int hold = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (hold < 0 && errno == ENOENT)
+		return -1; /* gone: nothing to lock, no folder to make for it */
+	bool moved = (rss_mkdir_p(dir) == 0 || (room_freed(room) && rss_mkdir_p(dir) == 0)) &&
+		     (rename(path, dst) == 0 || (room_freed(room) && rename(path, dst) == 0));
+	if (hold >= 0) {
+		int err = errno;
+		close(hold);
+		errno = err;
+	}
+	if (!moved)
 		return -1;
 	snprintf(out, (size_t)out_size, "%s", dst);
 	return 0;

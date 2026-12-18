@@ -238,7 +238,7 @@ static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
 	if (*locked || !path[0] || !st->lock_storage)
 		return false;
 	char dst[256];
-	int r = rmr_storage_lock_file(st->lock_storage, path, dst, sizeof(dst));
+	int r = rmr_storage_lock_file(st->lock_storage, st->storage, path, dst, sizeof(dst));
 	if (r < 0) {
 		if (errno != ENOENT)
 			RSS_WARN("lock %s: %m", path);
@@ -251,9 +251,18 @@ static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
 	return r == 0;
 }
 
-/* The segment being written and the one before it, on every track */
+/* The segment being written and the one before it, on every track. All
+ * are held open until each is moved: a lock on a full card frees room by
+ * the limit, which deletes no open file, and the ones before the segments
+ * are closed. */
 static int lock_now(rmr_state_t *st, int after_sec)
 {
+	int hold[RMR_MAX_TRACKS], held = 0;
+	for (int i = 0; i < st->track_count; i++) {
+		rmr_track_t *t = &st->tracks[i];
+		if (!t->prev_locked && t->prev_path[0])
+			hold[held++] = open(t->prev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	}
 	int n = 0;
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
@@ -263,6 +272,9 @@ static int lock_now(rmr_state_t *st, int after_sec)
 		if (lock_file(st, t->prev_path, sizeof(t->prev_path), &t->prev_locked))
 			n++;
 	}
+	while (held > 0)
+		if (hold[--held] >= 0)
+			close(hold[held]);
 	if (after_sec > 0)
 		st->lock_until_rt_us = rss_wallclock_us() + (int64_t)after_sec * 1000000;
 	if (n)

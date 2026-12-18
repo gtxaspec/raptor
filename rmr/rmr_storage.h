@@ -94,9 +94,11 @@ int64_t rmr_name_stamp_take(rmr_name_stamp_t *s, uint32_t *used, int64_t now, in
 			    int64_t until);
 
 /* Move the recording at path into the tree of the `locked` storage, which
- * has its own quota. Returns 0 (new path in out), 1 if already there, or -1
- * (errno; ENOENT when the file is gone). */
-int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *out, int out_size);
+ * has its own quota. On a full card, `room` (the recordings' storage, or
+ * NULL) frees space by its own limit, as an open does. Returns 0 (new path
+ * in out), 1 if already there, or -1 (errno; ENOENT when the file is gone). */
+int rmr_storage_lock_file(const rmr_storage_t *locked, rmr_storage_t *room, const char *path,
+			  char *out, int out_size);
 
 /* Close a segment file. */
 void rmr_storage_close_segment(int fd);
