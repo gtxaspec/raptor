@@ -2766,6 +2766,27 @@ else
 fi
 check "main runs after a refused aux resize" main_moves
 
+# Room for main at 1080p but not larger: a main resize that doesn't fit
+# goes back to the old size, and main's snapshot comes back with it.
+# The rollback used to restart the video and leave the JPEG it took down
+# deinited, so snapshots stopped until rvd restarted. The snapshot is the
+# check that tells the two apart: a refused init fails before either ring
+# is told a new size, so the size checks guard the rollback, no more.
+aux_rvd RSS_MOCK_ENC_CREATE_FAIL=0:2073600
+check_contains "a main resize that doesn't fit is refused" "init failed" \
+    "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+check "main is back at its old size" test "$(ring_field main Size)" = "1920x1080"
+check "main runs after a refused resize" main_moves
+rm -f "$LOG_DIR/refused-main.jpg"
+out=$("$OUT/raptorctl" rvd save jpeg "$LOG_DIR/refused-main.jpg" 0 2>&1) || true
+magic=$(head -c 2 "$LOG_DIR/refused-main.jpg" 2>/dev/null | od -An -tx1 | tr -d ' ')
+if echo "$out" | grep -q '"ok"' && [ "$magic" = "ffd8" ]; then
+    pass "main's snapshot works after a refused resize"
+else
+    fail "main's snapshot works after a refused resize" "$out"
+fi
+check "main's snapshot ring is back at the old size" test "$(ring_field jpeg0 Size)" = "1920x1080"
+
 # No ring key: the ring is named after the section. A name a base stream
 # or another daemon owns is refused and the default used instead.
 sed 's/^ring = aux$/ring = main/' "$AUX_CONF" > "$AUX_CONF.tmp" && mv "$AUX_CONF.tmp" "$AUX_CONF"

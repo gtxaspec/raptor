@@ -251,11 +251,34 @@ static int rec_isp_set_rgb_coefft(void *ctx, uint16_t r, uint16_t g, uint16_t b)
 
 /* ── Stubs for pipeline/OSD/IVS functions ── */
 
+/*
+ * The stream lifecycle as a command drives it: each init, start and IVS
+ * resume is written to pl.trace in order ("I0" an init of stream 0 that
+ * succeeded, "i0" one that failed, "S2" a start of stream 2, "R" IVS
+ * resumed). pl.init_fail[idx] fails that many of stream idx's next inits,
+ * which is how a test refuses a size and then lets the old one back.
+ */
+static struct {
+	char trace[128];
+	int init_fail[RVD_MAX_STREAMS];
+} pl;
+
+static void pl_note(const char *ev)
+{
+	size_t n = strlen(pl.trace);
+	snprintf(pl.trace + n, sizeof(pl.trace) - n, "%s%s", n ? " " : "", ev);
+}
+
 int rvd_stream_init(rvd_state_t *st, int idx)
 {
 	(void)st;
-	(void)idx;
-	return RSS_OK;
+	char ev[8];
+	bool fail = idx >= 0 && idx < RVD_MAX_STREAMS && pl.init_fail[idx] > 0;
+	if (fail)
+		pl.init_fail[idx]--;
+	snprintf(ev, sizeof(ev), "%c%d", fail ? 'i' : 'I', idx);
+	pl_note(ev);
+	return fail ? RSS_ERR : RSS_OK;
 }
 
 void rvd_stream_deinit(rvd_state_t *st, int idx)
@@ -267,7 +290,9 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 int rvd_stream_start(rvd_state_t *st, int idx)
 {
 	(void)st;
-	(void)idx;
+	char ev[8];
+	snprintf(ev, sizeof(ev), "S%d", idx);
+	pl_note(ev);
 	return RSS_OK;
 }
 
@@ -350,6 +375,7 @@ void rvd_ivs_pause(rvd_state_t *st)
 void rvd_ivs_resume(rvd_state_t *st)
 {
 	(void)st;
+	pl_note("R");
 }
 
 void *rvd_ivs_thread(void *arg)
@@ -390,6 +416,7 @@ static void setup(void)
 {
 	memset(&st, 0, sizeof(st));
 	memset(resp, 0, sizeof(resp));
+	memset(&pl, 0, sizeof(pl));
 	rec_reset();
 
 	test_hal = rss_hal_create();
@@ -1604,6 +1631,79 @@ TEST set_resolution_other_stream_not_refused(void)
 	PASS();
 }
 
+/* Stream 2 as rvd_pipeline lists a snapshot channel, so that
+ * find_jpeg_for_video_ctrl pairs it with the video on its fs channel. */
+static void jpeg_paired(void)
+{
+	st.jpeg_count = 1;
+	st.jpeg_streams[0] = 2;
+}
+
+/* A size the encoder refuses: the old one goes back, and the stream's
+ * JPEG, taken down with the video, is inited and started again after it,
+ * at its old size, before the command answers the refusal. */
+TEST set_resolution_refused_restarts_the_jpeg(void)
+{
+	setup();
+	jpeg_paired();
+	pl.init_fail[0] = 1;
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":2560,\"height\":1440}");
+	ASSERT(strstr(resp, "init failed") != NULL);
+	ASSERT_STR_EQ("i0 I0 I2 S0 S2", pl.trace);
+	ASSERT_EQ(1920, st.streams[0].enc_cfg.width);
+	ASSERT_EQ(1080, st.streams[0].enc_cfg.height);
+	ASSERT_EQ(1920, st.streams[2].enc_cfg.width);
+	ASSERT_EQ(1080, st.streams[2].enc_cfg.height);
+	teardown();
+	PASS();
+}
+
+/* A JPEG that will not init again is left stopped; the video runs. */
+TEST set_resolution_refused_jpeg_reinit_fails(void)
+{
+	setup();
+	jpeg_paired();
+	pl.init_fail[0] = 1;
+	pl.init_fail[2] = 1;
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":2560,\"height\":1440}");
+	ASSERT(strstr(resp, "init failed") != NULL);
+	ASSERT_STR_EQ("i0 I0 i2 S0", pl.trace);
+	teardown();
+	PASS();
+}
+
+/* When the old size will not init either, nothing is started. */
+TEST set_resolution_refused_video_reinit_fails(void)
+{
+	setup();
+	jpeg_paired();
+	pl.init_fail[0] = 2;
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":2560,\"height\":1440}");
+	ASSERT(strstr(resp, "init failed") != NULL);
+	ASSERT_STR_EQ("i0 i0", pl.trace);
+	teardown();
+	PASS();
+}
+
+/* IVS on the stream (its start failed, so no vendor object to protect):
+ * the rollback brings the JPEG back before IVS resumes, as a resize that
+ * succeeds does. */
+TEST set_resolution_refused_restarts_jpeg_then_ivs(void)
+{
+	setup();
+	jpeg_paired();
+	st.streams[2].fs_chn = 1; /* the sub's snapshot, where IVS sits */
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	pl.init_fail[1] = 1;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "init failed") != NULL);
+	ASSERT_STR_EQ("i1 I1 I2 S1 S2 R", pl.trace);
+	ASSERT(atomic_load(&st.ivs_active));
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Dispatch / error paths
  * ══════════════════════════════════════════════════════════════════ */
@@ -1763,6 +1863,10 @@ SUITE(ctrl_suite)
 	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
 	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
 	RUN_TEST(set_resolution_other_stream_not_refused);
+	RUN_TEST(set_resolution_refused_restarts_the_jpeg);
+	RUN_TEST(set_resolution_refused_jpeg_reinit_fails);
+	RUN_TEST(set_resolution_refused_video_reinit_fails);
+	RUN_TEST(set_resolution_refused_restarts_jpeg_then_ivs);
 
 	/* Dispatch / error */
 	RUN_TEST(unknown_command_returns_error);

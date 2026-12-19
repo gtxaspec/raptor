@@ -2177,7 +2177,20 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			RSS_HAL_CALL(st->ops, fs_set_channel_attr, st->hal_ctx,
 				     st->streams[chn].fs_chn, &st->streams[chn].fs_cfg);
 			if (rvd_stream_init(st, chn) == RSS_OK) {
+				/* The JPEG went down with the video; its enc_cfg
+				 * still holds the old size, so it comes back as it was */
+				bool jpeg_up = false;
+				if (jpeg >= 0) {
+					int jret = rvd_stream_init(st, jpeg);
+					if (jret == RSS_OK)
+						jpeg_up = true;
+					else
+						RSS_WARN("set-resolution: jpeg re-init failed: %d",
+							 jret);
+				}
 				rvd_stream_start(st, chn);
+				if (jpeg_up)
+					rvd_stream_start(st, jpeg);
 				if (has_ivs)
 					ivs_thread_start(st);
 			} else if (has_ivs) {
