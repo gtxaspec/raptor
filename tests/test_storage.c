@@ -772,6 +772,343 @@ TEST storage_enforce_smaller_cap_holds(void)
 	PASS();
 }
 
+/* min_free_pct keeps a share of the medium free (p1 = 64 MB, 4 MB free) */
+TEST storage_enforce_min_free_pct(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_pct = 10};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	ASSERT(rmr_storage_loops(st));
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 2 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * mb);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 2 * mb);
+
+	/* 4 MB free against a 6.4 MB floor: 2.4 MB short, the two oldest go */
+	fake_avail_mb = 4;
+	ASSERT_EQ(2, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+
+	/* over the floor: nothing goes */
+	fake_avail_mb = 7;
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* with min_free_mb as well, the larger floor holds */
+TEST storage_enforce_larger_floor_holds(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 2 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * mb);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 2 * mb);
+	fake_avail_mb = 5;
+
+	/* 10% of 64 MB (6.4 MB) over 1 MB: 1.4 MB short, one file */
+	rmr_storage_config_t a = {
+		.base_path = dir, .segment_minutes = 1, .min_free_mb = 1, .min_free_pct = 10};
+	rmr_storage_t *st = rmr_storage_create(&a);
+	ASSERT(st);
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	rmr_storage_destroy(st);
+
+	/* 9 MB over 10% (6.4 MB): 4 MB short, both left go */
+	rmr_storage_config_t b = {
+		.base_path = dir, .segment_minutes = 1, .min_free_mb = 9, .min_free_pct = 10};
+	st = rmr_storage_create(&b);
+	ASSERT(st);
+	ASSERT_EQ(2, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+	rmr_storage_destroy(st);
+
+	fake_card_teardown();
+	PASS();
+}
+
+/* min_free_pct as rmr reads it: 10 only with nothing else set */
+TEST storage_floor_pct_default(void)
+{
+	bool def, clamped;
+	ASSERT_EQ(10, rmr_storage_floor_pct(NULL, 0, 0, "", &def, &clamped));
+	ASSERT(def);
+	ASSERT_FALSE(clamped);
+	ASSERT_EQ(10, rmr_storage_floor_pct("", 0, 0, NULL, &def, &clamped));
+	ASSERT(def);
+	/* an explicit limit or path is kept as set: no default floor */
+	ASSERT_EQ(0, rmr_storage_floor_pct("", 500, 0, "", &def, &clamped));
+	ASSERT_FALSE(def);
+	ASSERT_EQ(0, rmr_storage_floor_pct("", 0, 2048, "", &def, &clamped));
+	ASSERT_FALSE(def);
+	ASSERT_EQ(0, rmr_storage_floor_pct("", 0, 0, "/mnt/nfs/cam", &def, &clamped));
+	ASSERT_FALSE(def);
+	/* a key holds as written, alongside the other limits */
+	ASSERT_EQ(35, rmr_storage_floor_pct("35", 500, 0, "/mnt/nfs/cam", &def, &clamped));
+	ASSERT_FALSE(def);
+	ASSERT_FALSE(clamped);
+	ASSERT_EQ(0, rmr_storage_floor_pct("0", 0, 0, "", &def, &clamped));
+	ASSERT_FALSE(def);
+	/* out of range: clamped */
+	ASSERT_EQ(0, rmr_storage_floor_pct("-5", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	ASSERT_EQ(90, rmr_storage_floor_pct("95", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	/* not a number: as unset, with the warning */
+	ASSERT_EQ(10, rmr_storage_floor_pct("abc", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	ASSERT(def);
+	ASSERT_EQ(0, rmr_storage_floor_pct("1x", 500, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	ASSERT_FALSE(def);
+	ASSERT_EQ(15, rmr_storage_floor_pct("15%", 0, 0, "", &def, &clamped));
+	ASSERT_FALSE(clamped);
+	ASSERT_EQ(20, rmr_storage_floor_pct(" 20 ", 0, 0, "", &def, &clamped));
+	ASSERT_FALSE(clamped);
+	ASSERT_EQ(10, rmr_storage_floor_pct("%", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	ASSERT(def);
+	/* past long's range: clamped by its sign, on 32-bit long as on 64 */
+	ASSERT_EQ(90, rmr_storage_floor_pct("99999999999999999999", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	ASSERT_FALSE(def);
+	ASSERT_EQ(0, rmr_storage_floor_pct("-99999999999999999999", 0, 0, "", &def, &clamped));
+	ASSERT(clamped);
+	PASS();
+}
+
+/* after a write's ENOSPC and the record loop's make_room */
+TEST storage_full_stops(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	const off_t mb = 1024 * 1024;
+
+	/* no limit: stops, as before */
+	rmr_storage_config_t none = {.base_path = dir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&none);
+	ASSERT(st);
+	ASSERT(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* the default floor, a card full of what is not rmr's: nothing to
+	 * free and short of the floor, so it stops */
+	rmr_storage_config_t def = {
+		.base_path = dir, .segment_minutes = 1, .min_free_pct = 10, .floor_default = true};
+	st = rmr_storage_create(&def);
+	ASSERT(st);
+	ASSERT_FALSE(rmr_storage_full_stops(st)); /* no enforce tried yet */
+	fake_avail_mb = 4;
+	ASSERT_EQ(0, rmr_storage_make_room(st));
+	ASSERT(rmr_storage_full_stops(st));
+	/* over the floor: goes on */
+	fake_avail_mb = 7;
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* only an empty segment of rmr's to free: no bytes, still stops */
+	st = rmr_storage_create(&def);
+	ASSERT(st);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 0);
+	fake_avail_mb = 0;
+	ASSERT_EQ(1, rmr_storage_make_room(st));
+	ASSERT(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* bytes freed and the floor met: goes on */
+	st = rmr_storage_create(&def);
+	ASSERT(st);
+	make_file(dir, "2026-11-22", "00-01-00.mp4", 4 * mb);
+	make_file(dir, "2026-11-22", "00-02-00.mp4", 4 * mb);
+	ASSERT_EQ(2, rmr_storage_make_room(st));
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* bytes freed though still short: goes on; the next write that
+	 * fails finds nothing of rmr's to free, and stops */
+	st = rmr_storage_create(&def);
+	ASSERT(st);
+	make_file(dir, "2026-11-22", "00-03-00.mp4", 2 * mb);
+	ASSERT_EQ(1, rmr_storage_make_room(st));
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	ASSERT_EQ(0, rmr_storage_make_room(st));
+	ASSERT(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* the verdict is the call's own: a call held back by the 30 s bound
+	 * gives none, and an earlier one does not stop the recording */
+	st = rmr_storage_create(&def);
+	ASSERT(st);
+	ASSERT_EQ(0, rmr_storage_make_room(st)); /* nothing to free */
+	ASSERT(rmr_storage_full_stops(st));
+	ASSERT_EQ(0, rmr_storage_make_room(st)); /* within the bound */
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	/* a key: keeps retrying */
+	rmr_storage_config_t key = {.base_path = dir, .segment_minutes = 1, .min_free_pct = 10};
+	st = rmr_storage_create(&key);
+	ASSERT(st);
+	ASSERT_EQ(0, rmr_storage_make_room(st));
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+
+	fake_card_teardown();
+	PASS();
+}
+
+/* A cleanup under way is freeing: the record loop neither waits for it
+ * nor stops the recording */
+TEST storage_full_stops_not_while_a_pass_runs(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir,
+				    .segment_minutes = 1,
+				    .min_free_pct = 10,
+				    .floor_default = true,
+				    .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	/* an earlier verdict that would stop: an empty segment, no bytes */
+	fake_avail_mb = 0;
+	make_file(dir, "2026-11-20", "23-00-00.mp4", 0);
+	ASSERT_EQ(1, rmr_storage_make_room(st));
+	ASSERT(rmr_storage_full_stops(st));
+	/* recording again: a segment opens, which lifts the stop's hold */
+	char seg[512];
+	int fd = rmr_storage_open_file(st, local_rt_us(0, 5, 0, 22), NULL, seg, sizeof(seg));
+	ASSERT(fd >= 0);
+	close(fd);
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	rmr_storage_request_cleanup(st);
+	/* the pass has started and is pacing: the first file is gone */
+	for (int i = 0; i < 100 && file_exists(dir, "2026-11-21", "23-50-00.mp4"); i++)
+		usleep(20000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-55-00.mp4"));
+	ASSERT_EQ(-1, rmr_storage_make_room(st));
+	ASSERT_FALSE(rmr_storage_full_stops(st));
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* Other files hold the card past the default floor: each cleanup takes
+ * every closed recording and says the floor cannot be met */
+TEST storage_floor_unmet_is_reported(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .min_free_pct = 10, .floor_default = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 2 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * mb);
+	fake_avail_mb = 1; /* 1 MB free of 64: 5.4 MB short, 4 MB to delete */
+	ASSERT_FALSE(rmr_storage_short_of_limit(st));
+	ASSERT_EQ(2, rmr_storage_enforce_limit(st));
+	ASSERT(rmr_storage_short_of_limit(st));
+	/* room again: the next cleanup that meets the floor clears it */
+	fake_avail_mb = 7;
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 2 * mb);
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(rmr_storage_short_of_limit(st));
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* Stopped at a full card under the default floor: the segment the
+ * failed write was in is the newest recording, and no cleanup takes it
+ * while recording is off; a segment that opens again lifts the hold */
+TEST storage_default_stop_keeps_the_newest(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .min_free_pct = 10, .floor_default = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 2 * mb);
+	char seg[512];
+	snprintf(seg, sizeof(seg), "%s/2026-11-22/00-00-00.mp4", dir);
+	int hold = open(seg, O_RDONLY); /* the segment being written */
+	ASSERT(hold >= 0);
+	fake_avail_mb = 0;
+	ASSERT_EQ(0, rmr_storage_make_room(st));
+	ASSERT(rmr_storage_full_stops(st));
+	close(hold); /* the failed segment closed */
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+	/* recording again: the floor holds as before */
+	char path[512];
+	int fd = rmr_storage_open_file(st, local_rt_us(0, 5, 0, 22), NULL, path, sizeof(path));
+	ASSERT(fd >= 0);
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+	close(fd);
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* no limit of any kind: no loop, nothing deleted however full the card */
+TEST storage_no_floor_does_not_loop(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	ASSERT_FALSE(rmr_storage_loops(st));
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 1024 * 1024);
+	fake_avail_mb = 0;
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
 /* the background (paced) cleanup deletes a large file */
 TEST storage_cleanup_paced_deletes_large_file(void)
 {
@@ -1807,6 +2144,14 @@ SUITE(storage_suite)
 	RUN_TEST(storage_cleanup_this_run_in_write_order);
 	RUN_TEST(storage_cleanup_earlier_runs_by_age_not_name);
 	RUN_TEST(storage_enforce_min_free_oldest_first);
+	RUN_TEST(storage_enforce_min_free_pct);
+	RUN_TEST(storage_enforce_larger_floor_holds);
+	RUN_TEST(storage_no_floor_does_not_loop);
+	RUN_TEST(storage_floor_pct_default);
+	RUN_TEST(storage_full_stops);
+	RUN_TEST(storage_full_stops_not_while_a_pass_runs);
+	RUN_TEST(storage_floor_unmet_is_reported);
+	RUN_TEST(storage_default_stop_keeps_the_newest);
 	RUN_TEST(storage_enforce_pct_of_medium);
 	RUN_TEST(storage_enforce_smaller_cap_holds);
 	RUN_TEST(storage_cleanup_paced_deletes_large_file);

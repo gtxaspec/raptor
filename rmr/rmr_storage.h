@@ -20,6 +20,11 @@ typedef struct {
 	int max_storage_pct;   /* cap as a share of the medium, 0 = off; with
 				* max_storage_mb as well, the smaller cap holds */
 	int min_free_mb;       /* keep this much free on the medium, 0 = off */
+	int min_free_pct;      /* keep this share of the medium free, 0 = off;
+				* with min_free_mb as well, the larger holds */
+	bool floor_default;    /* min_free_pct is rmr_storage_floor_pct()'s
+				* default, not a key: a full card whose
+				* recordings are gone stops recording */
 	bool hour_dirs;	       /* YYYY-MM-DD/HH/ instead of YYYY-MM-DD/ */
 	int cleanup_delay_ms;  /* background cleanup waits this long after a
 				* request and paces its deletes; 0 = at once */
@@ -130,6 +135,28 @@ int rmr_storage_enforce_limit(rmr_storage_t *st);
  * waits for it: returns -1) or an enforce freed nothing in the last 30 s
  * (returns 0). Returns the files deleted. */
 int rmr_storage_make_room(rmr_storage_t *st);
+
+/* Right after a write's ENOSPC and its rmr_storage_make_room(): does
+ * recording stop? Yes with no limit. With the default floor, when that
+ * call ran an enforce that freed no bytes and the medium is short of the
+ * floor (what fills the card is not rmr's to delete); the storage then
+ * deletes nothing until a segment opens again. An explicit limit keeps
+ * retrying. */
+bool rmr_storage_full_stops(rmr_storage_t *st);
+
+/* Did the last cleanup that ran out of recordings to delete leave the
+ * medium still short of the limit (other files hold it)? Warned once. */
+bool rmr_storage_short_of_limit(rmr_storage_t *st);
+
+/* [recording] min_free_pct as rmr reads it. pct_key is the key's text
+ * ("" or NULL when unset). Unset, it is 10 only when no other limit is
+ * set and the storage is the picked card (storage_path empty): an
+ * explicit limit or path is kept as set. A value outside 0-90 is
+ * clamped, and one that is not a whole number (an optional "%" after
+ * it) is taken as unset; *clamped is set for both, to warn.
+ * *is_default tells the default from a key. */
+int rmr_storage_floor_pct(const char *pct_key, int min_free_mb, int max_storage_mb,
+			  const char *storage_path, bool *is_default, bool *clamped);
 
 /* Run the cleanup on a background thread (started on first use) */
 void rmr_storage_request_cleanup(rmr_storage_t *st);

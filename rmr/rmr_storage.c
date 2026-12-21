@@ -16,6 +16,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -34,6 +35,8 @@ struct rmr_storage {
 	int max_storage_mb;
 	int max_storage_pct;
 	int min_free_mb;
+	int min_free_pct;
+	bool floor_default;
 	/* base_path follows the largest card. The picker thread reads
 	 * /proc/mounts and statvfs()s every card mount, which can block for
 	 * seconds on a dying card: never on the frame path. It hands its
@@ -75,6 +78,12 @@ struct rmr_storage {
 	int64_t last_wait_warn_us; /* rate-limit for the waiting log       */
 	int64_t full_idle_us;	   /* a full card's last enforce, freed nothing */
 	int64_t full_freed_us;	   /* the last full-card enforce that freed */
+	int64_t full_last_bytes;   /* bytes the last full-card enforce freed */
+	bool full_fresh;	   /* the last make_room call ran an enforce */
+	bool short_warned;	   /* the limit could not be met: warned, once */
+	atomic_bool halted;	   /* stopped at a full card under the default
+				    * floor: delete nothing until a segment
+				    * opens again */
 };
 
 static const char *pick_mounts = "/proc/mounts";
@@ -116,6 +125,8 @@ rmr_storage_t *rmr_storage_create(const rmr_storage_config_t *cfg)
 	st->max_storage_mb = cfg->max_storage_mb;
 	st->max_storage_pct = cfg->max_storage_pct;
 	st->min_free_mb = cfg->min_free_mb;
+	st->min_free_pct = cfg->min_free_pct;
+	st->floor_default = cfg->floor_default;
 	st->cleanup_delay_ms = cfg->cleanup_delay_ms;
 	st->hour_dirs = cfg->hour_dirs;
 	pthread_mutex_init(&st->clean_lock, NULL);
@@ -202,6 +213,7 @@ static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, 
 static int enforce_when_full(rmr_storage_t *st)
 {
 	int64_t now = rss_timestamp_us();
+	st->full_fresh = false; /* the verdict is this call's, or none */
 	if (st->full_idle_us && now - st->full_idle_us < RMR_FULL_RETRY_US)
 		return 0;
 	/* Never wait on a cleanup under way: a paced pass holds clean_lock
@@ -217,6 +229,8 @@ static int enforce_when_full(rmr_storage_t *st)
 	bool cut = false;
 	int n = enforce_limit_locked(st, cap, &freed, &cut);
 	pthread_mutex_unlock(&st->clean_lock);
+	st->full_fresh = true;
+	st->full_last_bytes = freed;
 	if (cut) /* the cap cut it short: the rest, paced */
 		rmr_storage_request_cleanup(st);
 	/* Nothing over budget just after a free (another track's write, the
@@ -296,6 +310,7 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 		RSS_ERROR("failed to open segment: %s: %m", path_out);
 		return fd;
 	}
+	atomic_store(&st->halted, false); /* recording again: the floor holds */
 	struct stat sb;
 	if (st->made && fstat(fd, &sb) == 0) {
 		pthread_mutex_lock(&st->made_lock);
@@ -445,7 +460,8 @@ int rmr_storage_pick_root(char *out, int out_size)
 
 bool rmr_storage_loops(const rmr_storage_t *st)
 {
-	return st && (st->max_storage_mb > 0 || st->max_storage_pct > 0 || st->min_free_mb > 0);
+	return st && (st->max_storage_mb > 0 || st->max_storage_pct > 0 || st->min_free_mb > 0 ||
+		      st->min_free_pct > 0);
 }
 
 const char *rmr_storage_path(const rmr_storage_t *st)
@@ -521,6 +537,9 @@ static void storage_take_pick(rmr_storage_t *st)
 	/* a new root is sized afresh, not held back by the old one's bound */
 	st->full_idle_us = 0;
 	st->full_freed_us = 0;
+	st->full_fresh = false;
+	st->short_warned = false;
+	atomic_store(&st->halted, false);
 	st->small_warned = false;
 	st->pending_set = false;
 	pthread_mutex_unlock(&st->clean_lock);
@@ -891,7 +910,8 @@ int rmr_storage_lock_file(const rmr_storage_t *locked, rmr_storage_t *room, cons
 }
 
 /* Bytes to free: over the size cap (max_storage_mb, max_storage_pct of
- * the medium, the smaller), or short of min_free_mb */
+ * the medium, the smaller), or short of the free floor (min_free_mb,
+ * min_free_pct of the medium, the larger) */
 static int64_t storage_need(rmr_storage_t *st, char **days, int day_count)
 {
 	int64_t need = 0, cap = -1;
@@ -915,9 +935,16 @@ static int64_t storage_need(rmr_storage_t *st, char **days, int day_count)
 		}
 		need = total - cap;
 	}
-	if (st->min_free_mb > 0 && have_v) {
-		int64_t short_by =
-			(int64_t)st->min_free_mb * 1024 * 1024 - (int64_t)v.f_bavail * v.f_frsize;
+	int64_t floor = 0;
+	if (st->min_free_mb > 0)
+		floor = (int64_t)st->min_free_mb * 1024 * 1024;
+	if (st->min_free_pct > 0 && have_v) {
+		int64_t share = (int64_t)v.f_blocks * v.f_frsize / 100 * st->min_free_pct;
+		if (share > floor)
+			floor = share;
+	}
+	if (floor > 0 && have_v) {
+		int64_t short_by = floor - (int64_t)v.f_bavail * v.f_frsize;
 		if (short_by > need)
 			need = short_by;
 	}
@@ -1097,7 +1124,7 @@ static void clean_flush_window(clean_t *c)
  * were written. Clips live elsewhere and are not touched. */
 static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, bool *cut)
 {
-	if (!rmr_storage_loops(st))
+	if (!rmr_storage_loops(st) || atomic_load(&st->halted))
 		return 0;
 
 	int day_count;
@@ -1111,6 +1138,7 @@ static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, 
 	if (capped)
 		c.need = cap;
 	if (c.need <= 0) {
+		st->short_warned = false; /* the limit holds */
 		free_names(days, day_count);
 		return 0;
 	}
@@ -1197,6 +1225,19 @@ static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, 
 	else if (c.need > 0 && kept_open)
 		RSS_WARN("storage cleanup: %.1f MB over budget, only open files left",
 			 (double)over / (1024.0 * 1024.0));
+	/* The closed recordings gone and still short: other files hold the
+	 * card past the limit, and each cleanup keeps only the newest. Say so
+	 * once, until a cleanup meets the limit again. */
+	if (!capped && c.deleted > 0 && c.freed < c.need) {
+		if (!st->short_warned)
+			RSS_WARN(
+				"storage cleanup: still %.1f MB short of the limit with the closed "
+				"recordings deleted: other files hold the card past it",
+				(double)(c.need - c.freed) / (1024.0 * 1024.0));
+		st->short_warned = true;
+	} else if (!capped && c.freed >= c.need) {
+		st->short_warned = false;
+	}
 
 	if (freed)
 		*freed = c.freed;
@@ -1213,6 +1254,70 @@ int rmr_storage_enforce_limit(rmr_storage_t *st)
 	int n = enforce_limit_locked(st, -1, NULL, NULL);
 	pthread_mutex_unlock(&st->clean_lock);
 	return n;
+}
+
+bool rmr_storage_short_of_limit(rmr_storage_t *st)
+{
+	return st && st->short_warned;
+}
+
+bool rmr_storage_full_stops(rmr_storage_t *st)
+{
+	if (!rmr_storage_loops(st))
+		return true;
+	/* A key or another limit keeps retrying. Under the default floor, a
+	 * write's ENOSPC whose own make_room freed no bytes stops, as with no
+	 * limit; one that freed bytes, or none ran (a cleanup under way, the
+	 * 30 s bound), goes on. */
+	if (!st->floor_default || !st->full_fresh || st->full_last_bytes > 0)
+		return false;
+	struct statvfs v;
+	if (pick_fs(st->base_path, &v) != 0)
+		return false;
+	int64_t frsize = (int64_t)v.f_frsize;
+	int64_t floor = (int64_t)v.f_blocks * frsize / 100 * st->min_free_pct;
+	if ((int64_t)v.f_bavail * frsize >= floor)
+		return false;
+	/* Stopped: what is left of rmr's is the newest, the segment this
+	 * write was in among it; no cleanup takes it while recording is off */
+	atomic_store(&st->halted, true);
+	return true;
+}
+
+int rmr_storage_floor_pct(const char *pct_key, int min_free_mb, int max_storage_mb,
+			  const char *storage_path, bool *is_default, bool *clamped)
+{
+	*is_default = false;
+	*clamped = false;
+	long pct = 0;
+	bool set = pct_key && pct_key[0];
+	if (set) {
+		/* a whole number, "10%" allowed; anything else is as unset */
+		char *digits_end;
+		pct = strtol(pct_key, &digits_end, 10);
+		const char *end = digits_end;
+		while (*end == ' ' || *end == '\t')
+			end++;
+		if (*end == '%')
+			end++;
+		while (*end == ' ' || *end == '\t')
+			end++;
+		if (digits_end == pct_key || *end) {
+			*clamped = true;
+			set = false;
+		}
+	}
+	if (!set) {
+		bool other =
+			min_free_mb > 0 || max_storage_mb > 0 || (storage_path && storage_path[0]);
+		*is_default = !other;
+		return other ? 0 : 10;
+	}
+	if (pct < 0 || pct > 90) {
+		*clamped = true;
+		pct = pct < 0 ? 0 : 90;
+	}
+	return (int)pct;
 }
 
 static void *clean_thread(void *arg)

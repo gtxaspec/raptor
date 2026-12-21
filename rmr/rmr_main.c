@@ -1155,13 +1155,18 @@ static void io_service(rmr_state_t *st)
 			 * have the clean thread run otherwise: a new file in a
 			 * folder that exists opens on a full card, and only its
 			 * writes fail. With no limit nothing frees: stop, as
-			 * going on would end in the same failure. */
-			if (err == ENOSPC && rmr_storage_loops(st->storage)) {
-				if (rmr_storage_make_room(st->storage) <= 0)
-					rmr_storage_request_cleanup(st->storage);
-			} else if (err == ENOSPC) {
+			 * going on would end in the same failure; so too under
+			 * the default floor once nothing of rmr's is left to free
+			 * and the card is still short. */
+			bool ask_clean = false; /* make_room freed nothing, or a pass runs */
+			if (err == ENOSPC && rmr_storage_loops(st->storage))
+				ask_clean = rmr_storage_make_room(st->storage) <= 0;
+			/* full_stops() also holds the cleanup when it stops */
+			if (err == ENOSPC && rmr_storage_full_stops(st->storage)) {
 				RSS_ERROR("storage full, stopping recording");
 				atomic_store(&st->recording, false);
+			} else if (ask_clean) {
+				rmr_storage_request_cleanup(st->storage);
 			}
 			close_segment(t);
 		}
@@ -2102,13 +2107,26 @@ int main(int argc, char **argv)
 			RSS_WARN("audio pre-buffer alloc failed");
 	}
 
-	/* Storage */
+	/* Storage. With no limit set, recording loops on the picked card by
+	 * default: a full card stopped recording until someone emptied it. */
+	int max_mb = rss_config_get_int(dctx.cfg, "recording", "max_storage_mb", 0);
+	int free_mb = rss_config_get_int(dctx.cfg, "recording", "min_free_mb", 0);
+	const char *spath = rss_config_get_str(dctx.cfg, "recording", "storage_path", "");
+	const char *pct_key = rss_config_get_str(dctx.cfg, "recording", "min_free_pct", "");
+	bool pct_default, pct_clamped;
+	int free_pct =
+		rmr_storage_floor_pct(pct_key, free_mb, max_mb, spath, &pct_default, &pct_clamped);
+	if (pct_clamped)
+		RSS_WARN("min_free_pct %s is not a number from 0 to 90, using %d", pct_key,
+			 free_pct);
 	rmr_storage_config_t scfg = {
-		.base_path = rss_config_get_str(dctx.cfg, "recording", "storage_path", ""),
+		.base_path = spath,
 		.segment_minutes = rss_config_get_int(dctx.cfg, "recording", "segment_minutes", 5),
 		.segment_seconds = rss_config_get_int(dctx.cfg, "recording", "segment_seconds", 0),
-		.max_storage_mb = rss_config_get_int(dctx.cfg, "recording", "max_storage_mb", 0),
-		.min_free_mb = rss_config_get_int(dctx.cfg, "recording", "min_free_mb", 0),
+		.max_storage_mb = max_mb,
+		.min_free_mb = free_mb,
+		.min_free_pct = free_pct,
+		.floor_default = pct_default,
 		.cleanup_delay_ms = 15000,
 		.hour_dirs = rss_config_get_bool(dctx.cfg, "recording", "hour_dirs", true),
 	};
@@ -2117,7 +2135,13 @@ int main(int argc, char **argv)
 		RSS_FATAL("storage init failed");
 		goto cleanup;
 	}
-	RSS_INFO("storage: %s%s", rmr_storage_path(st.storage), scfg.base_path[0] ? "" : " (auto)");
+	if (free_pct > 0)
+		RSS_INFO("storage: %s%s, keeps %d%% free%s", rmr_storage_path(st.storage),
+			 scfg.base_path[0] ? "" : " (auto)", free_pct,
+			 pct_default ? " (default)" : "");
+	else
+		RSS_INFO("storage: %s%s", rmr_storage_path(st.storage),
+			 scfg.base_path[0] ? "" : " (auto)");
 	const char *root_cfg = scfg.base_path;
 
 	/* Control socket */
