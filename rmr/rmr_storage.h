@@ -120,9 +120,15 @@ bool rmr_storage_should_rotate_at(rmr_storage_t *st, int64_t start_rt_us, int64_
  * Returns number of files deleted, or -1 on error. */
 int rmr_storage_enforce_limit(rmr_storage_t *st);
 
-/* On a full card: enforce the limit now, unless a cleanup is under way
- * (never waits for it) or an enforce freed nothing in the last 30 s.
- * Returns the files deleted. */
+/* The record loop, when a write or an open meets ENOSPC, frees until this
+ * much is freed (whole segments, so one segment group at least); the rest
+ * of the shortfall goes to the paced cleanup. */
+#define RMR_SYNC_FREE_MB 64
+
+/* On a full card: enforce the limit now, until RMR_SYNC_FREE_MB, and have
+ * the clean thread take the rest; unless a cleanup is under way (never
+ * waits for it: returns -1) or an enforce freed nothing in the last 30 s
+ * (returns 0). Returns the files deleted. */
 int rmr_storage_make_room(rmr_storage_t *st);
 
 /* Run the cleanup on a background thread (started on first use) */

@@ -648,6 +648,8 @@ TEST storage_auto_root_without_card(void)
 /* A fake card: mount points under a temp dir, sized by name (p1 64 MB,
  * p2 1 GB, p3 4 GB) through the pick source hook. */
 static char fake_root[64];
+/* free space the fake card reports, in MB; -1 = all of it */
+static int64_t fake_avail_mb = -1;
 
 static int fake_statvfs(const char *path, struct statvfs *v)
 {
@@ -663,6 +665,8 @@ static int fake_statvfs(const char *path, struct statvfs *v)
 	memset(v, 0, sizeof(*v));
 	v->f_frsize = v->f_bsize = 4096;
 	v->f_blocks = v->f_bfree = v->f_bavail = mb * 256;
+	if (fake_avail_mb >= 0)
+		v->f_bfree = v->f_bavail = (uint64_t)fake_avail_mb * 256;
 	return 0;
 }
 
@@ -691,6 +695,7 @@ static void fake_mounts(const char *const *parts, int n)
 
 static void fake_card_setup(void)
 {
+	fake_avail_mb = -1;
 	snprintf(fake_root, sizeof(fake_root), "/tmp/rmr_pick_test_XXXXXX");
 	mkdtemp(fake_root);
 	char mounts[128], fallback[128];
@@ -706,6 +711,7 @@ static void fake_card_setup(void)
 static void fake_card_teardown(void)
 {
 	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	fake_avail_mb = -1;
 	char cmd[128];
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", fake_root);
 	if (system(cmd) != 0) {
@@ -1537,6 +1543,69 @@ TEST storage_full_card_does_not_wait_on_paced_cleanup(void)
 	PASS();
 }
 
+/* A floor raised on a full card: the record loop frees RMR_SYNC_FREE_MB,
+ * whole files, and the clean thread takes the rest */
+TEST storage_make_room_is_bounded(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p3"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p3/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 410};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-56-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-57-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 40 * mb);
+
+	/* a full card 410 MB short of its floor: the record loop frees
+	 * RMR_SYNC_FREE_MB (two 40 MB files), not all four */
+	fake_avail_mb = 0;
+	ASSERT_EQ(2, rmr_storage_make_room(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-56-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-57-00.mp4"));
+	/* the cap cut it short: the clean thread takes the rest */
+	for (int i = 0; i < 100 && file_exists(dir, "2026-11-21", "23-59-00.mp4"); i++)
+		usleep(20000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* A cleanup under way: make_room neither waits for it nor reads as
+ * "nothing to free" (-1, not 0) */
+TEST storage_make_room_while_a_pass_runs(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	rmr_storage_request_cleanup(st);
+	/* the pass has started and is pacing: the first file is gone */
+	for (int i = 0; i < 100 && file_exists(dir, "2026-11-21", "23-50-00.mp4"); i++)
+		usleep(20000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-54-00.mp4")); /* still pacing */
+	ASSERT_EQ(-1, rmr_storage_make_room(st));
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
 /* Right after a free, an enforce that finds nothing over budget (another
  * track's failed write) holds the next one back 1 s, not 30 s. */
 TEST storage_make_room_after_a_free_is_not_held_back(void)
@@ -1724,6 +1793,8 @@ SUITE(storage_suite)
 	RUN_TEST(storage_full_card_does_not_wait_on_paced_cleanup);
 	RUN_TEST(storage_paced_cleanup_keeps_a_file_opened_since);
 	RUN_TEST(storage_make_room_after_a_free_is_not_held_back);
+	RUN_TEST(storage_make_room_is_bounded);
+	RUN_TEST(storage_make_room_while_a_pass_runs);
 	RUN_TEST(storage_lock_rename_on_full_card_frees_by_limit);
 	RUN_TEST(storage_enforce_leaves_locked_tree);
 	RUN_TEST(storage_enforce_deletes_pairs_together);

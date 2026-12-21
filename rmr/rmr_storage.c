@@ -198,7 +198,7 @@ int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, 
 #define RMR_FULL_RETRY_US 30000000LL
 /* within RMR_FULL_RETRY_US of a free, the bound is this short instead */
 #define RMR_FULL_FLOOR_US 1000000LL
-static int enforce_limit_locked(rmr_storage_t *st);
+static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, bool *cut);
 static int enforce_when_full(rmr_storage_t *st)
 {
 	int64_t now = rss_timestamp_us();
@@ -208,9 +208,17 @@ static int enforce_when_full(rmr_storage_t *st)
 	 * for seconds or minutes and is itself making room. The caller tries
 	 * again later; the open at the next keyframe, a lock from the retry. */
 	if (pthread_mutex_trylock(&st->clean_lock) != 0)
-		return 0;
-	int n = enforce_limit_locked(st);
+		return -1;
+	/* The record loop frees what the next segments need; the clean
+	 * thread, paced, takes the rest (a floor raised on a full card can be
+	 * gigabytes short). */
+	const int64_t cap = (int64_t)RMR_SYNC_FREE_MB * 1024 * 1024;
+	int64_t freed = 0;
+	bool cut = false;
+	int n = enforce_limit_locked(st, cap, &freed, &cut);
 	pthread_mutex_unlock(&st->clean_lock);
+	if (cut) /* the cap cut it short: the rest, paced */
+		rmr_storage_request_cleanup(st);
 	/* Nothing over budget just after a free (another track's write, the
 	 * folder after the file) is that free's work, not a card the limit
 	 * keeps: within RMR_FULL_RETRY_US of a free the next walk waits only
@@ -1087,7 +1095,7 @@ static void clean_flush_window(clean_t *c)
  * what earlier runs left goes by when it was written (mtime, which no
  * timezone moves), and this run's own files go last, in the order they
  * were written. Clips live elsewhere and are not touched. */
-static int enforce_limit_locked(rmr_storage_t *st)
+static int enforce_limit_locked(rmr_storage_t *st, int64_t cap, int64_t *freed, bool *cut)
 {
 	if (!rmr_storage_loops(st))
 		return 0;
@@ -1098,6 +1106,10 @@ static int enforce_limit_locked(rmr_storage_t *st)
 		return 0;
 
 	clean_t c = {.st = st, .days = days, .need = storage_need(st, days, day_count)};
+	const int64_t over = c.need; /* the whole shortfall, for the log */
+	bool capped = cap >= 0 && c.need > cap;
+	if (capped)
+		c.need = cap;
 	if (c.need <= 0) {
 		free_names(days, day_count);
 		return 0;
@@ -1184,8 +1196,12 @@ static int enforce_limit_locked(rmr_storage_t *st)
 			 (double)c.freed / (1024.0 * 1024.0));
 	else if (c.need > 0 && kept_open)
 		RSS_WARN("storage cleanup: %.1f MB over budget, only open files left",
-			 (double)c.need / (1024.0 * 1024.0));
+			 (double)over / (1024.0 * 1024.0));
 
+	if (freed)
+		*freed = c.freed;
+	if (cut) /* stopped at the cap with more of the shortfall left */
+		*cut = capped && c.freed >= c.need;
 	return c.deleted;
 }
 
@@ -1194,7 +1210,7 @@ int rmr_storage_enforce_limit(rmr_storage_t *st)
 	if (!st)
 		return 0;
 	pthread_mutex_lock(&st->clean_lock);
-	int n = enforce_limit_locked(st);
+	int n = enforce_limit_locked(st, -1, NULL, NULL);
 	pthread_mutex_unlock(&st->clean_lock);
 	return n;
 }
@@ -1228,7 +1244,7 @@ static void *clean_thread(void *arg)
 		pthread_mutex_unlock(&st->req_lock);
 		pthread_mutex_lock(&st->clean_lock);
 		st->pacing = st->cleanup_delay_ms > 0;
-		enforce_limit_locked(st);
+		enforce_limit_locked(st, -1, NULL, NULL);
 		st->pacing = false;
 		pthread_mutex_unlock(&st->clean_lock);
 		pthread_mutex_lock(&st->req_lock);
