@@ -13,6 +13,7 @@
 #include <compy.h>
 #include <rss_ipc.h>
 #include <rss_common.h>
+#include <raptor_hal.h> /* rss_codec_t — ring codec for SDP negotiation */
 
 #include "rwd_sendq.h"
 
@@ -95,13 +96,16 @@ typedef struct {
 	char fingerprint[256]; /* browser's DTLS fingerprint */
 	char setup[16];	       /* actpass / active / passive */
 
-	int video_pt;	      /* browser's H264 payload type (-1 if none) */
-	char video_fmtp[256]; /* browser's fmtp for the matched H264 PT */
-	int audio_pt;	      /* browser's Opus payload type (-1 if none) */
-	bool has_pcmu;	      /* browser offered PCMU (PT 0) */
-	bool has_pcma;	      /* browser offered PCMA (PT 8) */
-	char mid_video[16];   /* BUNDLE mid for video */
-	char mid_audio[16];   /* BUNDLE mid for audio */
+	int video_pt;		   /* answer video payload type (-1 if none) */
+	int video_h265_pt;	   /* browser's H265 payload type (-1 if none) */
+	bool video_h265;	   /* answer codec is H265 (RFC 7798) */
+	char video_fmtp[256];	   /* browser's fmtp for the H264 PT */
+	char video_h265_fmtp[256]; /* browser's fmtp for the H265 PT */
+	int audio_pt;		   /* browser's Opus payload type (-1 if none) */
+	bool has_pcmu;		   /* browser offered PCMU (PT 0) */
+	bool has_pcma;		   /* browser offered PCMA (PT 8) */
+	char mid_video[16];	   /* BUNDLE mid for video */
+	char mid_audio[16];	   /* BUNDLE mid for audio */
 
 	int mid_ext_id; /* extmap ID for sdes:mid (-1 if not offered) */
 	bool has_video;
@@ -314,10 +318,27 @@ typedef enum {
 	RWD_SDP_ERR_SYNTAX,
 	RWD_SDP_ERR_ICE_CREDENTIALS,
 	RWD_SDP_ERR_NO_FINGERPRINT,
-	RWD_SDP_ERR_NO_H264,
+	RWD_SDP_ERR_NO_VIDEO_CODEC,
+	RWD_SDP_ERR_CODEC_MISMATCH,
 	RWD_SDP_ERR_NO_LOCAL_IP,
 	RWD_SDP_ERR_UNKNOWN
 } rwd_sdp_reject_t;
+
+/* Ring codec sentinel for rwd_sdp_select_codec: never a valid rss_codec_t,
+ * used when the video ring isn't open yet at offer time. */
+#define RWD_RING_CODEC_UNKNOWN 0xFF
+
+/* Pick the answer codec: rwd transcodes nothing, so the answer must be the
+ * codec the camera's ring actually carries (rss_codec_t), intersected with
+ * what the browser offered. Returns RWD_SDP_ERR_CODEC_MISMATCH when there
+ * is no overlap and updates *offer to the selected codec otherwise. */
+rwd_sdp_reject_t rwd_sdp_select_codec(rwd_sdp_offer_t *offer, uint32_t ring_codec);
+
+/* True when this offer accepted `codec` (rss_codec_t) as the video answer.
+ * The video reader gates every frame against the client's negotiated codec
+ * with this, so a codec change on the ring can never push the wrong NAL
+ * stream into a negotiated payload type. */
+bool rwd_sdp_offer_accepts_codec(const rwd_sdp_offer_t *offer, uint32_t codec);
 
 int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer);
 rwd_sdp_reject_t rwd_sdp_parse_offer_r(const char *sdp, rwd_sdp_offer_t *offer);

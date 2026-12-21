@@ -75,7 +75,7 @@ def offer(ufrag="atk1", fp=ZERO_FP, cands=""):
 
 
 class Daemon:
-    def __init__(self, name, maxc=2, auth="", extra="", https=False):
+    def __init__(self, name, maxc=2, auth="", extra="", https=False, rings_args=None):
         self.log = os.path.join(WORK, name + ".rwd.log")
         conf = os.path.join(WORK, name + ".conf")
         cert, key, _ = make_cert("rwd-" + name)
@@ -88,7 +88,7 @@ class Daemon:
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "abort_on_error=0:detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
-        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")],
+        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")] + (rings_args or []),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                                       env=env)
         time.sleep(1.0)
@@ -416,6 +416,90 @@ def share_key(d, timeout=10):
 
 # ── scenarios ──
 
+OFFER_H265 = (
+    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\nc=IN IP4 0.0.0.0\r\n"
+    "a=ice-ufrag:{ufrag}\r\na=ice-pwd:attackerpwdattackerpwd00\r\n"
+    "a=fingerprint:{fp}\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n"
+    "a=rtpmap:96 H264/90000\r\n"
+    "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+    "a=rtpmap:97 H265/90000\r\n"
+    "a=fmtp:97 profile-id=1;tier-flag=0;tx-mode=SSST\r\n"
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\na=sendrecv\r\n"
+    "a=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n{cands}")
+
+
+def offer_h265(ufrag="atk1", fp=ZERO_FP, cands=""):
+    return OFFER_H265.format(ufrag=ufrag, fp=fp, cands=cands)
+
+
+def scenario_codec():
+    print("codec negotiation follows the ring, and every frame is gated per client")
+    flip = os.path.join(WORK, "flip-codec")
+    if os.path.exists(flip):
+        os.remove(flip)
+
+    # H265 ring: a mixed offer must answer H265 with the H265 fmtp, and an
+    # H264-only offer must be rejected with a reason instead of black video.
+    d = Daemon("codec-h265", rings_args=["--video-codec", "h265",
+                                         "--flip-codec-file", flip])
+    st, hdrs, body = http_request("POST", "/whip", offer_h265(ufrag="h265mix"))
+    check("h265 ring: mixed offer accepted", st == 201, "status %s" % st)
+    if st == 201:
+        check("h265 ring: answer negotiates H265", "H265/90000 97" in body.replace(
+            "a=rtpmap:97 H265/90000", "H265/90000 97") or "a=rtpmap:97 H265/90000" in body)
+        check("h265 ring: answer echoes the H265 fmtp", "a=fmtp:97 profile-id=1" in body)
+        check("h265 ring: answer has no H264 fmtp", "a=fmtp:96" not in body)
+    st2, hdrs2, body2 = http_request("POST", "/whip", offer(ufrag="h264only"))
+    check("h265 ring: h264-only offer rejected", st2 == 400, "status %s" % st2)
+    check("h265 ring: reject names the codec problem",
+          "codec" in body2.lower(), body2[:120])
+    d.stop()
+
+    # H264 ring: mixed offer must keep answering H264 (nothing regressed).
+    d = Daemon("codec-h264", rings_args=["--flip-codec-file", flip])
+    st, hdrs, body = http_request("POST", "/whip", offer(ufrag="h264mix"))
+    check("h264 ring: mixed offer answered with H264", st == 201, "status %s" % st)
+    if st == 201:
+        check("h264 ring: answer rtpmap is H264", "a=rtpmap:96 H264/90000" in body)
+        check("h264 ring: answer echoes the H264 fmtp",
+              "a=fmtp:96 level-asymmetry-allowed=1" in body)
+    d.stop()
+
+    # The enforcement test: a connected client (STUN + DTLS completed, so
+    # it is actually `sending`) negotiated on an H264 ring, then the ring
+    # codec flips to H265 in place (encoder restart). The reader must
+    # disconnect that client instead of shipping HEVC under PT 96.
+    if os.path.exists(flip):
+        os.remove(flip)
+    d = Daemon("codec-flip", rings_args=["--flip-codec-file", flip])
+    good_cert, good_key, good_fp = make_cert("peer-flip")
+    st, info = whip(offer(ufrag="flipper", fp=good_fp))
+    check("flip: session accepted on h264 ring", st == 201, "status %s" % st)
+    if st == 201:
+        rtp_before = dtls_peer(info, good_cert, good_key, seconds=3, until_rtp=True)
+        check("flip: h264 media flows before the flip", rtp_before > 0, "rtp=%s" % rtp_before)
+        open(flip, "w").close()  # ring codec flips h264 -> h265
+        deadline = time.time() + 12
+        dropped = False
+        while time.time() < deadline and not dropped:
+            rtp_now = dtls_peer(info, good_cert, good_key, seconds=2)
+            log = d.logtext()
+            dropped = "disconnecting" in log and (
+                "H265" in log or "codec changed" in log or "negotiated" in log)
+            time.sleep(0.5)
+        check("flip: mismatched client disconnected (no HEVC under PT 96)",
+              dropped, d.logtext()[-400:])
+        # A fresh offer after the flip must now answer H265.
+        st3, hdrs3, body3 = http_request("POST", "/whip", offer_h265(ufrag="postflip"))
+        check("flip: new offer answers H265", st3 == 201, "status %s" % st3)
+        if st3 == 201:
+            check("flip: post-flip rtpmap is H265", "H265/90000" in body3)
+    check("flip: rwd alive, no sanitizer report",
+          d.alive() and not d.sanitizer_report())
+    d.stop()
+
+
 def scenario_dtls():
     print("DTLS peer certificate is pinned to the offer fingerprint")
     good_cert, good_key, good_fp = make_cert("peer-good")
@@ -736,7 +820,7 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     cert, key, _ = make_cert("tracker")
     only = os.environ.get("RWD_ONLY", "").split(",")
-    for sc in (scenario_dtls, scenario_cors, scenario_wt_key, scenario_stall,
+    for sc in (scenario_codec, scenario_dtls, scenario_cors, scenario_wt_key, scenario_stall,
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()

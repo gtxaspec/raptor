@@ -77,6 +77,21 @@ static const uint8_t sps[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0,
 			      0x1E, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0xC8};
 static const uint8_t pps[] = {0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80};
 
+/* H.265 NAL units (RFC 7798, Annex B): VPS, PPS, and slice headers.
+ * Parameter-set bytes are structurally valid; the payloads after the
+ * headers are filler — rwd repacketizes NALs without parsing them, and
+ * the point here is codec labeling and framing, not decodable video. */
+static const uint8_t h265_vps[] = {0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xC0, 0x01, 0xFF, 0xFF,
+				   0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+				   0x00, 0x00, 0x03, 0x00, 0x3C, 0x95, 0x98, 0x09};
+static const uint8_t h265_pps[] = {0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
+				   0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+				   0x03, 0x00, 0x3C, 0x95, 0xA5, 0x81};
+
+/* RSS codec ids for the video rings (match raptor_hal.h rss_codec_t) */
+#define VIDEO_CODEC_H264 0
+#define VIDEO_CODEC_H265 1
+
 static int parse_codec(const char *name)
 {
 	if (!name || strcmp(name, "l16") == 0)
@@ -163,6 +178,8 @@ int main(int argc, char **argv)
 	const char *codec_arg = NULL;
 	int jpeg_kb = 0;
 	const char *hold_idr = NULL;
+	const char *flip_codec_file = NULL;
+	uint32_t video_codec = VIDEO_CODEC_H264;
 	bool idr_asked = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--no-audio") == 0)
@@ -173,6 +190,13 @@ int main(int argc, char **argv)
 			hold_idr = argv[++i];
 		else if (strcmp(argv[i], "--skip-video") == 0)
 			skip_video = true;
+		else if (strcmp(argv[i], "--video-codec") == 0 && i + 1 < argc) {
+			if (strcmp(argv[++i], "h265") == 0)
+				video_codec = VIDEO_CODEC_H265;
+			else
+				video_codec = VIDEO_CODEC_H264;
+		} else if (strcmp(argv[i], "--flip-codec-file") == 0 && i + 1 < argc)
+			flip_codec_file = argv[++i];
 		else
 			codec_arg = argv[i];
 	}
@@ -188,11 +212,12 @@ int main(int argc, char **argv)
 	if (!skip_video) {
 		main_ring = rss_ring_create("main", 16, 2 * 1024 * 1024);
 		if (main_ring)
-			rss_ring_set_stream_info(main_ring, 0, 0, 1920, 1080, 25, 1, 100, 40);
+			rss_ring_set_stream_info(main_ring, 0, video_codec, 1920, 1080, 25, 1, 100,
+						 40);
 
 		sub_ring = rss_ring_create("sub", 16, 512 * 1024);
 		if (sub_ring)
-			rss_ring_set_stream_info(sub_ring, 1, 0, 640, 360, 25, 1, 66, 30);
+			rss_ring_set_stream_info(sub_ring, 1, video_codec, 640, 360, 25, 1, 66, 30);
 	}
 
 	/* Create JPEG rings */
@@ -231,6 +256,33 @@ int main(int argc, char **argv)
 			rss_ring_publish(jpeg1, fake_jpeg, sizeof(fake_jpeg), i * 40000, 0x30, 1,
 					 RSS_SRC_SEQ_NONE);
 
+	/* Build H265 IDR frame: [VPS][PPS][IDR_W_RADL] and P-frame:
+	 * [TRAIL_R slice] — headers mirror the H264 layout so the
+	 * Annex-B scan / start-code logic sees the same structure. */
+	uint8_t h265_idr[4096];
+	uint32_t h265_off = 0;
+	memcpy(h265_idr + h265_off, h265_vps, sizeof(h265_vps));
+	h265_off += (uint32_t)sizeof(h265_vps);
+	memcpy(h265_idr + h265_off, h265_pps, sizeof(h265_pps));
+	h265_off += (uint32_t)sizeof(h265_pps);
+	h265_idr[h265_off++] = 0x00;
+	h265_idr[h265_off++] = 0x00;
+	h265_idr[h265_off++] = 0x00;
+	h265_idr[h265_off++] = 0x01;
+	h265_idr[h265_off++] = 0x26; /* IDR_W_RADL */
+	h265_idr[h265_off++] = 0x01;
+	h265_idr[h265_off++] = 0xAF;
+	memset(h265_idr + h265_off, 0xAB, sizeof(h265_idr) - h265_off);
+
+	uint8_t h265_p[512];
+	h265_p[0] = 0x00;
+	h265_p[1] = 0x00;
+	h265_p[2] = 0x00;
+	h265_p[3] = 0x01;
+	h265_p[4] = 0x02; /* TRAIL_R */
+	h265_p[5] = 0x01;
+	memset(h265_p + 6, 0xCD, sizeof(h265_p) - 6);
+
 	/* Build IDR frame: [SPS][PPS][IDR_slice] */
 	uint8_t idr_frame[4096];
 	uint32_t idr_off = 0;
@@ -263,10 +315,33 @@ int main(int argc, char **argv)
 	uint32_t big_len = 0;
 	uint8_t *big_jpeg = jpeg_kb > 0 ? make_big_jpeg(jpeg_kb, &big_len) : NULL;
 
-	RSS_INFO("publishing%s at 25fps (audio codec=%d)...",
-		 skip_video ? " auxiliary rings" : " fake H.264+audio", audio_codec);
+	RSS_INFO("publishing%s at 25fps (video codec=%s, audio codec=%d)...",
+		 skip_video ? " auxiliary rings" : "main sub ",
+		 video_codec == VIDEO_CODEC_H265 ? "H265" : "H264", audio_codec);
 
 	while (g_running) {
+		/* Live codec flip for the per-client enforcement test: when
+		 * the gate file appears, the ring codec changes in place (the
+		 * seqlock rewrite rvd does on an encoder restart), and the
+		 * frame payloads switch with it. */
+		if (flip_codec_file && access(flip_codec_file, F_OK) == 0) {
+			uint32_t new_codec = (video_codec == VIDEO_CODEC_H265) ? VIDEO_CODEC_H264
+									       : VIDEO_CODEC_H265;
+			const rss_ring_header_t *mh =
+				main_ring ? rss_ring_get_header(main_ring) : NULL;
+			const rss_ring_header_t *sh =
+				sub_ring ? rss_ring_get_header(sub_ring) : NULL;
+			if (mh && sh && mh->codec != new_codec) {
+				rss_ring_set_stream_info(main_ring, 0, new_codec, 1920, 1080, 25, 1,
+							 100, 40);
+				rss_ring_set_stream_info(sub_ring, 1, new_codec, 640, 360, 25, 1,
+							 66, 30);
+				video_codec = new_codec;
+				RSS_INFO("video codec flipped to %s",
+					 new_codec == VIDEO_CODEC_H265 ? "H265" : "H264");
+			}
+		}
+
 		bool is_key = (frame_num % 50 == 0);
 		if (hold_idr) {
 			if (main_ring && rss_ring_check_idr(main_ring))
@@ -280,10 +355,20 @@ int main(int argc, char **argv)
 		}
 
 		if (!skip_video) {
-			const uint8_t *data = is_key ? idr_frame : p_frame;
-			uint32_t len =
-				is_key ? (uint32_t)sizeof(idr_frame) : (uint32_t)sizeof(p_frame);
-			uint16_t nal = is_key ? 0x13 : 0x14;
+			const uint8_t *data;
+			uint32_t len;
+			uint16_t nal;
+			if (video_codec == VIDEO_CODEC_H265) {
+				data = is_key ? h265_idr : h265_p;
+				len = is_key ? (uint32_t)sizeof(h265_idr)
+					     : (uint32_t)sizeof(h265_p);
+				nal = is_key ? 0x26 : 0x02;
+			} else {
+				data = is_key ? idr_frame : p_frame;
+				len = is_key ? (uint32_t)sizeof(idr_frame)
+					     : (uint32_t)sizeof(p_frame);
+				nal = is_key ? 0x13 : 0x14;
+			}
 
 			rss_iov_t viov = {.data = data, .length = len};
 			if (main_ring)
