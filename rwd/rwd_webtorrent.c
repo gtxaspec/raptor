@@ -19,7 +19,9 @@
 #include <unistd.h>
 #include <errno.h>
 #include <ctype.h>
+#include <time.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -35,6 +37,20 @@
 #include "rwd_wt_proto.h"
 
 #define WT_MIN_KEY_LEN 8
+
+/* Tracker liveness. Re-announce at the tracker's stated interval; treat
+ * twice that long with zero inbound frames as a dead connection (the
+ * TCP socket can stay ESTABLISHED through NAT state loss and vanished
+ * peers). The default matches the public tracker family until the
+ * announce response states the real interval. */
+#define WT_TRACKER_INTERVAL_DEFAULT_S 120
+#define WT_TRACKER_INTERVAL_MIN_S     10
+#define WT_TRACKER_INTERVAL_MAX_S     3600
+
+/* TCP connect budget. A blocking connect() without a deadline once welded
+ * this thread in an unkillable D-state syscall for 7.5 hours when a WiFi
+ * driver wedged mid-connect; SO_SNDTIMEO does not cover connect(). */
+#define WT_CONNECT_TIMEOUT_MS 10000
 
 /* ── TLS WebSocket state ── */
 
@@ -95,6 +111,7 @@ static int tcp_connect(const char *host, const char *port)
 {
 	struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
 	struct addrinfo *res, *rp;
+	int64_t deadline = rss_timestamp_us() + WT_CONNECT_TIMEOUT_MS * 1000LL;
 
 	if (getaddrinfo(host, port, &hints, &res) != 0)
 		return -1;
@@ -105,13 +122,44 @@ static int tcp_connect(const char *host, const char *port)
 		if (fd < 0)
 			continue;
 
-		struct timeval tv = {.tv_sec = 10};
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		/* Non-blocking connect: poll(POLLOUT) bounds the whole
+		 * attempt so a wedged driver can never trap us in an
+		 * unkillable D-state syscall (SIGKILL cannot interrupt
+		 * one). SO_ERROR then reports the real failure. */
+		int flags = fcntl(fd, F_GETFL, 0);
+		if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
 
 		if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0)
-			break;
+			break; /* connected immediately */
+
+		if (errno != EINPROGRESS) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
+
+		struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+		int64_t remaining = deadline - rss_timestamp_us();
+		if (remaining <= 0) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
+		int ret = poll(&pfd, 1, (int)(remaining / 1000));
+		int err = 0;
+		socklen_t errlen = sizeof(err);
+		getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
+		if (ret > 0 && err == 0)
+			break; /* connected */
+
 		close(fd);
 		fd = -1;
+		if (ret <= 0)
+			break; /* poll error or budget exhausted -- stop trying addresses */
 	}
 	freeaddrinfo(res);
 	return fd;
@@ -613,7 +661,7 @@ static int wt_send_json(wt_tls_t *tls, cJSON *msg)
 	return ret;
 }
 
-static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id)
+static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id, const char *event)
 {
 	cJSON *msg = cJSON_CreateObject();
 	if (!msg)
@@ -625,7 +673,10 @@ static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id
 	cJSON_AddNumberToObject(msg, "uploaded", 0);
 	cJSON_AddNumberToObject(msg, "downloaded", 0);
 	cJSON_AddNumberToObject(msg, "left", 0);
-	cJSON_AddStringToObject(msg, "event", "started");
+	/* "started" only on the first announce; periodic re-announces pass
+	 * NULL so the tracker sees a regular interval update. */
+	if (event)
+		cJSON_AddStringToObject(msg, "event", event);
 	return wt_send_json(tls, msg);
 }
 
@@ -884,6 +935,13 @@ static int parse_tracker_url(const char *url, char *host, size_t host_size, char
 
 /* ── Main thread ── */
 
+static long wt_mono_s(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
 static void *webtorrent_thread(void *arg)
 {
 	rwd_webtorrent_t *wt = arg;
@@ -925,7 +983,7 @@ static void *webtorrent_thread(void *arg)
 		RSS_INFO("webtorrent: connected to tracker");
 		backoff = 1;
 
-		if (wt_announce(&tls, wt->info_hash, wt->peer_id) != 0) {
+		if (wt_announce(&tls, wt->info_hash, wt->peer_id, "started") != 0) {
 			RSS_ERROR("webtorrent: announce failed");
 			wt_tls_close(&tls);
 			continue;
@@ -937,12 +995,47 @@ static void *webtorrent_thread(void *arg)
 		 * Total thread stack usage: ~10KB (buf + TLS context + locals).
 		 * Default pthread stack (128KB on uclibc) is more than sufficient. */
 		char buf[8192];
+		long interval = WT_TRACKER_INTERVAL_DEFAULT_S;
+		long last_rx = wt_mono_s();
+		long last_announce = last_rx;
+
 		while (wt->running && rss_running(srv->running)) {
 			int n = ws_recv_frame(&tls, buf, sizeof(buf));
 			if (n < 0)
 				break; /* error or close */
+
+			long now = wt_mono_s();
+			if (n > 0)
+				last_rx = now;
+
+			/* Healthy trackers close the socket at the announce
+			 * interval, so inbound frames or that close always
+			 * show up within ~2x interval. A half-open connection
+			 * (NAT state loss, vanished peer) delivers neither
+			 * and the read timeout below would otherwise keep
+			 * this loop spinning forever on a dead socket. */
+			if (now - last_rx > interval * 2 + 5) {
+				RSS_WARN("webtorrent: no tracker traffic for %lds, reconnecting",
+					 now - last_rx);
+				break;
+			}
+
+			/* Periodic announce keeps the peer listed on trackers
+			 * that leave the socket open. A failed send means the
+			 * connection is gone; TLS encrypts locally, so a
+			 * half-open socket may still accept a few of these
+			 * before failing -- the silence watchdog above is the
+			 * backstop. */
+			if (now - last_announce >= interval) {
+				if (wt_announce(&tls, wt->info_hash, wt->peer_id, NULL) != 0) {
+					RSS_WARN("webtorrent: re-announce failed");
+					break;
+				}
+				last_announce = now;
+			}
+
 			if (n == 0)
-				continue; /* timeout */
+				continue; /* read timeout */
 
 			/* The tracker multiplexes chatter (announce intervals,
 			 * stats) with viewer offers on one socket; only a
@@ -951,9 +1044,14 @@ static void *webtorrent_thread(void *arg)
 			 * external peer's JSON formatting. */
 			cJSON *msg = cJSON_Parse(buf);
 			if (msg) {
-				bool has_offer = cJSON_GetObjectItem(msg, "offer") != NULL;
+				cJSON *offer = cJSON_GetObjectItem(msg, "offer");
+				cJSON *iv = cJSON_GetObjectItem(msg, "interval");
+				if (iv && iv->type == cJSON_Number &&
+				    iv->valuedouble >= WT_TRACKER_INTERVAL_MIN_S &&
+				    iv->valuedouble <= WT_TRACKER_INTERVAL_MAX_S)
+					interval = (long)iv->valuedouble;
 				cJSON_Delete(msg);
-				if (has_offer)
+				if (offer)
 					handle_tracker_offer(wt, &tls, buf);
 			}
 		}
