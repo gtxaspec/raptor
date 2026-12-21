@@ -75,16 +75,16 @@ def offer(ufrag="atk1", fp=ZERO_FP, cands=""):
 
 
 class Daemon:
-    def __init__(self, name, maxc=2, auth="", extra="", https=False):
+    def __init__(self, name, maxc=2, auth="", extra="", https=False, local_ip="127.0.0.1"):
         self.log = os.path.join(WORK, name + ".rwd.log")
         conf = os.path.join(WORK, name + ".conf")
         cert, key, _ = make_cert("rwd-" + name)
         with open(conf, "w") as f:
             f.write("[webrtc]\nenabled = true\nudp_port = %d\nhttp_port = %d\n"
-                    "max_clients = %d\ncert = %s\nkey = %s\nlocal_ip = 127.0.0.1\n"
+                    "max_clients = %d\ncert = %s\nkey = %s\nlocal_ip = %s\n"
                     "https = %s\n%s\n\n%s\n\n[log]\nlevel = debug\n"
-                    % (UDP_PORT, HTTP_PORT, maxc, cert, key, "true" if https else "false",
-                       auth, extra))
+                    % (UDP_PORT, HTTP_PORT, maxc, cert, key, local_ip,
+                       "true" if https else "false", auth, extra))
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "abort_on_error=0:detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
@@ -129,12 +129,12 @@ class Daemon:
         return None if i < 0 else self.logtext()[i:i + 1500]
 
 
-def http_request(method, path, body=None, headers=None, tls=False):
+def http_request(method, path, body=None, headers=None, tls=False, host="127.0.0.1"):
     if tls:
-        c = httpc.HTTPSConnection("127.0.0.1", HTTP_PORT, timeout=10,
+        c = httpc.HTTPSConnection(host, HTTP_PORT, timeout=10,
                                   context=ssl._create_unverified_context())
     else:
-        c = httpc.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=10)
+        c = httpc.HTTPConnection(host, HTTP_PORT, timeout=10)
     h = {"Content-Type": "application/sdp"}
     h.update(headers or {})
     c.request(method, path, body=body, headers=h)
@@ -146,8 +146,8 @@ def http_request(method, path, body=None, headers=None, tls=False):
 
 
 
-def whip(sdp, headers=None, tls=False):
-    st, hdrs, body = http_request("POST", "/whip", sdp, headers, tls)
+def whip(sdp, headers=None, tls=False, host="127.0.0.1"):
+    st, hdrs, body = http_request("POST", "/whip", sdp, headers, tls, host)
     if st != 201:
         return st, None
     return st, {
@@ -696,6 +696,52 @@ def scenario_stall():
     check("busy workers are logged once", log.count("requests in progress") >= 1)
 
 
+def scenario_local_ip():
+    print("multi-homed answers carry the address the client actually reached")
+    # Two IPv4 addresses on a dummy interface, one global IPv6 on lo: three
+    # usable addresses the interface heuristic can never match per client.
+    # Test addresses per RFC 5737/4193 — nothing here routes anywhere.
+    sh("ip", "link", "add", "dummy0", "type", "dummy")
+    sh("ip", "link", "set", "dummy0", "up")
+    sh("ip", "addr", "add", "192.0.2.10/24", "dev", "dummy0")
+    sh("ip", "addr", "add", "192.0.2.11/24", "dev", "dummy0")
+    sh("ip", "addr", "add", "fd00:10::10/128", "dev", "lo")
+    try:
+        d = Daemon("multihomed", maxc=8, local_ip="")
+        arrivals = [("192.0.2.10", "IP4"), ("192.0.2.11", "IP4"), ("fd00:10::10", "IP6")]
+        for i, (addr, ver) in enumerate(arrivals):
+            st, hdrs, ans = http_request("POST", "/whip", offer(ufrag="mhip%d" % i),
+                                         None, False, addr)
+            check("multi-homed: client on %s gets a session" % addr, st == 201, str(st))
+            check("multi-homed: answer to %s carries that address" % addr,
+                  ("c=IN %s %s" % (ver, addr)) in ans, ans[:200])
+            check("multi-homed: candidate to %s carries that address" % addr,
+                  ("UDP 2130706431 %s" % addr) in ans, ans[:200])
+        # The firmware's whip proxy arrives on 127.0.0.1: that arrival must
+        # never leak loopback as a media address.
+        st, hdrs, ans = http_request("POST", "/whip", offer(ufrag="mhlo"))
+        check("multi-homed: loopback client gets a session", st == 201, str(st))
+        check("multi-homed: loopback proxy path never advertises 127.0.0.1",
+              "127.0.0.1" not in ans, ans[:200])
+        d.stop()
+
+        # Heuristic fallback: with only loopback arrivals the socket gives
+        # nothing, so the interface walk must still answer. fd00:10::10 is
+        # on lo (a loopback interface, skipped by the walk), so the answer
+        # has to be the first dummy0 address.
+        d2 = Daemon("autodetect", maxc=2, local_ip="")
+        st, hdrs, ans = http_request("POST", "/whip", offer(ufrag="mhauto"))
+        check("multi-homed: heuristic fallback still answers", st == 201, str(st))
+        check("multi-homed: heuristic fallback picks a usable address",
+              "c=IN IP4 192.0.2.10" in ans, ans[:200])
+        d2.stop()
+    finally:
+        for cmd in (["ip", "link", "del", "dummy0"],
+                    ["ip", "addr", "flush", "dev", "lo"],
+                    ["ip", "addr", "add", "127.0.0.1/8", "dev", "lo"]):
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def scenario_missing_cert():
     print("no usable certificate: serve nothing, and say so in the exit status")
     conf = os.path.join(WORK, "nocert.conf")
@@ -737,7 +783,7 @@ def main():
     cert, key, _ = make_cert("tracker")
     only = os.environ.get("RWD_ONLY", "").split(",")
     for sc in (scenario_dtls, scenario_cors, scenario_wt_key, scenario_stall,
-               scenario_missing_cert):
+               scenario_local_ip, scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()
     for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race):
