@@ -29,6 +29,8 @@
 #define RMR_MODE_MOTION	    1 /* record only on motion trigger */
 #define RMR_MODE_BOTH	    2 /* continuous + motion clips */
 
+#define RMR_LOCK_WAITING    4 /* per track */
+
 typedef struct rmr_state rmr_state_t;
 
 /* One recorded video stream: its ring and every file it writes
@@ -75,6 +77,17 @@ typedef struct {
 	bool segment_locked; /* segment_path is already in the locked tree */
 	char prev_path[256]; /* the segment closed before this one */
 	bool prev_locked;
+	/* A lock that found the card full: tried again until it moves */
+	bool segment_lock_wanted;
+	bool prev_lock_wanted;
+	int prev_hold_fd; /* prev_path held open while its lock is wanted */
+	/* wanted files that left the window, each held open until its lock
+	 * moves it or is given up */
+	struct {
+		char path[256];
+		int fd;
+	} waiting[RMR_LOCK_WAITING];
+	int waiting_n;
 	int64_t segment_start_rt_us;	/* wall clock at open (boundary math) */
 	int64_t segment_boundary_rt_us; /* next wall-clock split point */
 	bool segment_idr_requested;	/* one sharpening IDR per boundary */
@@ -158,6 +171,8 @@ struct rmr_state {
 		*lock_storage; /* locked recordings: own quota, never looped by the main one */
 	int lock_after_sec;    /* a lock also covers segments opened this long after it */
 	int64_t lock_until_rt_us;
+	int64_t lock_retry_until_us; /* wanted locks given up after this; 0 none */
+	int64_t lock_next_try_us;
 	rmr_name_stamp_t segment_name;
 	rmr_name_stamp_t clip_name;
 	bool tz_seen;
