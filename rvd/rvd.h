@@ -211,6 +211,8 @@ struct rvd_state {
 	bool ivs_base_move; /* true = base_move algo (vs move) */
 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
 	void *jzdl_handle;  /* opaque JZDL context */
+	uint32_t jzdl_merge_classes; /* [motion] merge_classes: bit n = join class n's pieces */
+	int jzdl_merge_gap;	     /* [motion] merge_gap: percent of the narrower box */
 	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
 	int ivs_grid_x;	    /* move detection grid columns */
 	int ivs_grid_y;	    /* move detection grid rows */
