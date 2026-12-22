@@ -290,6 +290,12 @@ stop_daemon() {
 	done
 	if kill -0 "$pid" 2>/dev/null; then
 		kill -9 "$pid" 2>/dev/null
+		# it still holds the ISP and the sensor until it is gone
+		i=0
+		while [ $i -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
+			sleep 0.1
+			i=$((i + 1))
+		done
 		printf "  %-4s killed\n" "$1"
 	else
 		printf "  %-4s stopped\n" "$1"
