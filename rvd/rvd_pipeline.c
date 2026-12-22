@@ -319,7 +319,6 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
 	bool multi = st->sensor_count > 1;
-	int ret;
 
 	const char *img = "image";
 	int max_again = rss_config_get_int(cfg, img, "max_again", 160);
@@ -368,14 +367,12 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
 	st->isp_mode = RSS_ISP_DAY;
-	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
 	RSS_HAL_CALL(st->ops, isp_set_vflip, st->hal_ctx, vflip);
 
 	RSS_DEBUG("  max_again=%d max_dgain=%d wdr=%d", max_again, max_dgain, wdr);
-	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d bypass=%d", hflip, vflip, antiflicker,
-		  ret == RSS_OK);
+	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d", hflip, vflip, antiflicker);
 }
 
 #undef IMG_KNOB
