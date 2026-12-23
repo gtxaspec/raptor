@@ -278,6 +278,14 @@ static void hline(uint8_t *buf, uint32_t buf_w, uint32_t buf_h, int x0, int x1, 
 	}
 }
 
+/* An edge outside the frame stays outside it, by its own thickness */
+static int clip_edge(int v, int size, int thickness)
+{
+	if (v < -thickness)
+		return -thickness;
+	return v > size + thickness ? size + thickness : v;
+}
+
 void rod_draw_rect_outline(uint8_t *buf, uint32_t buf_w, uint32_t buf_h, int x0, int y0, int x1,
 			   int y1, uint32_t color_bgra, int thickness)
 {
@@ -285,6 +293,12 @@ void rod_draw_rect_outline(uint8_t *buf, uint32_t buf_w, uint32_t buf_h, int x0,
 	uint8_t g = (uint8_t)((color_bgra >> 8) & 0xFF);
 	uint8_t r = (uint8_t)((color_bgra >> 16) & 0xFF);
 	uint8_t a = (uint8_t)((color_bgra >> 24) & 0xFF);
+
+	/* The box comes from another process: past the frame is far enough */
+	x0 = clip_edge(x0, (int)buf_w, thickness);
+	x1 = clip_edge(x1, (int)buf_w, thickness);
+	y0 = clip_edge(y0, (int)buf_h, thickness);
+	y1 = clip_edge(y1, (int)buf_h, thickness);
 
 	/* Top and bottom edges */
 	for (int t = 0; t < thickness; t++) {
