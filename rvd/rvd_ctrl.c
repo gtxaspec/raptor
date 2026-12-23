@@ -2094,9 +2094,11 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 						   "need width and height (32-4096)");
 		}
 
-		/* Even dimensions required by encoder */
-		w = (w + 1) & ~1;
-		h = (h + 1) & ~1;
+		/* Width a multiple of 16 (the T30 encoder refuses anything else),
+		 * height even. Rounded down, so a size up to the sensor's stays
+		 * within it. */
+		w &= ~15;
+		h &= ~1;
 
 		if ((int)st->streams[chn].enc_cfg.width == w &&
 		    (int)st->streams[chn].enc_cfg.height == h) {
