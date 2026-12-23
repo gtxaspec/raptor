@@ -1481,6 +1481,8 @@ static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		cJSON_AddBoolToObject(r, "persondet", st->ivs_persondet);
 		cJSON_AddNumberToObject(r, "persons", (double)persons);
 		cJSON_AddNumberToObject(r, "timestamp", (double)ts);
+		if (st->ivs_zones > 0) /* only the move algorithm measures it: at ts */
+			cJSON_AddNumberToObject(r, "strength", atomic_load(&st->ivs_strength));
 		return rss_ctrl_resp_json(resp, resp_size, r);
 	}
 

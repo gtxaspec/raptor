@@ -215,6 +215,8 @@ struct rvd_state {
 	int ivs_grid_x;	    /* move detection grid columns */
 	int ivs_grid_y;	    /* move detection grid rows */
 	int ivs_roi_count;  /* total ROI count for move detection */
+	int ivs_zones;	    /* zones the move algorithm watches, grid or ROIs; 0 = not move */
+	_Atomic int ivs_strength; /* zones with motion at ivs_motion_ts, percent */
 	_Atomic int ivs_person_count;
 	rss_ivs_detect_result_t ivs_detections; /* latest persondet results */
 	int ivs_w, ivs_h; /* the frame detections are in; under ivs_det_lock */
