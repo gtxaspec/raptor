@@ -2238,6 +2238,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 	rvd_stream_t *s = &st->streams[idx];
 
 	s->started_us = rss_timestamp_us();
+	s->fs_enable_failed = false;
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start
 	 * encoder here — the encoder thread handles start/stop based on
@@ -2255,8 +2256,14 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 		}
 		s->enabled = false;
 	} else {
-		if (!s->is_jpeg)
-			RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, s->fs_chn);
+		if (!s->is_jpeg) {
+			int fret = RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, s->fs_chn);
+			/* e.g. a one-buffer-schedule channel refusing nr_vbs 2 */
+			if (fret != RSS_OK && fret != RSS_ERR_NOTSUP) {
+				RSS_WARN("stream%d: framesource enable failed: %d", idx, fret);
+				s->fs_enable_failed = true;
+			}
+		}
 		int start_ret = RSS_HAL_CALL(st->ops, enc_start, st->hal_ctx, s->chn);
 		if (start_ret != RSS_OK && start_ret != RSS_ERR_NOTSUP) {
 			RSS_ERROR("stream%d: encoder start failed: %d", idx, start_ret);
