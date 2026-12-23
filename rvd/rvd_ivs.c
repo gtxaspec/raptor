@@ -79,6 +79,15 @@ int rvd_ivs_init(rvd_state_t *st)
 	if (rvd_ivs_raw_init(&st->ivs_raw) != 0)
 		RSS_WARN("IVS: save raw on the JZDL channel unavailable");
 
+	/* The ring takes its frames from the framesource, so a hal without IVS
+	 * groups (Infinity6C) can feed it. ivs_grp = -1: nothing to bind. */
+	if (!st->ops->ivs_create_group && st->ops->fs_get_frame &&
+	    strcmp(rss_config_get_str(st->cfg, "motion", "algorithm", "move"), "ring") == 0) {
+		st->ivs_grp = -1;
+		atomic_store(&st->ivs_active, true);
+		return RSS_OK;
+	}
+
 	int ret = RSS_HAL_CALL(st->ops, ivs_create_group, st->hal_ctx, IVS_GRP);
 	if (ret != 0) {
 		RSS_ERROR("IVS: create group failed: %d", ret);

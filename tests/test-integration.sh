@@ -393,6 +393,39 @@ direct_expect "configured IVDC main, no ISP OSD: the missing main OSD is a warni
 direct_run no-ivdc-osd - on RSS_MOCK_ISP_OSD=1
 direct_absent "no IVDC main: the IPU OSD stays" "using hybrid OSD"
 
+# ── The nn ring on a HAL without an IVS stage ──
+# Infinity6C has no IVS groups; ring mode takes its frames from the
+# framesource and must come up without one.
+sed -e '/^\[motion\]/,/^$/ s/^enabled = false/enabled = true\nalgorithm = ring\ndetect_interval_ms = 100/' \
+    "$CONFIG" > "$LOG_DIR/nn-ring.conf"
+env RSS_MOCK_NO_IVS=1 "$OUT/rvd" -c "$LOG_DIR/nn-ring.conf" -f -d > "$LOG_DIR/rvd-nn-ring.log" 2>&1 &
+nn_pid=$!
+for i in $(seq 1 30); do
+    grep -q "frame ring thread started" "$LOG_DIR/rvd-nn-ring.log" 2>/dev/null && break
+    kill -0 "$nn_pid" 2>/dev/null || break
+    sleep 0.1
+done
+check_contains "nn ring, no IVS stage: rvd reports detection active" '"active":true' \
+    "$OUT/raptorctl" rvd ivs-status
+nn_out=$(timeout 5 "$OUT/ringdump" nn -f -n 3 2>&1) || true
+if printf '%s' "$nn_out" | grep -q "NV12"; then
+    pass "nn ring, no IVS stage: the ring carries NV12"
+else
+    fail "nn ring, no IVS stage: the ring carries NV12" "$nn_out"
+fi
+if printf '%s' "$nn_out" | grep -q "345600"; then
+    pass "nn ring, no IVS stage: a reader gets whole sub stream frames"
+else
+    fail "nn ring, no IVS stage: a reader gets whole sub stream frames" "$nn_out"
+fi
+kill "$nn_pid" 2>/dev/null || true
+wait "$nn_pid" 2>/dev/null || true
+if grep -q "AddressSanitizer\|runtime error" "$LOG_DIR/rvd-nn-ring.log"; then
+    fail "nn ring, no IVS stage: rvd stops cleanly" "see $LOG_DIR/rvd-nn-ring.log"
+else
+    pass "nn ring, no IVS stage: rvd stops cleanly"
+fi
+
 # ── Snapshots on a second sensor ──
 # A sensor's snapshot rings are jpeg0/jpeg1 behind its prefix (s1_jpeg0,
 # s1_jpeg1: 27-multi-sensor.md, and the names rhd opens). Shaped like a T23

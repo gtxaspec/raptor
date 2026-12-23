@@ -1941,7 +1941,7 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 		int chain_len = 0;
 
 		chain[chain_len++] = (rss_cell_t){RSS_DEV_FS, s->fs_chn, 0};
-		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active)
+		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active && st->ivs_grp >= 0)
 			chain[chain_len++] = (rss_cell_t){RSS_DEV_IVS, st->ivs_grp, 0};
 		if (st->osd_enabled && !s->no_osd &&
 		    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0))
