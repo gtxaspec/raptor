@@ -6,7 +6,8 @@
 #   1. Build (ASAN or TSAN)
 #   2. Sibling repo tests (raptor-ipc, raptor-common)
 #   3. Unit tests (host x86, ASAN)
-#   4. Integration tests (daemons + curl/ffprobe), then the ric
+#   4. Integration tests (daemons + curl/ffprobe), rmd's events
+#      (stand-ins for rai and rmr, test-rmd.sh), then the ric
 #      behavior suite (stub rvd + fake sysfs GPIO, test-ric.sh),
 #      the rac beep suite, the rsd and rwd security suites, the rhd
 #      client-handling suite, the S31raptor hook suite, the pre-auth parser fuzzers, and the
@@ -49,6 +50,7 @@ STAGE_GROUPS="
 core      siblings      sibling repo tests (raptor-ipc, raptor-common, raptor-hal)
 core      unit          unit tests
 core      integration   integration tests
+core      rmd           rmd events to rmr
 ric       ric           ric behavior suite
 media     rac           rac beep suite
 media     rcd           rcd external cameras
@@ -160,6 +162,7 @@ run_suite() {
     fi
 }
 
+stage_rmd() { run_suite test-rmd.sh "rmd events to rmr"; }
 stage_ric() { run_suite test-ric.sh "ric behavior suite"; }
 stage_rac() { run_suite test-rac.sh "rac beep suite"; }
 stage_rcd() { run_suite test-rcd.sh "rcd external cameras"; }

@@ -172,11 +172,15 @@ const struct help_entry help_entries[] = {
 	{"rmr", "pause                               Pause continuous recording (clips go on)"},
 	{"rmr", "resume                              Resume continuous recording"},
 	{"rmr", "lock [after-sec]                    Protect the current and previous segments"},
+	{"rmr", "catalog-status                      Unindexed recordings and the index job"},
+	{"rmr", "catalog-index                       Index recordings that have no line"},
+	{"rmr", "catalog-rebuild                     Check the catalog against the files, fix it"},
 	{"rmr", "timelapse-status                    Show timelapse state and current file"},
 	{"rmr", "timelapse-enable                    Enable timelapse capture"},
 	{"rmr", "timelapse-disable                   Disable timelapse (closes the file)"},
 	{"rmr", "timelapse-set <key> <value>         Set interval or playback_fps live"},
 	{"rmr", "timelapse-snap                      Capture one sample now"},
+	{"rai", "ivs-detections                       Detections of the last run (as rvd's)"},
 	{"rmd", "sensitivity <0-4>                   Set motion sensitivity"},
 	{"rmd", "skip-frames <N>                      Set IVS skip frame count"},
 	{"rtd", "status                              Show GPS fix and acceleration"},
@@ -237,6 +241,6 @@ void usage(FILE *out)
 		"  -j '{\"daemon\":\"rvd\",\"cmd\":\"...\"}'\n"
 		"  -j "
 		"'[{\"daemon\":\"rvd\",\"cmd\":\"...\"},{\"daemon\":\"rad\",\"cmd\":\"...\"}]'\n");
-	fprintf(out,
-		"\nDaemons: rvd, rsd, rad, rod, rhd, ric, rmr, rmd, rwd, rwc, rfs, rsp, rsr\n");
+	fprintf(out, "\nDaemons: rvd, rsd, rad, rod, rhd, ric, rmr, rmd, rwd, rwc, rfs, rsp, rsr, "
+		     "rai\n");
 }

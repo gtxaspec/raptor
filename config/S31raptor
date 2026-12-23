@@ -135,7 +135,7 @@ daemon_section() {
 
 daemon_default_enabled() {
 	case $1 in
-		rmr | rmd | rwc | rsp | rsr | rsd-555 | rcd) echo "false" ;;
+		rmr | rmd | rwc | rsp | rsr | rsd-555 | rcd | rai) echo "false" ;;
 		*) echo "true" ;;
 	esac
 }
@@ -218,6 +218,8 @@ start() {
 	start_daemon rhd
 	start_daemon ric
 	start_daemon rmr
+	# the NN daemon before rmd, which polls detections
+	start_daemon rai
 	start_daemon rmd
 	start_daemon rwd
 	start_daemon rsp
@@ -227,7 +229,7 @@ start() {
 
 	# Bring back whatever dies (an OOM kill must not end recording)
 	watched=""
-	for d in rad rtd rcd rod rsd rsd-555 rhd ric rmr rmd rwd rsp rsr; do
+	for d in rad rtd rcd rod rsd rsd-555 rhd ric rmr rai rmd rwd rsp rsr; do
 		pidof "$d" >/dev/null && watched="$watched $d"
 	done
 	start-stop-daemon -S -b -m -p "$RUNDIR/watch.pid" -x /bin/sh -- "$0" watch $watched
@@ -306,7 +308,7 @@ stop() {
 	run_hooks stop
 
 	# Stop consumers first, then producer (RVD) last
-	for d in rsr rsp rwd rmd rmr rcd rtd ric rhd rsd rsd-555 rod rad rvd; do
+	for d in rsr rsp rwd rmd rai rmr rcd rtd ric rhd rsd rsd-555 rod rad rvd; do
 		stop_daemon $d
 	done
 
