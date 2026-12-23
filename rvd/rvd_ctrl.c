@@ -2105,6 +2105,13 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		if (st->streams[chn].is_extra)
 			return extra_set_resolution(st, chn, w, h, resp, resp_size);
+
+		/* The scalers only shrink; a larger size fails deep in teardown
+		 * (T30X: libimp cannot allocate the buffer and rvd dies). */
+		if (st->streams[chn].src_w > 0 && st->streams[chn].src_h > 0 &&
+		    (w > st->streams[chn].src_w || h > st->streams[chn].src_h))
+			return rss_ctrl_resp_error(resp, resp_size, "larger than the sensor");
+
 		bool extras_off = extras_step_aside(st);
 
 		/* Save old config for rollback */
