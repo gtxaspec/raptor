@@ -30,13 +30,13 @@ TEST rai_not_active_reports_nothing(void)
 	rai_state_t s;
 	rai_state_init(&s);
 
-	cJSON *st = rai_state_status_json(&s);
+	cJSON *st = rai_state_status_json(&s, 5000000);
 	ASSERT(cJSON_IsFalse(cJSON_GetObjectItem(st, "active")));
 	ASSERT(cJSON_IsFalse(cJSON_GetObjectItem(st, "motion")));
 	ASSERT_EQ(0, (int)num(st, "persons"));
 	cJSON_Delete(st);
 	/* the caller answers "ivs not active", as rvd does */
-	ASSERT_EQ(NULL, rai_state_detections_json(&s));
+	ASSERT_EQ(NULL, rai_state_detections_json(&s, 5000000));
 	rai_state_destroy(&s);
 	PASS();
 }
@@ -50,7 +50,7 @@ TEST rai_detections_as_rvd(void)
 	rai_state_set_active(&s, true, 640, 360);
 	rai_state_update(&s, &r, 5000000, 50.0);
 
-	cJSON *d = rai_state_detections_json(&s);
+	cJSON *d = rai_state_detections_json(&s, 5000000);
 	ASSERT(d != NULL);
 	ASSERT_STR_EQ("ok", cJSON_GetObjectItem(d, "status")->valuestring);
 	ASSERT_EQ(1, (int)num(d, "count"));
@@ -67,7 +67,7 @@ TEST rai_detections_as_rvd(void)
 	ASSERT_EQ(2, (int)num(box, "class"));
 	cJSON_Delete(d);
 
-	cJSON *st = rai_state_status_json(&s);
+	cJSON *st = rai_state_status_json(&s, 5000000);
 	ASSERT(cJSON_IsTrue(cJSON_GetObjectItem(st, "active")));
 	ASSERT(cJSON_IsTrue(cJSON_GetObjectItem(st, "motion")));
 	ASSERT(cJSON_IsTrue(cJSON_GetObjectItem(st, "persondet")));
@@ -100,6 +100,44 @@ TEST rai_holds_detections_for_two_seconds(void)
 	PASS();
 }
 
+static bool motion_at(rai_state_t *s, int64_t now)
+{
+	cJSON *st = rai_state_status_json(s, now), *d = rai_state_detections_json(s, now);
+	bool on = cJSON_IsTrue(cJSON_GetObjectItem(st, "motion"));
+
+	on = on && num(st, "persons") == 1 && num(d, "count") == 1;
+	cJSON_Delete(st);
+	cJSON_Delete(d);
+	return on;
+}
+
+/* runs that fail or hang, or no more frames: no run ends, and the detection still does */
+TEST rai_detection_ends_when_the_runs_stop(void)
+{
+	rai_state_t s;
+	rss_ivs_detect_result_t pos = one_box(0, 0.9f);
+	rai_state_init(&s);
+	rai_state_set_active(&s, true, 640, 360);
+
+	rai_state_update(&s, &pos, 1000000, 100.0);
+	rai_state_update(&s, &pos, 1500000, 100.0);
+	ASSERT(motion_at(&s, 4000000)); /* the hold and one more run */
+	ASSERT_FALSE(motion_at(&s, 4000001));
+	ASSERT(s.active);
+
+	/* 3 s between two runs: it does not flicker, and still ends */
+	rai_state_update(&s, &pos, 10000000, 2900.0);
+	rai_state_update(&s, &pos, 13000000, 2900.0);
+	ASSERT(motion_at(&s, 15999999));
+	ASSERT_FALSE(motion_at(&s, 18000001));
+
+	/* the first run after a long pause does not hold for as long */
+	rai_state_update(&s, &pos, 900000000, 100.0);
+	ASSERT_FALSE(motion_at(&s, 912000001));
+	rai_state_destroy(&s);
+	PASS();
+}
+
 /* the ring going away (rvd restarted): inactive, nothing held */
 TEST rai_inactive_drops_detections(void)
 {
@@ -111,7 +149,7 @@ TEST rai_inactive_drops_detections(void)
 	rai_state_set_active(&s, false, 0, 0);
 	ASSERT_FALSE(s.motion);
 	ASSERT_EQ(0, s.det.count);
-	ASSERT_EQ(NULL, rai_state_detections_json(&s));
+	ASSERT_EQ(NULL, rai_state_detections_json(&s, 5000000));
 	rai_state_destroy(&s);
 	PASS();
 }
@@ -130,8 +168,8 @@ TEST rai_detections_carry_labels(void)
 	r.detections[0].class_id = 0;
 	r.detections[1].class_id = 1;
 	r.detections[2].class_id = 2;
-	rai_state_update(&s, &r, 1000000, 10.0);
-	cJSON *j = rai_state_detections_json(&s);
+	rai_state_update(&s, &r, 5000000, 10.0);
+	cJSON *j = rai_state_detections_json(&s, 5000000);
 	cJSON *arr = cJSON_GetObjectItem(j, "detections");
 	ASSERT_EQ(3, cJSON_GetArraySize(arr));
 	ASSERT_STR_EQ("person", cJSON_GetStringValue(
@@ -149,6 +187,7 @@ SUITE(rai_suite)
 	RUN_TEST(rai_not_active_reports_nothing);
 	RUN_TEST(rai_detections_as_rvd);
 	RUN_TEST(rai_holds_detections_for_two_seconds);
+	RUN_TEST(rai_detection_ends_when_the_runs_stop);
 	RUN_TEST(rai_inactive_drops_detections);
 	RUN_TEST(rai_detections_carry_labels);
 }

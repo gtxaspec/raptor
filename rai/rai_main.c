@@ -307,9 +307,10 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
 		return rss_ctrl_resp_error(resp, resp_size, "missing cmd");
 
 	if (strcmp(cmd, "ivs-status") == 0)
-		return rss_ctrl_resp_json(resp, resp_size, rai_state_status_json(&ctx->st));
+		return rss_ctrl_resp_json(resp, resp_size,
+					  rai_state_status_json(&ctx->st, rss_timestamp_us()));
 	if (strcmp(cmd, "ivs-detections") == 0) {
-		cJSON *r = rai_state_detections_json(&ctx->st);
+		cJSON *r = rai_state_detections_json(&ctx->st, rss_timestamp_us());
 
 		return r ? rss_ctrl_resp_json(resp, resp_size, r)
 			 : rss_ctrl_resp_error(resp, resp_size, "ivs not active");
