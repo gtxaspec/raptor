@@ -23,6 +23,9 @@
  *   CreateGroup -> CreateRgn(NULL) -> RegisterRgn -> SetRgnAttr(pData=NULL)
  *   -> SetGrpRgnAttr(show=0) -> OSD_Start -> System_Bind -> FS_Enable
  *   -> [runtime] UpdateRgnAttrData with heap buffer -> ShowRgn from thread
+ *
+ * One exception: the privacy cover of a stream set up again under privacy goes in
+ * with show=1, so that no frame passes uncovered. It has no bitmap to wait for.
  */
 
 #include <stdio.h>
@@ -219,6 +222,21 @@ static bool stream_osd_enabled(rvd_state_t *st, int s)
 	return rss_config_get_bool(st->cfg, st->streams[s].cfg_sect, "osd_enabled", true);
 }
 
+/* The privacy cover of an ISP OSD stream: a full-frame hardware mask. */
+static void set_isp_mask(rvd_state_t *st, int s, bool enable)
+{
+	int sensor = st->streams[s].sensor_idx;
+	int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
+	int stream_w = st->streams[s].enc_cfg.width;
+	int stream_h = st->streams[s].enc_cfg.height;
+	uint32_t pcol = (uint32_t)strtoul(
+		rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0);
+	int ret = RSS_HAL_CALL(st->ops, isp_osd_set_mask, st->hal_ctx, sensor, chx, 0,
+			       enable ? 1 : 0, 0, 0, stream_w, stream_h, pcol);
+	if (ret != RSS_OK)
+		RSS_WARN("stream%d: privacy mask %s failed: %d", s, enable ? "on" : "off", ret);
+}
+
 /*
  * Create initial OSD regions by probing for known element SHMs.
  * Also scans /dev/shm for any ROD-created regions we don't know about.
@@ -227,6 +245,10 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 {
 	if (st->streams[s].is_jpeg)
 		return;
+	/* A stream restarted under privacy is still under it, and the old one took
+	 * its mask along (rvd_osd_deinit_stream). It needs no region of its own. */
+	if (STREAM_ISP_OSD(st, s) && st->privacy[s])
+		set_isp_mask(st, s, true);
 	if (!stream_osd_enabled(st, s)) {
 		RSS_INFO("osd stream%d: disabled by [%s] osd_enabled", s, st->streams[s].cfg_sect);
 		return;
@@ -329,7 +351,8 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 
 	RSS_DEBUG("osd stream%d: %d regions created", s, region_count);
 
-	/* Privacy cover region (full-frame, initially hidden) */
+	/* Privacy cover region (full-frame, hidden unless the stream is restarted
+	 * under privacy) */
 	if (STREAM_ISP_OSD(st, s)) {
 		st->privacy_handles[s] = -1;
 	} else {
@@ -353,7 +376,8 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 			int grp = st->streams[s].chn;
 			RSS_HAL_CALL(st->ops, osd_register_region, st->hal_ctx, ph, grp);
 			RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, ph, &cover);
-			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, ph, grp, 0, 0);
+			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, ph, grp,
+				     st->privacy[s] ? 1 : 0, 0);
 			st->privacy_handles[s] = ph;
 		} else {
 			st->privacy_handles[s] = -1;
@@ -813,14 +837,7 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 		return;
 
 	if (STREAM_ISP_OSD(st, s)) {
-		int sensor = st->streams[s].sensor_idx;
-		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
-		int stream_w = st->streams[s].enc_cfg.width;
-		int stream_h = st->streams[s].enc_cfg.height;
-		uint32_t pcol = (uint32_t)strtoul(
-			rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0);
-		RSS_HAL_CALL(st->ops, isp_osd_set_mask, st->hal_ctx, sensor, chx, 0, enable ? 1 : 0,
-			     0, 0, stream_w, stream_h, pcol);
+		set_isp_mask(st, s, enable);
 	} else {
 		int ph = st->privacy_handles[s];
 		if (ph >= 0) {
