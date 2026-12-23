@@ -1751,6 +1751,27 @@ static int find_video_group(rvd_state_t *st, int fs_chn)
 	return -1;
 }
 
+/* Encoder output SHM (refmode_shm, old-SDK VPU) of one stream */
+static void enc_shm_release(rvd_state_t *st, int idx)
+{
+	rvd_stream_t *s = &st->streams[idx];
+
+	if (st->enc_shm_addr[idx]) {
+		munmap(st->enc_shm_addr[idx], st->enc_shm_size[idx]);
+		st->enc_shm_addr[idx] = NULL;
+		st->enc_shm_size[idx] = 0;
+
+		char shm_name[64], full_shm[128];
+		rvd_ring_name(s->sensor_idx, s->ring_type, shm_name, sizeof(shm_name));
+		snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
+		shm_unlink(full_shm);
+	}
+	if (st->enc_shm_fd[idx] >= 0) {
+		close(st->enc_shm_fd[idx]);
+		st->enc_shm_fd[idx] = -1;
+	}
+}
+
 int rvd_stream_init(rvd_state_t *st, int idx)
 {
 	rvd_stream_t *s = &st->streams[idx];
@@ -2129,6 +2150,7 @@ fail_enc_reg:
 fail_enc_chn:
 	if (!s->is_jpeg)
 		RSS_HAL_CALL(st->ops, enc_destroy_group, st->hal_ctx, s->chn);
+	enc_shm_release(st, idx);
 	return ret;
 }
 
@@ -2206,21 +2228,7 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 	if (!s->is_jpeg)
 		RSS_HAL_CALL(st->ops, enc_destroy_group, st->hal_ctx, s->chn);
 
-	/* Cleanup encoder SHM (refmode) */
-	if (st->enc_shm_addr[idx]) {
-		munmap(st->enc_shm_addr[idx], st->enc_shm_size[idx]);
-		st->enc_shm_addr[idx] = NULL;
-		st->enc_shm_size[idx] = 0;
-
-		char shm_name[64], full_shm[128];
-		rvd_ring_name(s->sensor_idx, s->ring_type, shm_name, sizeof(shm_name));
-		snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
-		shm_unlink(full_shm);
-	}
-	if (st->enc_shm_fd[idx] >= 0) {
-		close(st->enc_shm_fd[idx]);
-		st->enc_shm_fd[idx] = -1;
-	}
+	enc_shm_release(st, idx);
 
 	RSS_DEBUG("stream%d deinit complete", idx);
 }
