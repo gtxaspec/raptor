@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "rmd_event.h"
 #include "rmd_track.h"
 
 /* Motion state machine */
@@ -89,6 +90,7 @@ typedef struct {
 
 	bool recording_active;
 	int person_count;
+	rmd_motion_t motion; /* what becomes a timeline event */
 
 	rss_ctrl_t *ctrl;
 	rss_config_t *cfg;
@@ -101,6 +103,7 @@ typedef struct {
 void rmd_gpio_init(rmd_ctx_t *ctx);
 void rmd_gpio_set(rmd_ctx_t *ctx, bool active);
 int rmd_trigger_recording(rmd_ctx_t *ctx, bool start);
+void rmd_send_event(void *user, const rmd_event_t *ev); /* to rmr; user: the rmd_ctx_t */
 
 /* rmd_ptz.c: motors-daemon at socket path `sock` */
 int rmd_ptz_move(const char *sock, int dx, int dy, int speed);

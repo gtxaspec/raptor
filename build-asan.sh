@@ -365,10 +365,11 @@ echo "  -> ric"
 echo "=== RMD ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_main.c" -o "$OUT/rmd_main.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_actions.c" -o "$OUT/rmd_actions.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_event.c" -o "$OUT/rmd_event.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_track.c" -o "$OUT/rmd_track.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_tracker.c" -o "$OUT/rmd_tracker.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_ptz.c" -o "$OUT/rmd_ptz.o"
-$CC -o "$OUT/rmd" "$OUT/rmd_main.o" "$OUT/rmd_actions.o" "$OUT/rmd_track.o" "$OUT/rmd_tracker.o" "$OUT/rmd_ptz.o" $LIBS $LDFLAGS
+$CC -o "$OUT/rmd" "$OUT/rmd_main.o" "$OUT/rmd_actions.o" "$OUT/rmd_event.o" "$OUT/rmd_track.o" "$OUT/rmd_tracker.o" "$OUT/rmd_ptz.o" $LIBS $LDFLAGS
 echo "  -> rmd"
 
 echo "=== RTD ==="
@@ -422,7 +423,11 @@ $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_sign.c" -o "$OUT/rmr_sign.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_storage.c" -o "$OUT/rmr_storage.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_streams.c" -o "$OUT/rmr_streams.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_timelapse.c" -o "$OUT/rmr_timelapse.o"
-$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_gps.o "$OUT"/rmr_io.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_streams.o "$OUT"/rmr_timelapse.o $LIBS $LDFLAGS
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_catalog.c" -o "$OUT/rmr_catalog.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_event.c" -o "$OUT/rmr_event.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_probe.c" -o "$OUT/rmr_probe.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_reindex.c" -o "$OUT/rmr_reindex.o"
+$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_gps.o "$OUT"/rmr_io.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_streams.o "$OUT"/rmr_timelapse.o "$OUT"/rmr_catalog.o "$OUT"/rmr_event.o "$OUT"/rmr_probe.o "$OUT"/rmr_reindex.o $LIBS $LDFLAGS
 echo "  -> rmr"
 
 echo "=== RSP ==="

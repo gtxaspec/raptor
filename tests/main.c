@@ -7,6 +7,9 @@ extern SUITE(mux_suite);
 extern SUITE(gps_suite);
 extern SUITE(rtd_sim_suite);
 extern SUITE(io_suite);
+extern SUITE(catalog_suite);
+extern SUITE(event_suite);
+extern SUITE(reindex_suite);
 extern SUITE(ethcam_suite);
 extern SUITE(sdp_suite);
 extern SUITE(rtp_info_suite);
@@ -50,6 +53,7 @@ extern SUITE(ivs_poll_suite);
 extern SUITE(ivs_rate_suite);
 extern SUITE(image_suite);
 extern SUITE(ivs_raw_suite);
+extern SUITE(rmd_event_suite);
 extern SUITE(rmd_track_suite);
 extern SUITE(rmd_tracker_suite);
 
@@ -59,6 +63,9 @@ int main(int argc, char **argv)
 {
 	GREATEST_MAIN_BEGIN();
 	RUN_SUITE(ric_json_suite);
+	RUN_SUITE(catalog_suite);
+	RUN_SUITE(event_suite);
+	RUN_SUITE(reindex_suite);
 	RUN_SUITE(nal_suite);
 	RUN_SUITE(prebuf_suite);
 	RUN_SUITE(mux_suite);
@@ -108,6 +115,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(ivs_rate_suite);
 	RUN_SUITE(image_suite);
 	RUN_SUITE(ivs_raw_suite);
+	RUN_SUITE(rmd_event_suite);
 	RUN_SUITE(rmd_track_suite);
 	RUN_SUITE(rmd_tracker_suite);
 	GREATEST_MAIN_END();

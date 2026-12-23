@@ -25,6 +25,12 @@ typedef struct {
 				* request and paces its deletes; 0 = at once */
 	int repick_ms;	       /* picked root: how often to look for a larger
 				* card partition; 0 = 10 s */
+	/* Hooks, both optional, run on the thread that changes the file, after
+	 * the change: on_delete(ctx, path) after a retention delete,
+	 * on_move(ctx, from, to) after a lock moves a recording. */
+	void (*on_delete)(void *ctx, const char *path);
+	void (*on_move)(void *ctx, const char *from, const char *to);
+	void *hook_ctx;
 } rmr_storage_config_t;
 
 #define RMR_STORAGE_DEFAULT_ROOT "/mnt/mmcblk0p1/raptor"

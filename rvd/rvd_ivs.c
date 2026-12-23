@@ -31,6 +31,7 @@
 #include "rvd.h"
 #include "rvd_ivs_poll.h"
 #include "rvd_ivs_rate.h"
+#include "rvd_ivs_strength.h"
 
 #ifdef IVS_DETECT
 /* FrameSource direct access — for JZDL standalone inference.
@@ -233,6 +234,8 @@ int rvd_ivs_start(rvd_state_t *st)
 
 		if (st->ops->ivs_create_move_interface)
 			algo_handle = st->ops->ivs_create_move_interface(st->hal_ctx, &mp);
+		if (algo_handle)
+			st->ivs_zones = mp.roi_count;
 	}
 
 	if (!algo_handle) {
@@ -375,6 +378,11 @@ static void ivs_process_move_result(rvd_state_t *st, void *result)
 	int gx = st->ivs_grid_x;
 	int gy = st->ivs_grid_y;
 	int total = st->ivs_roi_count;
+	int strength = rvd_ivs_strength(mr->ret_roi, st->ivs_zones);
+
+	/* Before the time it belongs to, which a reader takes first */
+	if (strength > 0)
+		atomic_store(&st->ivs_strength, strength);
 
 	/* No grid info — explicit ROIs or unconfigured; fall back to simple flag */
 	if (gx <= 0 || gy <= 0 || total <= 0) {
