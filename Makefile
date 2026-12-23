@@ -226,8 +226,11 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
 
 # Targets
 DAEMONS := rvd rsd rad rhd rod ric rmr rmd rtd rcd rwd rwc rfs rsp rsr rsd-555
-# rai needs libraptor_hal_nn, which Novatek and SigmaStar builds don't have
+# rai needs libraptor_hal_nn. Novatek has none, and Infinity6C only with its IPU
+# backend (raptor-hal built with IPUD=1).
 ifeq ($(filter NA51055 INFINITY6C,$(PLATFORM)),)
+DAEMONS += rai
+else ifeq ($(PLATFORM)$(filter 1,$(IPUD)),INFINITY6C1)
 DAEMONS += rai
 endif
 TOOLS   := raptorctl ringdump rac rlatency rverify

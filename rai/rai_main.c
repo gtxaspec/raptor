@@ -4,9 +4,10 @@
  * rvd ([motion] algorithm = ring) publishes the sub stream's NV12 frames on
  * the "nn" ring at detect_interval_ms while a reader holds it. rai holds it,
  * runs the [motion] model through libraptor_hal_nn (ojzdl on the T31, onna on
- * the T41's NNA), decodes the boxes and serves them on rai.sock with rvd's
- * ivs-status / ivs-detections replies. rvd stays a video daemon: the NNA, the
- * core pinning and a model crash stay out of the stream path.
+ * the T41's NNA, the IPU on Infinity6C), decodes the boxes and serves them on
+ * rai.sock with rvd's ivs-status / ivs-detections replies. rvd stays a video
+ * daemon: the NNA, the core pinning and a model crash stay out of the stream
+ * path.
  *
  * Config: [rai] enabled (off by default; S31raptor starts it), and the model
  * keys rvd's yolo mode reads from [motion] (model, num_classes, thresholds,
