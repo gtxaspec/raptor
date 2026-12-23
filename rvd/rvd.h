@@ -39,6 +39,8 @@
 typedef struct {
 	rss_video_config_t enc_cfg;
 	rss_fs_config_t fs_cfg;
+	/* sensor size feeding fs_cfg; 0 if unknown */
+	int src_w, src_h;
 	rss_ring_t *ring;
 	int chn;	   /* encoder group/channel index */
 	int fs_chn;	   /* framesource channel (sensor*RVD_FS_PER_SENSOR + local) */

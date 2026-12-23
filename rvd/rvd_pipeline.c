@@ -1564,6 +1564,9 @@ int rvd_pipeline_init(rvd_state_t *st)
 				continue;
 			rss_fs_config_t *fs = &st->streams[i].fs_cfg;
 
+			st->streams[i].src_w = sensor_w;
+			st->streams[i].src_h = sensor_h;
+
 			/* In multi-sensor mode, ISP reports sensor resolution as 0x0 at
 			 * framesource creation time. Enable crop on main streams (full res)
 			 * to explicitly set the input resolution. Skip on sub streams
