@@ -15,7 +15,9 @@
 #define RMD_DETECT_PIECE_US 300000000 /* a longer presence is cut into pieces */
 #define RMD_DETECT_GAP_US   10000000  /* polls this far apart are not one presence */
 #define RMD_DETECT_JOIN_US  10000000  /* one seen again within this never left */
-#define RMD_DETECT_PIECES   32	      /* open at once: 20 boxes at most, and who just left */
+#define RMD_DETECT_REST_US  60000000  /* still for this long ends an object's event */
+#define RMD_DETECT_KEEP_US  40000000  /* one at rest and unseen for longer is forgotten */
+#define RMD_DETECT_PIECES   32	      /* at once: 20 boxes at most, who just left, who rests */
 #define RMD_DETECT_QUEUE    32	      /* events that are over and not taken yet */
 #define RMD_DETECT_LABEL    128
 #define RMD_DETECT_ZONES    16
@@ -37,6 +39,7 @@ typedef struct {
 	uint32_t id; /* the object's number, 0 for a class */
 	char label[RMD_DETECT_LABEL];
 	bool alert; /* it was one at some moment of the piece */
+	bool still; /* ended as the object came to rest, not as it left */
 	int score;  /* the best, percent */
 	int most;   /* at once */
 	int nzones;
@@ -57,7 +60,9 @@ typedef struct {
 	int64_t poll_us;
 	struct {
 		bool open;
-		int64_t last_us; /* the newest result with it */
+		int64_t last_us;  /* the newest result with it */
+		int64_t still_us; /* since when it is still, 0 while it moves */
+		bool resting;	  /* its event is over; the next begins as it moves */
 		rmd_detect_event_t ev;
 	} piece[RMD_DETECT_PIECES];
 	int first, queued;

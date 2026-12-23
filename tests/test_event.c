@@ -54,6 +54,8 @@ TEST a_bad_command_is_refused(void)
 {
 	static const char *const bad[] = {
 		"", "[1]", "{}", EV("party", ""), EV("detect", ",\"class\":\"dog\",\"id\":0"),
+		EV("detect", ",\"class\":\"dog\",\"end\":\"left\""),
+		EV("detect", ",\"class\":\"dog\",\"end\":true"),
 		EV("detect", ",\"class\":\"dog\",\"id\":4294967296"),
 		EV("detect", ",\"class\":\"dog\",\"id\":\"4\""),
 		"{\"event\":\"motion\",\"start_us\":1,\"length_us\":1,\"value\":5}",

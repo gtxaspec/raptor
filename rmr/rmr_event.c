@@ -86,6 +86,12 @@ static const char *read_object(const cJSON *j, rmr_event_t *out)
 		return "bad n";
 	if (count > 1 && !add(out, " n=%d", (int)count))
 		return "too long";
+
+	const cJSON *end = cJSON_GetObjectItemCaseSensitive(j, "end");
+	if (end && !(cJSON_IsString(end) && strcmp(end->valuestring, "still") == 0))
+		return "bad end";
+	if (end && !add(out, " end=still"))
+		return "too long";
 	return NULL;
 }
 

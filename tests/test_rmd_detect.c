@@ -16,7 +16,7 @@
 #define SEC 1000000LL
 
 typedef struct {
-	rmd_detect_event_t ev[24];
+	rmd_detect_event_t ev[40];
 	int n;
 } sent_t;
 
@@ -28,7 +28,7 @@ static void take(void)
 {
 	rmd_detect_event_t ev;
 	while (rmd_detect_next(&rmd, &ev)) {
-		if (sent->n < 24)
+		if (sent->n < 40)
 			sent->ev[sent->n] = ev;
 		sent->n++;
 	}
@@ -452,6 +452,176 @@ TEST a_piece_of_an_object_keeps_its_number_and_name(void)
 	PASS();
 }
 
+/* The same object, at rest */
+#define STILL(id, x, y)                                                                            \
+	"{\"id\":" #id ",\"still\":true,\"x0\":" #x "0,\"x1\":" #x "0,\"y0\":0,"                   \
+	"\"y1\":" #y "*,\"confidence\":0.7,\"class\":1,\"label\":\"car\"}"
+#define CAR_NO(id, x, y) OBJ(id, 1, "car", 0.7, x, y)
+
+/* One box at each second, from and to included */
+static void each_second(int from, int to, const char *box)
+{
+	for (int t = from; t <= to; t++)
+		look(t * SEC, t * SEC, box);
+}
+
+/* A car arrives, parks for an hour, and leaves */
+TEST an_object_at_rest_has_no_event_until_it_moves(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 109, CAR_NO(4, 10, 10));
+	each_second(110, 169, STILL(4, 20, 10));
+	ASSERT_EQ(0, s.n);
+	each_second(170, 3800, STILL(4, 20, 10));
+	ASSERT_EQ(1, s.n);
+	ASSERT_EQ(4, s.ev[0].id);
+	ASSERT_EQ(100 * SEC, s.ev[0].start_us);
+	ASSERT_EQ(70 * SEC, s.ev[0].length_us);
+	ASSERT(s.ev[0].still);
+	each_second(3801, 3805, OBJ(4, 0, "van", 0.9, 30, 10));
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(4, s.ev[1].id);
+	ASSERT_EQ(3801 * SEC, s.ev[1].start_us);
+	ASSERT_EQ(4 * SEC, s.ev[1].length_us);
+	ASSERT_EQ(90, s.ev[1].score);
+	ASSERT_STR_EQ("van", s.ev[1].label);
+	ASSERT_FALSE(s.ev[1].still);
+	PASS();
+}
+
+/* Who stands for less than a minute at a time is one event */
+TEST a_short_rest_ends_nothing(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 159, STILL(4, 20, 10));
+	look(160 * SEC, 160 * SEC, CAR_NO(4, 20, 10));
+	each_second(161, 220, STILL(4, 20, 10));
+	end();
+	ASSERT_EQ(1, s.n);
+	ASSERT_EQ(120 * SEC, s.ev[0].length_us);
+	ASSERT_FALSE(s.ev[0].still);
+	PASS();
+}
+
+/* A result without it does not bring it to rest: it can be gone */
+TEST only_one_that_is_seen_comes_to_rest(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 155, STILL(4, 20, 10));
+	each_second(156, 162, CAR_NO(5, 90, 10));
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(4, s.ev[0].id);
+	ASSERT_EQ(55 * SEC, s.ev[0].length_us);
+	ASSERT_FALSE(s.ev[0].still);
+	PASS();
+}
+
+/* A cut in the first minute at rest does not begin the minute again */
+TEST a_cut_before_the_rest(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 369, CAR_NO(4, 10, 10));
+	each_second(370, 1000, STILL(4, 10, 10));
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(300 * SEC, s.ev[0].length_us);
+	ASSERT_FALSE(s.ev[0].still);
+	ASSERT_EQ(400 * SEC, s.ev[1].start_us);
+	ASSERT_EQ(30 * SEC, s.ev[1].length_us);
+	ASSERT(s.ev[1].still);
+	PASS();
+}
+
+/* No new result between from and to, both left out: polls each second */
+static void not_seen(int from, int to)
+{
+	for (int t = from + 1; t < to; t++)
+		look(t * SEC, from * SEC, "");
+}
+
+/* The detector can miss a parked car for a while; another number is another */
+TEST one_at_rest_that_is_not_seen(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 160, STILL(4, 20, 10));
+	ASSERT_EQ(1, s.n);
+	not_seen(160, 200);
+	look(200 * SEC, 200 * SEC, STILL(4, 20, 10)); /* 40 s */
+	ASSERT_EQ(1, s.n);
+	not_seen(200, 241);
+	look(241 * SEC, 241 * SEC, STILL(4, 20, 10)); /* forgotten: a new one */
+	look(242 * SEC, 242 * SEC, CAR_NO(5, 20, 10));
+	end();
+	ASSERT_EQ(3, s.n);
+	ASSERT_EQ(241 * SEC, s.ev[1].start_us);
+	ASSERT_FALSE(s.ev[1].still);
+	ASSERT_EQ(5, s.ev[2].id);
+	PASS();
+}
+
+/* The look that ends the event is in it, right after a cut too */
+TEST the_look_that_ends_it_counts(void)
+{
+	sent_t s;
+	ASSERT(start(&s,
+		     "algorithm = ring\nzone0 = 0,0 100,0 100,100 0,100\nzone0_alert = true\n"));
+	each_second(100, 339, CAR_NO(4, 10, 10));
+	each_second(340, 500, STILL(4, 10, 10));
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(400 * SEC, s.ev[1].start_us);
+	ASSERT_EQ(0, s.ev[1].length_us);
+	ASSERT_EQ(70, s.ev[1].score);
+	ASSERT_EQ(1, s.ev[1].nzones);
+	ASSERT(s.ev[1].alert);
+	ASSERT(s.ev[1].still);
+	PASS();
+}
+
+/* A full car park: who comes takes the place of the one unseen the longest */
+TEST one_at_rest_makes_room(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	for (int t = 100; t <= 180; t++) {
+		char boxes[4096];
+		int n = 0, from = t & 1 ? 17 : 1;
+		for (int k = 0; k < 16; k++)
+			n += snprintf(boxes + n, sizeof(boxes) - n,
+				      "%s{\"id\":%d,\"still\":true,\"class\":1,\"confidence\":1}",
+				      k ? "," : "", from + k);
+		look(t * SEC, t * SEC, boxes);
+	}
+	ASSERT_EQ(32, s.n);
+	look(181 * SEC, 181 * SEC, OBJ(99, 0, "person", 0.9, 10, 10));
+	/* 17 is gone, 1 and 18 are at rest still */
+	look(182 * SEC, 182 * SEC, STILL(1, 10, 10) "," STILL(18, 10, 10));
+	end();
+	ASSERT_EQ(33, s.n);
+	ASSERT_EQ(99, s.ev[32].id);
+	PASS();
+}
+
+/* Still says nothing of a class: another of it can move */
+TEST a_class_does_not_rest(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	each_second(100, 200, "{\"still\":true,\"class\":1,\"confidence\":1,\"label\":\"car\"}");
+	end();
+	ASSERT_EQ(1, s.n);
+	ASSERT_EQ(100 * SEC, s.ev[0].length_us);
+	ASSERT_FALSE(s.ev[0].still);
+	PASS();
+}
+
 /* What is no number is a box without one yet */
 TEST a_number_that_is_not_one(void)
 {
@@ -637,10 +807,11 @@ TEST the_longest_command_goes_through(void)
 	ASSERT_EQ(RMD_DETECT_ZONES, s.ev[0].nzones);
 	char cmd[2048];
 	rmr_event_t e;
+	s.ev[0].still = true;
 	ASSERT(rmd_detect_command(&rmd, &s.ev[0], cmd, sizeof(cmd)) > 0);
 	ASSERT_EQ(NULL, rmr_event_parse(cmd, 100 * SEC, T0 + 100 * SEC, &e));
 	ASSERT(strstr(e.ev.extras, " id=4294967295 "));
-	ASSERT_EQ(6 + 127 + 14 + 6 + 16 * 31 + 15, (int)strlen(e.ev.extras));
+	ASSERT_EQ(6 + 127 + 14 + 6 + 16 * 31 + 15 + 10, (int)strlen(e.ev.extras));
 	PASS();
 }
 
@@ -664,6 +835,14 @@ SUITE(rmd_detect_suite)
 	RUN_TEST(each_object_is_an_event_of_its_own);
 	RUN_TEST(an_object_has_the_class_it_had_last);
 	RUN_TEST(a_piece_of_an_object_keeps_its_number_and_name);
+	RUN_TEST(an_object_at_rest_has_no_event_until_it_moves);
+	RUN_TEST(a_short_rest_ends_nothing);
+	RUN_TEST(only_one_that_is_seen_comes_to_rest);
+	RUN_TEST(a_cut_before_the_rest);
+	RUN_TEST(one_at_rest_that_is_not_seen);
+	RUN_TEST(the_look_that_ends_it_counts);
+	RUN_TEST(one_at_rest_makes_room);
+	RUN_TEST(a_class_does_not_rest);
 	RUN_TEST(a_number_that_is_not_one);
 	RUN_TEST(zones_in_the_order_they_were_entered);
 	RUN_TEST(a_zone_to_the_edge_has_the_edge_in_it);

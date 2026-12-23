@@ -202,7 +202,8 @@ static void close_piece(rmd_detect_t *d, int i)
 	rmd_detect_event_t *ev = &d->piece[i].ev;
 	ev->length_us = d->piece[i].last_us - ev->start_us;
 	d->piece[i].open = false;
-	push(d, ev);
+	if (!d->piece[i].resting)
+		push(d, ev);
 }
 
 void rmd_detect_end(rmd_detect_t *d)
@@ -214,6 +215,7 @@ void rmd_detect_end(rmd_detect_t *d)
 static void open_piece(rmd_detect_t *d, int i, uint32_t id, const char *label, int64_t start_us)
 {
 	d->piece[i].open = true;
+	d->piece[i].resting = false;
 	d->piece[i].last_us = start_us;
 	d->piece[i].ev = (rmd_detect_event_t){.start_us = start_us, .id = id};
 	rss_strlcpy(d->piece[i].ev.label, label, sizeof(d->piece[i].ev.label));
@@ -223,18 +225,21 @@ static void open_piece(rmd_detect_t *d, int i, uint32_t id, const char *label, i
  * at_us, or -1 with no room */
 static int piece_for(rmd_detect_t *d, uint32_t id, const char *label, int64_t at_us)
 {
-	int spare = -1;
+	int spare = -1, rest = -1;
 	for (int i = 0; i < RMD_DETECT_PIECES; i++) {
 		if (!d->piece[i].open) {
 			if (spare < 0)
 				spare = i;
 			continue;
 		}
+		if (d->piece[i].resting &&
+		    (rest < 0 || d->piece[i].last_us < d->piece[rest].last_us))
+			rest = i;
 		rmd_detect_event_t *ev = &d->piece[i].ev;
 		if (ev->id != id || (!id && strcmp(ev->label, label) != 0))
 			continue;
 		/* Cut before the result is added: it belongs to the next piece */
-		if (at_us - ev->start_us >= RMD_DETECT_PIECE_US) {
+		if (!d->piece[i].resting && at_us - ev->start_us >= RMD_DETECT_PIECE_US) {
 			int64_t next = ev->start_us + RMD_DETECT_PIECE_US;
 			char name[RMD_DETECT_LABEL];
 			rss_strlcpy(name, ev->label, sizeof(name));
@@ -244,9 +249,45 @@ static int piece_for(rmd_detect_t *d, uint32_t id, const char *label, int64_t at
 		}
 		return i;
 	}
-	if (spare >= 0)
+	/* one at rest has sent its event: the one unseen the longest makes room */
+	if (spare < 0)
+		spare = rest;
+	if (spare >= 0) {
 		open_piece(d, spare, id, label, at_us);
+		d->piece[spare].still_us = 0;
+	}
 	return spare;
+}
+
+/* An object that rests, a parked car, does nothing more: its event is over,
+ * and the next begins when it moves. True while it is at rest. */
+static bool at_rest(rmd_detect_t *d, int i, bool still, const char *label, int64_t at_us)
+{
+	if (still) {
+		if (!d->piece[i].still_us)
+			d->piece[i].still_us = at_us;
+		return d->piece[i].resting;
+	}
+	d->piece[i].still_us = 0;
+	if (d->piece[i].resting)
+		open_piece(d, i, d->piece[i].ev.id, label, at_us);
+	return false;
+}
+
+/* The end of the events of who was still for long enough, with this result in
+ * them. Their places are kept, to know them by. */
+static void end_at_rest(rmd_detect_t *d, int64_t at_us)
+{
+	for (int i = 0; i < RMD_DETECT_PIECES; i++) {
+		rmd_detect_event_t *ev = &d->piece[i].ev;
+		if (!d->piece[i].open || d->piece[i].resting || d->piece[i].last_us != at_us ||
+		    !d->piece[i].still_us || at_us - d->piece[i].still_us < RMD_DETECT_REST_US)
+			continue;
+		ev->length_us = at_us - ev->start_us;
+		ev->still = true;
+		push(d, ev);
+		d->piece[i].resting = true;
+	}
 }
 
 static void enter_zone(rmd_detect_event_t *ev, int zone)
@@ -277,6 +318,10 @@ static void add_result(rmd_detect_t *d, const cJSON *reply, int64_t at_us)
 			continue;
 		rmd_detect_event_t *ev = &d->piece[i].ev;
 		d->piece[i].last_us = at_us;
+		/* of a class, another object can move */
+		bool still = id && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(box, "still"));
+		if (at_rest(d, i, still, label, at_us))
+			continue;
 		rss_strlcpy(ev->label, label, sizeof(ev->label)); /* an object's can change */
 		/* two boxes with one number are one object */
 		if (id || ++count[i] > ev->most)
@@ -300,6 +345,7 @@ static void add_result(rmd_detect_t *d, const cJSON *reply, int64_t at_us)
 				ev->alert = true;
 		}
 	}
+	end_at_rest(d, at_us);
 }
 
 void rmd_detect_poll(rmd_detect_t *d, int64_t now_us, const char *reply)
@@ -323,7 +369,8 @@ void rmd_detect_poll(rmd_detect_t *d, int64_t now_us, const char *reply)
 	bool fresh = d->seeded && at_us > d->seen_us;
 	int64_t until = fresh ? at_us : now_us;
 	for (int i = 0; i < RMD_DETECT_PIECES; i++) {
-		if (until - d->piece[i].last_us > RMD_DETECT_JOIN_US)
+		int64_t keep = d->piece[i].resting ? RMD_DETECT_KEEP_US : RMD_DETECT_JOIN_US;
+		if (until - d->piece[i].last_us > keep)
 			close_piece(d, i);
 	}
 	/* a result from before the first answer is not this rmd's */
@@ -351,6 +398,8 @@ int rmd_detect_command(const rmd_detect_t *d, const rmd_detect_event_t *ev, char
 	}
 	if (ev->most > 1)
 		cJSON_AddNumberToObject(j, "n", ev->most);
+	if (ev->still)
+		cJSON_AddStringToObject(j, "end", "still");
 	int ok = cJSON_PrintPreallocated(j, buf, size, 0);
 	cJSON_Delete(j);
 	return ok ? (int)strlen(buf) : -1;

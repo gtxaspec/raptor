@@ -89,7 +89,7 @@ timeline, is a line of five fields or more in the same day files:
 |---|---|---|
 | `sound`: the audio held above the threshold | peak level, whole dBFS, `-120` to `0` | none |
 | `motion`: part of the picture moved | peak strength, percent of the detector's zones, `0` to `100` | `step`, `s` |
-| `detect`: an object, or a class of them, was in view | best score, percent, `0` to `100` | `class`, `id`, `zone`, `n` |
+| `detect`: an object, or a class of them, was in view | best score, percent, `0` to `100` | `class`, `id`, `zone`, `n`, `end` |
 | `alert`: the same, for one the user asked to be told of | as `detect` | as `detect` |
 
 - `s`: the strength over time, numbers separated by commas, one for every
@@ -107,6 +107,8 @@ timeline, is a line of five fields or more in the same day files:
   left and came back can have several lines with one number.
 - `zone`: the zones it was in, separated by commas. Left out when in none.
 - `n`: the most of them at once. Left out when 1.
+- `end`: `still` when the event ended because the object came to rest, a
+  parked car: it was still there. Left out otherwise.
 - In a class or a zone, a space, `%`, `,`, `;` and a control character are
   written `%XX`.
 - A long event is written in pieces, so that it shows while it lasts and a
@@ -127,13 +129,24 @@ timeline, is a line of five fields or more in the same day files:
 - An object without a number yet, from a detector that gives them, is not
   noted. The class of one with a number is the one the detector gave it
   last, and its event begins with the look that has the number.
+- An object the detector says is still for 60 seconds without a break is at
+  rest: its event ends there, with `end=still`, and nothing is written for it
+  until it moves. Then a new event begins, with the same `id`: at the look
+  that no longer has it still, which can be a moment after it set off. One at
+  rest that leaves unseen has no other line. rmd forgets who rests when the
+  detector does not answer, or when it was not seen for 40 seconds: if it is
+  there again, it has an event again. Only an object with a number can rest.
 - A piece is an `alert` if its class is one to alert to, or if it, or an
   object of the class, was in a zone to alert to at any moment of the
   piece: with the classes and zones as they were then. A piece is written
   as one of the two, never as both; pieces that a reader joins are an alert
   if one of them is.
-- rmd sees the newest result at each poll. A class, a zone or a better
-  score between two polls can be missed.
+- rmd sees the newest result at each poll. A class, an object, a zone or a
+  better score between two polls can be missed, and an object that is in some
+  of the results only can have two events for one presence. A
+  `poll_interval_ms` below the detector's interval avoids that.
+- rmd follows 32 objects and classes at once. One at rest makes room for a new
+  one; with none at rest, the new one is not noted.
 - An object is in a zone when the middle of its box's lower edge is. `zone`
   has the one entered first, first.
 - With a detector that finds objects there are no `motion` lines.
@@ -204,15 +217,17 @@ daemon; rmd sends motion and objects this way:
   not UTC: rmr turns it into UTC when the command arrives. An event that
   ends more than a second in the future is refused.
 - `class` is required for `detect` and `alert`; `id` is a whole number from
-  1 to 4294967295; `zone` holds 16 names at most. `step` and `s` come
-  together, 60 values at most, none of a step that begins after the end.
+  1 to 4294967295; `zone` holds 16 names at most; `end` is `still` or left
+  out. `step` and `s` come together, 60 values at most, none of a step that
+  begins after the end.
 - The names go in as they are: rmr writes the `%XX`.
 - `ok` means the event is queued: it is on the card a moment later, unless
   the day is full or the card cannot be written, which rmr logs. An `error`
   says why not: a bad event, the catalog or recording off, or a card
   so far behind that 64 events wait.
 - An event is sent when it is over, once; rmd knows that 10 seconds after
-  the last motion, or the last time the object or class was seen. One sent while
+  the last motion, or the last time the object or class was seen, and at once
+  for a cut and for an object that came to rest. One sent while
   recording is off or rmr is down has no line.
 
 ## How lines are written and kept
