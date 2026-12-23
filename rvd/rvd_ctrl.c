@@ -2189,6 +2189,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 				     st->streams[chn].fs_chn, &st->streams[chn].fs_cfg);
 			if (rvd_stream_init(st, chn) == RSS_OK) {
 				rvd_stream_start(st, chn);
+				/* its JPEG was deinited above and still has the old size */
+				if (jpeg >= 0 && rvd_stream_init(st, jpeg) == RSS_OK)
+					rvd_stream_start(st, jpeg);
 				if (has_ivs)
 					ivs_thread_start(st);
 			} else if (has_ivs) {
