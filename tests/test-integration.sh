@@ -1407,12 +1407,156 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
         fail "recording carries ST 0604 SEI" "none found"
     # One flipped byte inside the first fragment must break the chain
     cp "$REC_FILE" "$LOG_DIR/tampered.mp4"
-    printf '\xff' | dd of="$LOG_DIR/tampered.mp4" bs=1 seek=2000 conv=notrunc 2>/dev/null
+    # found by name: the moov and the sidx ahead of it vary in size
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[b.find(b"moof") + 96] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered.mp4"
     if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered.mp4" \
         > "$LOG_DIR/rverify-tamper.log" 2>&1; then
         fail "tampered recording rejected" "rverify passed a tampered file"
     else
         pass "tampered recording rejected"
+    fi
+    # The sidx's unused reserved slots are signed as written
+    cp "$REC_FILE" "$LOG_DIR/tampered-index.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-index.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-index.mp4" \
+        > "$LOG_DIR/rverify-tamper-index.log" 2>&1; then
+        fail "tampered index reservation rejected" "rverify passed a tampered file"
+    else
+        pass "tampered index reservation rejected"
+    fi
+    # Raising the sidx reference_count must not hide that edit: the count
+    # inside the sidx is patched after the signature.
+    cp "$REC_FILE" "$LOG_DIR/tampered-count.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + 38] = 0xff; b[i + 39] = 0xff; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-count.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-count.mp4" \
+        > "$LOG_DIR/rverify-tamper-count.log" 2>&1; then
+        fail "raised sidx count still rejected" "rverify passed a tampered file"
+    else
+        pass "raised sidx count still rejected"
+    fi
+    # A count appended after mfra must not hide a reserved-slot edit.
+    # A clean suffix is rejected. Clearing the final flag, which is not
+    # signed, does not let that suffix through. The edit has to fail as a
+    # span hash mismatch.
+    python3 - "$REC_FILE" "$LOG_DIR" <<'PY'
+import sys
+rec, log = sys.argv[1], sys.argv[2]
+base = bytearray(open(rec, "rb").read())
+extra = bytearray(16)
+extra[3] = 16
+extra[4:8] = b"free"
+extra[8:12] = b"RMR1"
+extra[12] = 0xff
+extra[13] = 0xff
+open(log + "/tailcount-clean.mp4", "wb").write(bytes(base + extra))
+cleared = bytearray(base)
+uuid = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
+              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
+pos = 0
+last = -1
+while pos + 8 <= len(cleared):
+    size = int.from_bytes(cleared[pos:pos + 4], "big")
+    if size < 8 or pos + size > len(cleared):
+        break
+    if (cleared[pos + 4:pos + 8] == b"uuid" and size == 164 and
+            cleared[pos + 8:pos + 24] == uuid):
+        last = pos
+    pos += size
+if last < 0:
+    sys.exit("no signature box")
+cleared[last + 25] &= ~1
+open(log + "/tailcount-cleared.mp4", "wb").write(bytes(cleared + extra))
+i = base.find(b"sidx") - 4
+base[i + int.from_bytes(base[i:i + 4], "big") - 1] ^= 0xA5
+open(log + "/tailcount-dirty.mp4", "wb").write(base + extra)
+PY
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-clean.mp4" \
+        > "$LOG_DIR/rverify-tailcount-clean.log" 2>&1; then
+        fail "trailing count is unsigned" "rverify accepted bytes after mfra"
+    elif grep -q 'span hash mismatch' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        fail "trailing count is unsigned" "a clean suffix broke a span hash"
+    elif grep -q 'unsigned bytes after final box' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        pass "trailing count is unsigned"
+    else
+        fail "trailing count is unsigned" "see rverify-tailcount-clean.log"
+    fi
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-cleared.mp4" \
+        > "$LOG_DIR/rverify-tailcount-cleared.log" 2>&1; then
+        fail "cleared final flag still rejects a suffix" "rverify accepted bytes after mfra"
+    elif grep -q 'unsigned bytes after final box' "$LOG_DIR/rverify-tailcount-cleared.log"; then
+        pass "cleared final flag still rejects a suffix"
+    else
+        fail "cleared final flag still rejects a suffix" "see rverify-tailcount-cleared.log"
+    fi
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-dirty.mp4" \
+        > "$LOG_DIR/rverify-tailcount-dirty.log" 2>&1; then
+        fail "trailing count does not hide a reserved slot" "rverify passed a tampered file"
+    elif grep -q 'span hash mismatch' "$LOG_DIR/rverify-tailcount-dirty.log"; then
+        pass "trailing count does not hide a reserved slot"
+    else
+        fail "trailing count does not hide a reserved slot" "not a span hash mismatch"
+    fi
+    # A closed segment with a signed count below its final one: cut right
+    # after that count's signature it verifies, the slots past the count
+    # (patched at close) reported unsigned; with only its mfra removed it is
+    # incomplete, not tampered. Both need such a count, which depends on
+    # where a sync fell: skipped when no segment of the run has one.
+    CNT_FILE=$(python3 - "$LOG_DIR/rec" "$LOG_DIR/cut-count.mp4" "$LOG_DIR/nomfra.mp4" <<'CNTCUT_EOF'
+import os, sys
+UUID = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
+              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
+def boxes(d):
+    pos = 0
+    while pos + 8 <= len(d):
+        size = int.from_bytes(d[pos:pos + 4], "big")
+        if size < 8 or pos + size > len(d):
+            return
+        yield pos, size, d[pos + 4:pos + 8]
+        pos += size
+files = []
+for root, _, names in os.walk(sys.argv[1]):
+    if "timelapse" not in root:
+        files += [os.path.join(root, n) for n in names if n.endswith(".mp4")]
+for f in sorted(files):
+    d = open(f, "rb").read()
+    bl = list(boxes(d))
+    sidx = [p for p, s, t in bl if t == b"sidx"]
+    mfra = [p for p, s, t in bl if t == b"mfra"]
+    if not sidx or not mfra:
+        continue
+    refs = int.from_bytes(d[sidx[0] + 38:sidx[0] + 40], "big")
+    for k, (p, s, t) in enumerate(bl):
+        if t == b"free" and d[p + 8:p + 12] == b"RMR1":
+            n = int.from_bytes(d[p + 12:p + 14], "big")
+            nxt = bl[k + 1] if k + 1 < len(bl) else None
+            if (n < refs and nxt and nxt[2] == b"uuid" and nxt[1] == 164 and
+                    d[nxt[0] + 8:nxt[0] + 24] == UUID):
+                open(sys.argv[2], "wb").write(d[:nxt[0] + nxt[1]])
+                open(sys.argv[3], "wb").write(d[:mfra[-1]])
+                print(f)
+                sys.exit(0)
+CNTCUT_EOF
+    )
+    if [ -n "$CNT_FILE" ]; then
+        CNT=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/cut-count.mp4" 2>&1 || true)
+        if echo "$CNT" | grep -q 'sidx slots past the [0-9]* signed references are not signed' &&
+            echo "$CNT" | grep -q 'RESULT: VERIFIED'; then
+            pass "cut after a signed count: slots past it unsigned, verified"
+        else
+            fail "cut after a signed count: slots past it unsigned, verified" "$(echo "$CNT" | tail -1)"
+        fi
+        NOMFRA=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/nomfra.mp4" 2>&1 || true)
+        if echo "$NOMFRA" | grep -q 'RESULT: INCOMPLETE'; then
+            pass "closed recording without its mfra is incomplete"
+        else
+            fail "closed recording without its mfra is incomplete" "$(echo "$NOMFRA" | tail -1)"
+        fi
+    else
+        skip "cut after a signed count: slots past it unsigned, verified" "no segment with a count below its final one"
+        skip "closed recording without its mfra is incomplete" "no segment with a count below its final one"
     fi
 else
     skip "signed recording verification" "no recording or rverify missing"
@@ -1483,6 +1627,37 @@ GPSMOD_EOF
         else
             fail "cut recording is truncated, not tampered" "$(echo "$CUT" | tail -1)"
         fi
+        # Cut from a closed file, the sidx slots past the last count that
+        # survived were filled after it: reported unsigned, not tampered
+        # (the references inside a count are not signed either).
+        # Whether the file names references past the last count left: the
+        # sidx count (patched at close) against the last RMR1 count.
+        PAST=$(python3 - "$LOG_DIR/gps-cut.mp4" <<'CUTCOUNT_EOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+i = d.find(b"sidx") - 4
+refs = int.from_bytes(d[i + 38:i + 40], "big")
+last, pos = -1, 0
+while pos + 8 <= len(d):
+    size = int.from_bytes(d[pos:pos + 4], "big")
+    if size < 8 or pos + size > len(d):
+        break
+    if d[pos + 4:pos + 8] == b"free" and d[pos + 8:pos + 12] == b"RMR1":
+        last = int.from_bytes(d[pos + 12:pos + 14], "big")
+    pos += size
+print("none" if last < 0 else ("yes" if refs > last else "no"))
+CUTCOUNT_EOF
+        )
+        case "$PAST" in
+        yes)
+            if echo "$CUT" | grep -q 'sidx slots past the [0-9]* signed references are not signed'; then
+                pass "cut recording: sidx slots past the signed count reported unsigned"
+            else
+                fail "cut recording: sidx slots past the signed count reported unsigned" "no note"
+            fi
+            ;;
+        *) skip "cut recording: sidx slots past the signed count reported unsigned" "no reference past a count before the cut ($PAST)" ;;
+        esac
     else
         fail "GPS edit legs" "could not build the modified copies"
     fi
