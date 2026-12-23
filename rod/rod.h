@@ -100,6 +100,7 @@ typedef struct {
 
 	rod_update_mode_t update_mode;
 	bool sub_streams_only;
+	bool on_show; /* an overlay hidden by the config: no buffer until it is shown */
 
 	/* Receipt element state */
 	struct {

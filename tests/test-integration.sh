@@ -426,6 +426,110 @@ else
     pass "nn ring, no IVS stage: rvd stops cleanly"
 fi
 
+# ── The detection overlay ──
+# Hidden, it has no buffer (it is a whole frame, twice); shown, it draws the
+# boxes of the daemon that detects, here a stand-in rai with one box; and the
+# boxes go when it is hidden or that daemon is gone.
+echo "=== Detection overlay ==="
+# rod's privacy element needs a font to start
+overlay_font=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
+[ -f "$overlay_font" ] || overlay_font=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | head -1)
+if [ -z "$overlay_font" ]; then
+    skip "overlay: no font on this machine"
+else
+{
+    sed -e '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' \
+        -e "/^\[osd\]/a font = $overlay_font" "$LOG_DIR/nn-ring.conf"
+    printf '\n[osd.detect]\ntype = overlay\nposition = 0,0\nsub_only = true\nvisible = false\n'
+} > "$LOG_DIR/overlay.conf"
+cat > "$LOG_DIR/fake-rai.py" <<'RAI_EOF'
+import json, os, socket, sys
+if os.path.exists(sys.argv[1]):
+    os.unlink(sys.argv[1])
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(5)
+box = {"x0": 100, "y0": 100, "x1": 200, "y1": 200, "confidence": 0.9, "class": 0}
+r = json.dumps({"status": "ok", "active": True, "motion": True, "count": 1,
+                "width": 640, "height": 360, "detections": [box]}).encode()
+while True:
+    c, _ = s.accept()
+    c.recv(4096)
+    c.sendall(len(r).to_bytes(2, "big") + r)
+    c.close()
+RAI_EOF
+overlay_shm=/dev/shm/rss_osd_osd_1_detect
+# whether the buffer rvd reads carries a box, which is opaque green: a page of
+# header (buffer size at 12, active buffer at 16), then the two buffers
+cat > "$LOG_DIR/overlay-drawn.py" <<'DRAWN_EOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+size, active = struct.unpack_from("II", d, 12)
+at = 4096 + (active & 1) * size
+sys.exit(b"\x00\xff\x00\xff" * 8 not in d[at:at + size])
+DRAWN_EOF
+overlay_drawn() {
+    [ -e "$overlay_shm" ] && python3 -I "$LOG_DIR/overlay-drawn.py" "$overlay_shm"
+}
+# overlay_wait <drawn|blank>: up to 5 s for it
+overlay_wait() {
+    for _ in $(seq 1 25); do
+        if overlay_drawn; then now=drawn; else now=blank; fi
+        [ "$now" = "$1" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+python3 -I "$LOG_DIR/fake-rai.py" /run/rss/rai.sock &
+fake_pid=$!
+"$OUT/rod" -c "$LOG_DIR/overlay.conf" -f -d > "$LOG_DIR/rod-overlay.log" 2>&1 &
+rod_pid=$!
+for i in $(seq 1 30); do [ -S /run/rss/rod.sock ] && break; sleep 0.1; done
+if [ ! -e "$overlay_shm" ] && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "overlay: hidden, it has no buffer"
+else
+    fail "overlay: hidden, it has no buffer" "$(tail -3 "$LOG_DIR/rod-overlay.log")"
+fi
+"$OUT/raptorctl" rod show-element detect > /dev/null 2>&1 || true
+if overlay_wait drawn; then pass "overlay: shown, it draws rai's box"
+else fail "overlay: shown, it draws rai's box" "$(tail -3 "$LOG_DIR/rod-overlay.log")"; fi
+"$OUT/raptorctl" rod hide-element detect > /dev/null 2>&1 || true
+sleep 1
+if overlay_wait blank; then pass "overlay: hidden again, it is blank"
+else fail "overlay: hidden again, it is blank" "a box is left"; fi
+"$OUT/raptorctl" rod show-element detect > /dev/null 2>&1 || true
+overlay_wait drawn || true
+kill "$fake_pid" 2>/dev/null || true
+wait "$fake_pid" 2>/dev/null || true
+if [ "$now" = drawn ] && overlay_wait blank; then pass "overlay: rai gone, its boxes go too"
+else fail "overlay: rai gone, its boxes go too" "a box is left"; fi
+# killed with its boxes on, rod leaves the buffer, and rvd keeps the region with it
+python3 -I "$LOG_DIR/fake-rai.py" /run/rss/rai.sock &
+fake_pid=$!
+overlay_wait drawn || true
+kill -9 "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+rm -f /run/rss/rod.sock
+"$OUT/rod" -c "$LOG_DIR/overlay.conf" -f -d >> "$LOG_DIR/rod-overlay.log" 2>&1 &
+rod_pid=$!
+for i in $(seq 1 30); do [ -S /run/rss/rod.sock ] && break; sleep 0.1; done
+if [ "$now" = drawn ] && [ ! -e "$overlay_shm" ] && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "overlay: hidden after rod was killed, its old buffer is gone"
+else
+    fail "overlay: hidden after rod was killed, its old buffer is gone" "$(ls -l "$overlay_shm" 2>&1)"
+fi
+kill "$fake_pid" 2>/dev/null || true
+wait "$fake_pid" 2>/dev/null || true
+rm -f /run/rss/rai.sock
+kill "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+if grep -q "AddressSanitizer\|runtime error" "$LOG_DIR/rod-overlay.log"; then
+    fail "overlay: rod stops cleanly" "see $LOG_DIR/rod-overlay.log"
+else
+    pass "overlay: rod stops cleanly"
+fi
+fi
+
 # ── Snapshots on a second sensor ──
 # A sensor's snapshot rings are jpeg0/jpeg1 behind its prefix (s1_jpeg0,
 # s1_jpeg1: 27-multi-sensor.md, and the names rhd opens). Shaped like a T23
