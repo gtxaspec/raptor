@@ -638,7 +638,7 @@ TEST too_many_events_never_fail_a_day(void)
 	char l[512];
 	append("index/2026-12-13.idx", line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
 	rmr_catalog_t *c = open_cat();
-	rmr_cat_event_t ev = {RMR_CAT_EV_SOUND, "main", T0, SEC, -20};
+	rmr_cat_event_t ev = {RMR_CAT_EV_DETECT, "main", T0, SEC, 20};
 	for (int i = 0; i < 20000; i++) {
 		ev.start_us = T0 + i;
 		ASSERT_EQ(0, rmr_catalog_write_event(c, &ev));
@@ -708,6 +708,43 @@ TEST events_past_their_size_are_dropped(void)
 	s = run_job(c, RMR_CAT_JOB_REBUILD);
 	ASSERT_EQ(0, s.last.removed);
 	ASSERT_EQ(1 + fit, big_lines("index/2026-12-13.idx", NULL));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* Past twice the limit the events are cut while the day is still being
+ * read: what comes after the cut goes, though it would fit in the room
+ * left, and a file's line there stays */
+TEST a_day_cut_while_it_is_read_keeps_the_first(void)
+{
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	char l[1024], x[941], path[600];
+	memset(x, 'x', sizeof(x) - 1);
+	x[sizeof(x) - 1] = '\0';
+	sh("mkdir -p '%s/index'", root);
+	snprintf(path, sizeof(path), "%s/index/2026-12-13.idx", root);
+	FILE *f = fopen(path, "a");
+	ASSERT(f != NULL);
+	const int limit = 2 * 1024 * 1024;
+	int len = 0, n = 0;
+	for (; n * len < 2 * limit; n++) /* the last of them brings the cut */
+		len = fprintf(f, "%lld 1 detect sub 87 class=%s\n", (long long)T0 + 1000 + n, x);
+	int one = fprintf(f, "%lld 1 detect sub 87\n", (long long)T0 + 9000);
+	fputs(line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"), f);
+	fclose(f);
+	int fit = limit / len;
+	ASSERT(limit - fit * len > one); /* room for the short one */
+
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(n + 1 - fit, s.last.removed);
+	ASSERT_EQ(1 + fit, big_lines("index/2026-12-13.idx", NULL));
+	ASSERT_EQ(1, big_lines("index/2026-12-13.idx", a));
+	ASSERT_EQ(0, big_lines("index/2026-12-13.idx", "87"));
 	rmr_catalog_close(c);
 	root_free();
 	PASS();
@@ -2039,6 +2076,7 @@ SUITE(reindex_suite)
 	RUN_TEST(events_of_a_later_rmr_are_kept);
 	RUN_TEST(too_many_events_never_fail_a_day);
 	RUN_TEST(events_past_their_size_are_dropped);
+	RUN_TEST(a_day_cut_while_it_is_read_keeps_the_first);
 	RUN_TEST(duplicate_events_take_no_room);
 	RUN_TEST(unplayable_files_are_skipped_and_remembered);
 	RUN_TEST(open_files_are_left_alone);

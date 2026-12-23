@@ -461,6 +461,19 @@ done
 "$OUT/raptorctl" rmr timelapse-disable > /dev/null 2>&1
 [ "${TLF:-0}" -ge 2 ] && pass "a timelapse file of $TLF frames, closed" || fail "timelapse frames: $TLF"
 
+echo "--- events ---"
+# FIELDS SECONDS_AGO: rmr's answer to an event that began then
+send_event() {
+	"$OUT/raptorctl" -j "{\"daemon\":\"rmr\",\"cmd\":\"event\",$1,\"start_us\":$(python3 -c "
+import time
+print(time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000 - $2 * 1000000)")}" 2>&1 | tr -d ' \n'
+}
+E1=$(send_event '"event":"motion","stream":"sub","length_us":3000000,"value":50,"step":2000,"s":[50,13]' 4)
+E2=$(send_event '"event":"alert","stream":"sub","length_us":2000000,"value":91,"class":"person","zone":["gate 1"]' 4)
+[ "$E1$E2" = '{"status":"ok"}{"status":"ok"}' ] && pass "rmr takes a motion and an alert" || fail "events: $E1 $E2"
+E3=$(send_event '"event":"motion","stream":"sub","length_us":60000000,"value":50' 4)
+case "$E3" in *'"status":"error"'*) pass "an event that ends in the future is refused" ;; *) fail "a future event: $E3" ;; esac
+
 echo "--- catalog rebuild ---"
 # Every line rmr wrote agrees with what its file says: a rebuild fixes none
 "$OUT/raptorctl" rmr catalog-rebuild > /dev/null 2>&1
@@ -480,6 +493,8 @@ case "$CR" in
 	*) fail "catalog-rebuild: ${CR:-no result} $("$OUT/raptorctl" rmr catalog-status 2> /dev/null)" ;;
 esac
 
+EV_NOW=$(date +%s)
+E4=$(send_event '"event":"detect","stream":"sub","length_us":0,"value":77,"class":"dog"' 0)
 kill "$RMR_PID"
 wait "$RMR_PID" 2> /dev/null
 RC=$?
@@ -544,6 +559,14 @@ for want in segment clip timelapse clip-content; do
 	echo "$CAT" | grep -qE "kinds=([a-z-]+,)*$want(,|$| )" && pass "catalog: $want lines" ||
 		fail "catalog: no $want line ($CAT)"
 done
+# The rebuild kept the first two, and the stop wrote the one still queued
+EV=$(cat "$WORK"/rec/index/*.idx | grep -E '^[0-9]+ [0-9]+ [a-z]')
+[ "$(echo "$EV" | cut -d' ' -f2-)" = "3000000 motion sub 50 step=2000 s=50,13
+2000000 alert sub 91 class=person zone=gate%201
+0 detect sub 77 class=dog" ] && pass "catalog: the events, once each" || fail "events: $E4 $EV"
+EV_AT=$(echo "$EV" | tail -1 | cut -c1-10)
+[ $((EV_AT - EV_NOW)) -ge 0 ] 2> /dev/null && [ $((EV_AT - EV_NOW)) -le 2 ] &&
+	pass "an event's start is in UTC" || fail "event start $EV_AT, sent at $EV_NOW"
 echo "$CAT" | grep -q "tags=-,R " && pass "catalog: lines of both tracks" || fail "catalog tags: $CAT"
 echo "$CAT" | grep -qE "locked=[1-9]" && pass "catalog: the locked files' locked/ lines" ||
 	fail "catalog: no locked/ line ($CAT)"
@@ -791,6 +814,9 @@ if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthrea
 	else
 		fail "still stalled 30 s after the card came back: $(status)"
 	fi
+	"$OUT/raptorctl" rmr disable > /dev/null 2>&1
+	E5=$(send_event '"event":"motion","stream":"sub","length_us":0,"value":50' 0)
+	case "$E5" in *'"recordingisoff"'*) pass "no event is taken with recording off" ;; *) fail "an event with recording off: $E5" ;; esac
 	kill "$RMR_PID"
 	wait "$RMR_PID" 2> /dev/null
 

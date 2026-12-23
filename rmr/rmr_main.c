@@ -28,6 +28,7 @@
 
 #include "rmr.h"
 #include "rmr_catalog.h"
+#include "rmr_event.h"
 
 #define RING_RETRY_US	  200000
 #define RING_IDLE_US	  2000000
@@ -999,6 +1000,31 @@ static int catalog_job_reply(rmr_state_t *st, rmr_cat_job_t job, char *resp_buf,
 
 /* ── Control socket handler ── */
 
+/* An event another daemon saw, for the timeline: rmr alone writes a day
+ * file. Its ring need not be a recorded one: an event is its sensor's. */
+static int event_reply(rmr_state_t *st, const char *cmd_json, char *resp_buf, int resp_buf_size)
+{
+	if (!st->catalog)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "catalog is off");
+	if (!atomic_load(&st->armed))
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "recording is off");
+	struct timespec rt;
+	clock_gettime(CLOCK_REALTIME, &rt);
+	rmr_event_t e;
+	const char *why = rmr_event_parse(cmd_json, rss_timestamp_us(),
+					  (int64_t)rt.tv_sec * 1000000 + rt.tv_nsec / 1000, &e);
+	if (why)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, why);
+	e.ev.utc_off_s = rmr_tz_offset(e.ev.start_us);
+	int r = rmr_catalog_queue_event(st->catalog, &e.ev);
+	if (r != 0)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+					   r == -EINVAL	   ? "bad event"
+					   : r == -ENOBUFS ? "the card is behind"
+							   : "no memory");
+	return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+}
+
 static cJSON *tracks_json(const rmr_state_t *st, const bool *stalled)
 {
 	cJSON *arr = cJSON_CreateArray();
@@ -1135,6 +1161,9 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "after_sec", after);
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
+
+	if (strcmp(cmd, "event") == 0)
+		return event_reply(st, cmd_json, resp_buf, resp_buf_size);
 
 	if (strcmp(cmd, "catalog-status") == 0)
 		return catalog_status_reply(st, resp_buf, resp_buf_size);

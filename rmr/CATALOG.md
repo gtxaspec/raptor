@@ -70,20 +70,47 @@ timeline, is a line of five fields or more in the same day files:
 - `start_us`, `length_us`: as in a file's line. `length_us` is how long
   the event lasted.
 - `event`: a lower-case letter, then lower-case letters, digits, `_` or
-  `-`, 15 bytes at most. rmr knows one: `sound`, the audio held above the
-  threshold.
+  `-`, 15 bytes at most. rmr writes those in the table below.
 - `stream`: the track's ring name, under 64 bytes.
-- `value`: an integer of 32 bits. For `sound`, the peak level in whole
-  dBFS, `-120` to `0`.
-- `key=value`: what else an event says, none for `sound`. A key has the
-  form of an event's name, at any length. A value is not empty.
+- `value`: an integer of 32 bits, in the event's range.
+- `key=value`: what else an event says. A key has the form of an event's
+  name, at any length. A value is not empty.
 - No field holds a space or a control character, and the line is under
   1024 bytes, its newline included.
 - The day file is the local day of `start_us`, the day rmr's day folders
   use, at the zone offset its writer takes as rmr names its files.
 - An event line is appended as a file's line is (see "How lines are
-  written and kept"), on its writer's thread before it returns: a writer
-  of events calls it on a thread of its own, never on the frame path.
+  written and kept"), on a thread of rmr's own, never on the frame path.
+- Only rmr writes to a day file. Another program sends rmr the event (see
+  "The event command"): a line it appended itself while a job works on that
+  day would be lost.
+
+| Event | `value` | Keys |
+|---|---|---|
+| `sound`: the audio held above the threshold | peak level, whole dBFS, `-120` to `0` | none |
+| `motion`: part of the picture moved | peak strength, percent of the detector's zones, `0` to `100` | `step`, `s` |
+| `detect`: an object of a class was in view | best score, percent, `0` to `100` | `class`, `zone`, `n` |
+| `alert`: the same, for one the user asked to be told of | as `detect` | as `detect` |
+
+- `s`: the strength over time, numbers separated by commas, one for every
+  `step` milliseconds from the start: the highest seen in each. rmd looks
+  every `poll_interval_ms`, so a peak between two looks can be missed, in
+  `value` too.
+- `class`: the object's class, as `person`.
+- `zone`: the zones it was in, separated by commas. Left out when in none.
+- `n`: the most of them at once. Left out when 1.
+- In a class or a zone, a space, `%`, `,`, `;` and a control character are
+  written `%XX`.
+- A long event is written in pieces, so that it shows while it lasts and a
+  power cut loses only what was not on the card yet: the next piece starts
+  where the one before ended, on the same stream and with the same class.
+  Each start is turned into UTC on its own, so two pieces can be a little
+  apart or overlap: a reader that wants the whole joins those less than a
+  second apart. A step of the clock between them can part them.
+- rmd cuts `motion` every 60 seconds, and takes motion again within 10
+  seconds as the same event, with `0` in `s` for the still part. A step
+  rmd did not look in is `0` too, with a `poll_interval_ms` over `step`.
+  A look that rvd did not answer ends the event: what follows is a new one.
 
 The third field tells an event from a file: a file's line has its size
 there, a number. The count of fields does not, as an event with two extras
@@ -103,13 +130,16 @@ its events at the next rebuild, or at the next index that rewrites the
 day (an index rewrites a day with a file that has no line, and removes a
 day file that names no file left).
 
-A day keeps at most 20000 events, and 2 MB of them. rmr counts the events
-it writes to each day file since it started, whichever days the others
-went to, and writes no more than 20000 to one (it logs that once): it does
-not count what the file already held, so after a restart a day can pass
-20000. A job that finds more than either limit, duplicates aside, keeps
-the first and drops the rest, counted in `removed`. Events never make a
-day fail: its files are indexed whatever its events.
+A day keeps at most 20000 events, and 2 MB of them. rmr counts what it
+writes to each day file since it started, whichever days the others went
+to, and writes no more than that to one (it logs that once): it does not
+count what the file already held, so after a restart a day can pass
+either limit. Of `sound` and `motion` it writes no more than 15000, and
+1.5 MB, so that a noisy day leaves room for what was detected. A job
+that finds more than either limit, duplicates aside, keeps the first and
+drops the rest, counted in `removed`; an event there twice counts at its
+later line. Events never make a day fail: its files are indexed whatever
+its events.
 
 A reader of events:
 
@@ -132,6 +162,32 @@ rule 1, and a line torn inside `value` (`-1` of `-18`) passes its checks.
 A script that must not take one checks the last byte first:
 `[ -z "$(tail -c 1 FILE)" ]` is true when the last line is whole. It does
 not check the extras either.
+
+### The event command
+
+rmr's control socket (`/var/run/rss/rmr.sock`) takes an event from another
+daemon; rmd sends its motion this way:
+
+    {"cmd":"event","event":"motion","stream":"sub","start_us":5120000000,
+     "length_us":4000000,"value":31,"step":2000,"s":[31,13]}
+    {"cmd":"event","event":"alert","stream":"sub","start_us":5120000000,
+     "length_us":9500000,"value":91,"class":"person",
+     "zone":["gate 1","drive"],"n":2}
+
+- `start_us` is on the monotonic clock (`CLOCK_MONOTONIC`, microseconds),
+  not UTC: rmr turns it into UTC when the command arrives. An event that
+  ends more than a second in the future is refused.
+- `class` is required for `detect` and `alert`; `zone` holds 16 names at
+  most. `step` and `s` come together, 60 values at most, none of a step
+  that begins after the end.
+- The names go in as they are: rmr writes the `%XX`.
+- `ok` means the event is queued: it is on the card a moment later, unless
+  the day is full or the card cannot be written, which rmr logs. An `error`
+  says why not: a bad event, the catalog or recording off, or a card
+  so far behind that 64 events wait.
+- An event is sent when it is over, once; rmd knows that of motion 10
+  seconds after the last of it. One sent while recording is off or rmr is
+  down has no line.
 
 ## How lines are written and kept
 
@@ -271,9 +327,10 @@ were; `stopped`: rmr stopped), `days` (day files written or removed),
 `added` (lines for files that had none), `fixed` (lines replaced by what the
 file says), `removed` (lines dropped: no file, torn, malformed, duplicate,
 or an event past the day's limits), `skipped` (unplayable files, no line)
-and `errors` (files or folders that could not be read or written). A day file can be rewritten with all of
-`added`, `fixed` and `removed` at 0: its lines were only put in start
-order, which a rebuild does as it writes a day.
+and `errors` (files or folders that could not be read or written). A day
+file can be rewritten with all of `added`, `fixed` and `removed` at 0:
+its lines were only put in start order, which a rebuild does as it
+writes a day.
 
 ## Jobs
 

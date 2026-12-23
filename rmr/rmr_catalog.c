@@ -31,8 +31,9 @@
  *
  * Threads: the close lines come from the io sync thread, deletes from the
  * storage cleanup thread, holds, locks and status from the main thread,
- * and the jobs run on their own. c->lock guards memory only and is never
- * held over card I/O; c->append orders the appends and a job's rename.
+ * the events from a thread of theirs, and the jobs run on their own.
+ * c->lock guards memory only and is never held over card I/O; c->append
+ * orders the appends and a job's rename.
  */
 
 #include "rmr_catalog_int.h"
@@ -53,7 +54,10 @@
 #include <unistd.h>
 
 static const char *const kind_names[] = {"segment", "clip", "timelapse"};
-static const char *const ev_names[] = {"sound"};
+
+#define EV_KINDS (sizeof(ev_names) / sizeof(ev_names[0]))
+
+static const char *const ev_names[] = {"sound", "motion", "detect", "alert"};
 
 /* c->append held */
 static void fail_log(rmr_catalog_t *c, const char *what, int err)
@@ -341,6 +345,14 @@ static bool word_ok(const char *s, size_t n)
 		    s[i] != '-')
 			return false;
 	return true;
+}
+
+int rmr_cat_event_kind(const char *name)
+{
+	for (size_t i = 0; name && i < EV_KINDS; i++)
+		if (!strcmp(name, ev_names[i]))
+			return (int)i;
+	return -1;
 }
 
 /* Any well-formed event, one this rmr does not write included: no
@@ -789,6 +801,9 @@ rmr_catalog_t *rmr_catalog_open(const char *root)
 	snprintf(c->dir, sizeof(c->dir), "%s/index", c->root);
 	pthread_mutex_init(&c->lock, NULL);
 	pthread_mutex_init(&c->append, NULL);
+	pthread_mutex_init(&c->ev_lock, NULL);
+	pthread_cond_init(&c->ev_wake, NULL);
+	c->ev_tail = &c->ev_head;
 	/* monotonic: NTP steps the wall clock back at boot, which would
 	 * hold a timed wait back by as much */
 	pthread_condattr_t ca;
@@ -812,10 +827,13 @@ int64_t cat_file_clock_ns(void)
 	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+static void ev_thread_stop(rmr_catalog_t *c);
+
 void rmr_catalog_close(rmr_catalog_t *c)
 {
 	if (!c)
 		return;
+	ev_thread_stop(c);
 	rmr_catalog_job_stop(c);
 	while (c->holds)
 		hold_del(c, c->holds);
@@ -833,6 +851,8 @@ void rmr_catalog_close(rmr_catalog_t *c)
 	cat_ev_clear_locked(c);
 	pthread_cond_destroy(&c->idle);
 	pthread_cond_destroy(&c->wake);
+	pthread_cond_destroy(&c->ev_wake);
+	pthread_mutex_destroy(&c->ev_lock);
 	pthread_mutex_destroy(&c->append);
 	pthread_mutex_destroy(&c->lock);
 	free(c);
@@ -866,67 +886,192 @@ int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row)
 
 static void utc_day(int64_t us, char out[16]);
 
-int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev)
+static bool ev_is_noise(rmr_cat_ev_kind_t k)
+{
+	return k == RMR_CAT_EV_SOUND || k == RMR_CAT_EV_MOTION;
+}
+
+/* The event's line and the day it goes to; false for a bad event */
+static bool ev_format(const rmr_cat_event_t *ev, cat_ev_line_t *out)
 {
 	/* the stream as a reader takes it: under 64 bytes, no space */
-	if (!c || !ev || (unsigned)ev->kind >= sizeof(ev_names) / sizeof(ev_names[0]) ||
-	    !token_ok(ev->stream) || strlen(ev->stream) >= 64 || ev->start_us < 0 ||
-	    ev->length_us < 0 || ev->value < -120 || ev->value > 0 || ev->utc_off_s < -86400 ||
-	    ev->utc_off_s > 86400 || ev->start_us > INT64_MAX - 86400 * 1000000LL)
-		return -1;
+	if (!ev || (unsigned)ev->kind >= EV_KINDS || !token_ok(ev->stream) ||
+	    strlen(ev->stream) >= 64 || ev->start_us < 0 || ev->length_us < 0 ||
+	    ev->utc_off_s < -86400 || ev->utc_off_s > 86400 ||
+	    ev->start_us > INT64_MAX - 86400 * 1000000LL)
+		return false;
+	/* checked here and not by a job, which keeps what a later rmr wrote */
+	bool sound = ev->kind == RMR_CAT_EV_SOUND;
+	if (ev->value < (sound ? -120 : 0) || ev->value > (sound ? 0 : 100))
+		return false;
 	/* the local day, as rmr names its day folders, at the offset the
 	 * caller took as rmr names its files */
-	char key[CAT_KEY], line[CAT_LINE];
-	utc_day(ev->start_us + (int64_t)ev->utc_off_s * 1000000, key);
-	int l = snprintf(line, sizeof(line), "%lld %lld %s %s %d\n", (long long)ev->start_us,
-			 (long long)ev->length_us, ev_names[ev->kind], ev->stream, ev->value);
-	if (l <= 0 || (size_t)l >= sizeof(line))
-		return -1;
-	line[l - 1] = '\0';
-	if (!cat_is_event_line(line)) /* what a job would drop */
-		return -1;
-	line[l - 1] = '\n';
-	pthread_mutex_lock(&c->append);
-	/* A day keeps CAT_DAY_EVENTS events: past that, rmr writes no more
-	 * to it in this run, and says so once. Counted per day, whichever
-	 * day the one before went to. */
-	struct cat_ev_day *d = NULL;
-	for (int i = 0; i < c->nev_days && !d; i++)
+	utc_day(ev->start_us + (int64_t)ev->utc_off_s * 1000000, out->key);
+	const char *extras = ev->extras ? ev->extras : "";
+	int l = snprintf(out->line, sizeof(out->line), "%lld %lld %s %s %d%s%s",
+			 (long long)ev->start_us, (long long)ev->length_us, ev_names[ev->kind],
+			 ev->stream, ev->value, *extras ? " " : "", extras);
+	if (l <= 0 || (size_t)l + 1 >= sizeof(out->line))
+		return false;
+	if (!cat_is_event_line(out->line)) /* what a job would drop */
+		return false;
+	out->line[l] = '\n';
+	out->line[l + 1] = '\0';
+	out->len = l + 1;
+	out->noise = ev_is_noise(ev->kind);
+	return true;
+}
+
+/* The day's counts, a new day's at 0; NULL out of memory. c->append held */
+static struct cat_ev_day *ev_day(rmr_catalog_t *c, const char *key)
+{
+	for (int i = 0; i < c->nev_days; i++)
 		if (!strcmp(c->ev_days[i].key, key))
-			d = &c->ev_days[i];
-	if (!d && c->nev_days == c->ev_days_cap) {
+			return &c->ev_days[i];
+	if (c->nev_days == c->ev_days_cap) {
 		int cap = c->ev_days_cap ? c->ev_days_cap * 2 : 4;
 		struct cat_ev_day *v = realloc(c->ev_days, (size_t)cap * sizeof(*v));
-		if (v) {
-			c->ev_days = v;
-			c->ev_days_cap = cap;
-		}
+		if (!v)
+			return NULL;
+		c->ev_days = v;
+		c->ev_days_cap = cap;
 	}
-	if (!d && c->nev_days < c->ev_days_cap) {
-		d = &c->ev_days[c->nev_days++];
-		snprintf(d->key, sizeof(d->key), "%s", key);
-		d->n = 0;
+	struct cat_ev_day *d = &c->ev_days[c->nev_days++];
+	*d = (struct cat_ev_day){0};
+	snprintf(d->key, sizeof(d->key), "%s", key);
+	return d;
+}
+
+/* What a day keeps, counted for each day since rmr started, whichever
+ * day the one before went to. Past it rmr writes no more to that day, and
+ * says so once. c->append held */
+static bool ev_has_room(struct cat_ev_day *d, const cat_ev_line_t *e)
+{
+	size_t len = (size_t)e->len;
+	if (d->n >= CAT_DAY_EVENTS || d->size + len > CAT_EVENT_SIZE) {
+		if (!d->full_said)
+			RSS_WARN("catalog: %s: %d events, no more are written to the day", d->key,
+				 d->n);
+		d->full_said = true;
+		return false;
 	}
-	if (!d || d->n >= CAT_DAY_EVENTS) {
-		if (d && d->n == CAT_DAY_EVENTS) {
-			RSS_WARN("catalog: %s: %d events, no more are written to the day", key,
-				 CAT_DAY_EVENTS);
-			d->n++; /* said once */
-		}
-		pthread_mutex_unlock(&c->append);
-		return -1;
+	if (e->noise && (d->noise_n >= CAT_DAY_NOISE || d->noise_size + len > CAT_NOISE_SIZE)) {
+		if (!d->noise_said)
+			RSS_WARN("catalog: %s: %d sound and motion events, no more of them are "
+				 "written to the day",
+				 d->key, d->noise_n);
+		d->noise_said = true;
+		return false;
 	}
-	int ret = append_line(c, key, line, l);
+	return true;
+}
+
+static int ev_append(rmr_catalog_t *c, cat_ev_line_t *e)
+{
+	pthread_mutex_lock(&c->append);
+	struct cat_ev_day *d = ev_day(c, e->key);
+	int ret = d && ev_has_room(d, e) ? append_line(c, e->key, e->line, e->len) : -1;
 	if (ret == 0) {
 		d->n++;
+		d->size += (size_t)e->len;
+		if (e->noise) {
+			d->noise_n++;
+			d->noise_size += (size_t)e->len;
+		}
 		/* a job on this day carries it into the new file */
-		line[l - 1] = '\0';
+		e->line[e->len - 1] = '\0';
 		pthread_mutex_lock(&c->lock);
-		ev_written(c, key, NULL, line);
+		ev_written(c, e->key, NULL, e->line);
 		pthread_mutex_unlock(&c->lock);
 	}
 	pthread_mutex_unlock(&c->append);
 	return ret;
+}
+
+int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev)
+{
+	cat_ev_line_t e;
+	if (!c || !ev_format(ev, &e))
+		return -1;
+	return ev_append(c, &e);
+}
+
+static void *ev_thread(void *arg)
+{
+	rmr_catalog_t *c = arg;
+	pthread_mutex_lock(&c->ev_lock);
+	for (;;) {
+		while (!c->ev_head && !c->ev_stop)
+			pthread_cond_wait(&c->ev_wake, &c->ev_lock);
+		cat_ev_line_t *e = c->ev_head;
+		if (!e)
+			break; /* stopping, and all written */
+		c->ev_head = e->next;
+		if (!c->ev_head)
+			c->ev_tail = &c->ev_head;
+		c->ev_queued--;
+		pthread_mutex_unlock(&c->ev_lock);
+		ev_append(c, e);
+		free(e);
+		pthread_mutex_lock(&c->ev_lock);
+	}
+	pthread_mutex_unlock(&c->ev_lock);
+	return NULL;
+}
+
+/* c->ev_lock held */
+static int ev_thread_start(rmr_catalog_t *c)
+{
+	if (c->ev_started)
+		return 0;
+	pthread_attr_t ta;
+	pthread_attr_init(&ta);
+	pthread_attr_setstacksize(&ta, 128 * 1024);
+	int err = pthread_create(&c->ev_thr, &ta, ev_thread, c);
+	pthread_attr_destroy(&ta);
+	c->ev_started = !err;
+	return -err;
+}
+
+int rmr_catalog_queue_event(rmr_catalog_t *c, const rmr_cat_event_t *ev)
+{
+	if (!c)
+		return -EINVAL;
+	cat_ev_line_t *e = malloc(sizeof(*e));
+	if (!e)
+		return -ENOMEM;
+	if (!ev_format(ev, e)) {
+		free(e);
+		return -EINVAL;
+	}
+	e->next = NULL;
+	pthread_mutex_lock(&c->ev_lock);
+	int ret = c->ev_queued < CAT_EV_QUEUE ? ev_thread_start(c) : -ENOBUFS;
+	if (ret == -ENOBUFS && !c->ev_full_said)
+		RSS_WARN("catalog: the card is behind, events are lost");
+	c->ev_full_said = ret == -ENOBUFS;
+	if (ret == 0) {
+		*c->ev_tail = e;
+		c->ev_tail = &e->next;
+		c->ev_queued++;
+		pthread_cond_signal(&c->ev_wake);
+	}
+	pthread_mutex_unlock(&c->ev_lock);
+	if (ret != 0)
+		free(e);
+	return ret;
+}
+
+/* Writes what is queued, and ends the event thread */
+static void ev_thread_stop(rmr_catalog_t *c)
+{
+	pthread_mutex_lock(&c->ev_lock);
+	bool started = c->ev_started;
+	c->ev_stop = true;
+	pthread_cond_signal(&c->ev_wake);
+	pthread_mutex_unlock(&c->ev_lock);
+	if (started)
+		pthread_join(c->ev_thr, NULL);
 }
 
 void rmr_catalog_hold(rmr_catalog_t *c, const char *path)

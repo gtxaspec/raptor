@@ -21,9 +21,24 @@
 #define CAT_RECENT     32    /* lines rmr wrote last, for a lock to find */
 #define CAT_DAY_EVENTS 20000 /* event lines a day keeps */
 #define CAT_ROOTS      4     /* storage roots besides the catalog's own */
+#define CAT_EV_QUEUE   64    /* events waiting for the event thread */
 
 /* The size of the event lines a day keeps: a job holds them in memory */
 #define CAT_EVENT_SIZE 2097152
+
+/* sound and motion stop at three quarters of either limit: a noisy day
+ * leaves room for what was detected */
+#define CAT_DAY_NOISE  15000
+#define CAT_NOISE_SIZE 1572864
+
+/* An event's line, ready to append */
+typedef struct cat_ev_line {
+	struct cat_ev_line *next;
+	char key[CAT_KEY];
+	bool noise; /* sound or motion */
+	int len;
+	char line[CAT_LINE]; /* newline included */
+} cat_ev_line_t;
 
 /* A parsed line; strings are copies */
 typedef struct {
@@ -104,9 +119,21 @@ struct rmr_catalog {
 	/* append: the events rmr wrote to each day since it started */
 	struct cat_ev_day {
 		char key[CAT_KEY];
-		int n;
+		int n, noise_n;		    /* all, and the sound and motion among them */
+		size_t size, noise_size;    /* the same, in bytes */
+		bool full_said, noise_said; /* logged */
 	} *ev_days;
 	int nev_days, ev_days_cap;
+
+	/* Events on their way to the event thread. ev_lock guards memory
+	 * only, and is taken with no other lock held. */
+	pthread_mutex_t ev_lock;
+	pthread_cond_t ev_wake;
+	pthread_t ev_thr;
+	bool ev_started, ev_stop, ev_full_said;
+	cat_ev_line_t *ev_head, **ev_tail;
+	int ev_queued;
+
 	cat_hold_t *holds;
 
 	/* The lines rmr wrote last, for a lock that moves one */

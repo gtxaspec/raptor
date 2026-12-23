@@ -37,18 +37,25 @@ typedef struct {
 } rmr_cat_row_t;
 
 /* Something that happened on a stream, with no file of its own: a mark
- * for a timeline. One kind so far. */
+ * for a timeline. */
 typedef enum {
-	RMR_CAT_EV_SOUND, /* the audio held above the threshold; value is its peak, dBFS */
+	RMR_CAT_EV_SOUND,  /* the audio held above the threshold; value is its peak, dBFS */
+	RMR_CAT_EV_MOTION, /* value is the peak strength, percent */
+	RMR_CAT_EV_DETECT, /* an object of a class; value is the best score, percent */
+	RMR_CAT_EV_ALERT,  /* the same, one the user asked to be told of */
 } rmr_cat_ev_kind_t;
+
+/* The kind of an event's name, or -1 */
+int rmr_cat_event_kind(const char *name);
 
 typedef struct {
 	rmr_cat_ev_kind_t kind;
 	const char *stream; /* the track's ring name; no spaces */
 	int64_t start_us;   /* wall clock (UTC) */
 	int64_t length_us;
-	int value;     /* sound: the peak, -120..0 dBFS */
-	int utc_off_s; /* the zone's offset at start_us, seconds east of UTC */
+	int value;	    /* sound: -120..0 dBFS; the others 0..100 */
+	int utc_off_s;	    /* the zone's offset at start_us, seconds east of UTC */
+	const char *extras; /* "key=value ...", or NULL or "" for none */
 } rmr_cat_event_t;
 
 /* Search: a row matches when its start is in [from_us, to_us) and the
@@ -89,11 +96,20 @@ int rmr_catalog_write(rmr_catalog_t *c, const rmr_cat_row_t *row);
  * rmr_catalog_write it appends to the card before it returns, under the
  * lock that orders the appends, on the caller's thread: call it from a
  * thread of its own, never on the frame path.
- * 0, or -1: a bad event (a stream of 64 bytes or more among them), the
- * day's 20000 events since rmr started already written (logged once), or
- * a failed write (logged as a line write is). An offset beyond a day is
- * refused, and a start the offset would carry past INT64_MAX. */
+ * 0, or -1: a bad event (a stream of 64 bytes or more, or a line past
+ * 1023 among them), what a day keeps of events already written to it
+ * since rmr started (logged once), or a failed write (logged as a line
+ * write is). An offset beyond a day is refused, and a start the offset
+ * would carry past INT64_MAX. */
 int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev);
+
+/* The same, on the catalog's own event thread: returns at once, so the
+ * main loop can call it. Memory only; the thread starts with the first
+ * event. Events queued are written before rmr_catalog_close returns.
+ * 0, -EINVAL for a bad event, -ENOBUFS when the card is so far behind
+ * that the queue is full (logged once until it has room), or -errno when
+ * no thread starts. */
+int rmr_catalog_queue_event(rmr_catalog_t *c, const rmr_cat_event_t *ev);
 
 /* Rows matching q, in day order (file order within a day). Lines that
  * are torn or malformed are skipped, and so are lines whose path is not

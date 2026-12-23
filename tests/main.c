@@ -8,6 +8,7 @@ extern SUITE(gps_suite);
 extern SUITE(rtd_sim_suite);
 extern SUITE(io_suite);
 extern SUITE(catalog_suite);
+extern SUITE(event_suite);
 extern SUITE(reindex_suite);
 extern SUITE(ethcam_suite);
 extern SUITE(sdp_suite);
@@ -62,6 +63,7 @@ int main(int argc, char **argv)
 	GREATEST_MAIN_BEGIN();
 	RUN_SUITE(ric_json_suite);
 	RUN_SUITE(catalog_suite);
+	RUN_SUITE(event_suite);
 	RUN_SUITE(reindex_suite);
 	RUN_SUITE(nal_suite);
 	RUN_SUITE(prebuf_suite);
