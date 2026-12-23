@@ -111,6 +111,18 @@ timeline, is a line of five fields or more in the same day files:
   seconds as the same event, with `0` in `s` for the still part. A step
   rmd did not look in is `0` too, with a `poll_interval_ms` over `step`.
   A look that rvd did not answer ends the event: what follows is a new one.
+- rmd cuts `detect` and `alert` every 5 minutes, one event for each class.
+  A class seen again within 10 seconds never left. An event ends when the
+  class was last seen, or at a look the detector did not answer.
+- A piece is an `alert` if its class is one to alert to, or if an object of
+  it was in a zone to alert to at any moment of the piece: with the classes
+  and zones as they were then. A piece is written as one of the two, never
+  as both; pieces that a reader joins are an alert if one of them is.
+- rmd sees the newest result at each poll. A class, a zone or a better
+  score between two polls can be missed.
+- An object is in a zone when the middle of its box's lower edge is. `zone`
+  has the one entered first, first.
+- With a detector that finds objects there are no `motion` lines.
 
 The third field tells an event from a file: a file's line has its size
 there, a number. The count of fields does not, as an event with two extras
@@ -166,7 +178,7 @@ not check the extras either.
 ### The event command
 
 rmr's control socket (`/var/run/rss/rmr.sock`) takes an event from another
-daemon; rmd sends its motion this way:
+daemon; rmd sends motion and objects this way:
 
     {"cmd":"event","event":"motion","stream":"sub","start_us":5120000000,
      "length_us":4000000,"value":31,"step":2000,"s":[31,13]}
@@ -185,9 +197,9 @@ daemon; rmd sends its motion this way:
   the day is full or the card cannot be written, which rmr logs. An `error`
   says why not: a bad event, the catalog or recording off, or a card
   so far behind that 64 events wait.
-- An event is sent when it is over, once; rmd knows that of motion 10
-  seconds after the last of it. One sent while recording is off or rmr is
-  down has no line.
+- An event is sent when it is over, once; rmd knows that 10 seconds after
+  the last motion, or the last time the class was seen. One sent while
+  recording is off or rmr is down has no line.
 
 ## How lines are written and kept
 

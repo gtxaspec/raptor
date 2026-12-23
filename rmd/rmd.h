@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "rmd_detect.h"
 #include "rmd_event.h"
 #include "rmd_track.h"
 
@@ -90,7 +91,9 @@ typedef struct {
 
 	bool recording_active;
 	int person_count;
+	bool answered;	     /* the detector, to the last ivs-status */
 	rmd_motion_t motion; /* what becomes a timeline event */
+	rmd_detect_t detect; /* the same, for objects */
 
 	rss_ctrl_t *ctrl;
 	rss_config_t *cfg;
@@ -104,6 +107,8 @@ void rmd_gpio_init(rmd_ctx_t *ctx);
 void rmd_gpio_set(rmd_ctx_t *ctx, bool active);
 int rmd_trigger_recording(rmd_ctx_t *ctx, bool start);
 void rmd_send_event(void *user, const rmd_event_t *ev); /* to rmr; user: the rmd_ctx_t */
+/* Sends what is over, while time is left. False when rmr did not answer one. */
+bool rmd_send_detected(rmd_ctx_t *ctx, int64_t budget_us);
 
 /* rmd_ptz.c: motors-daemon at socket path `sock` */
 int rmd_ptz_move(const char *sock, int dx, int dy, int speed);

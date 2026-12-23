@@ -55,6 +55,7 @@ extern SUITE(image_suite);
 extern SUITE(rai_suite);
 extern SUITE(ivs_raw_suite);
 extern SUITE(rmd_event_suite);
+extern SUITE(rmd_detect_suite);
 extern SUITE(rmd_track_suite);
 extern SUITE(rmd_tracker_suite);
 
@@ -118,6 +119,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(rai_suite);
 	RUN_SUITE(ivs_raw_suite);
 	RUN_SUITE(rmd_event_suite);
+	RUN_SUITE(rmd_detect_suite);
 	RUN_SUITE(rmd_track_suite);
 	RUN_SUITE(rmd_tracker_suite);
 	GREATEST_MAIN_END();

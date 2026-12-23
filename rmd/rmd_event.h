@@ -6,6 +6,8 @@
 #ifndef RMD_EVENT_H
 #define RMD_EVENT_H
 
+#include <rss_common.h>
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -48,6 +50,9 @@ void rmd_motion_poll(rmd_motion_t *m, int64_t now_us, int strength, int64_t moti
 
 /* The end: what is open is emitted */
 void rmd_motion_end(rmd_motion_t *m);
+
+/* What every event command begins with. The caller's to delete, or NULL. */
+cJSON *rmd_event_json(const char *event, int64_t start_us, int64_t length_us, int value);
 
 /* The command that has rmr write the event, into buf. Its length, or -1. */
 int rmd_event_command(const rmd_event_t *ev, char *buf, int size);

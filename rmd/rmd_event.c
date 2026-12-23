@@ -4,8 +4,6 @@
 
 #include "rmd_event.h"
 
-#include <rss_common.h>
-
 #include <string.h>
 
 static void open_piece(rmd_motion_t *m, int64_t start_us)
@@ -80,17 +78,25 @@ void rmd_motion_poll(rmd_motion_t *m, int64_t now_us, int strength, int64_t moti
 	mark(m, motion_us, strength);
 }
 
-int rmd_event_command(const rmd_event_t *ev, char *buf, int size)
+cJSON *rmd_event_json(const char *event, int64_t start_us, int64_t length_us, int value)
 {
 	cJSON *j = cJSON_CreateObject();
 	if (!j)
-		return -1;
+		return NULL;
 	cJSON_AddStringToObject(j, "cmd", "event");
-	cJSON_AddStringToObject(j, "event", "motion");
-	cJSON_AddStringToObject(j, "stream", "sub"); /* the stream IVS watches */
-	cJSON_AddNumberToObject(j, "start_us", (double)ev->start_us);
-	cJSON_AddNumberToObject(j, "length_us", (double)ev->length_us);
-	cJSON_AddNumberToObject(j, "value", ev->peak);
+	cJSON_AddStringToObject(j, "event", event);
+	cJSON_AddStringToObject(j, "stream", "sub"); /* the stream the detectors watch */
+	cJSON_AddNumberToObject(j, "start_us", (double)start_us);
+	cJSON_AddNumberToObject(j, "length_us", (double)length_us);
+	cJSON_AddNumberToObject(j, "value", value);
+	return j;
+}
+
+int rmd_event_command(const rmd_event_t *ev, char *buf, int size)
+{
+	cJSON *j = rmd_event_json("motion", ev->start_us, ev->length_us, ev->peak);
+	if (!j)
+		return -1;
 	cJSON_AddNumberToObject(j, "step", RMD_EVENT_STEP_US / 1000);
 	cJSON *s = cJSON_AddArrayToObject(j, "s");
 	for (int i = 0; i < ev->nsteps; i++)

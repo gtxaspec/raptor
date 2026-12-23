@@ -84,15 +84,39 @@ int rmd_trigger_recording(rmd_ctx_t *ctx, bool start)
 
 /* Best effort: with no rmr, no recording or no catalog there is no timeline
  * to write to, and rmr says which. */
+static bool send_event(const char *cmd, const char *what, int64_t length_us, int value)
+{
+	char resp[128];
+	if (rss_ctrl_send_command(RSS_RUN_DIR "/rmr.sock", cmd, resp, sizeof(resp), 1000) < 0) {
+		RSS_DEBUG("%s event not sent (rmr not running?)", what);
+		return false;
+	}
+	RSS_DEBUG("%s event, %lld ms, peak %d: %s", what, (long long)(length_us / 1000), value,
+		  resp);
+	return true;
+}
+
 void rmd_send_event(void *user, const rmd_event_t *ev)
 {
 	(void)user;
-	char cmd[512], resp[128];
-	if (rmd_event_command(ev, cmd, sizeof(cmd)) < 0)
-		return;
-	if (rss_ctrl_send_command(RSS_RUN_DIR "/rmr.sock", cmd, resp, sizeof(resp), 1000) < 0)
-		RSS_DEBUG("motion event not sent (rmr not running?)");
-	else
-		RSS_DEBUG("motion event, %lld ms, peak %d: %s", (long long)(ev->length_us / 1000),
-			  ev->peak, resp);
+	char cmd[512];
+	if (rmd_event_command(ev, cmd, sizeof(cmd)) >= 0)
+		send_event(cmd, "motion", ev->length_us, ev->peak);
+}
+
+/* rmr answers from its recording loop, which a card can hold up, so what is
+ * left when the time is over waits for the next poll. The one rmr did not
+ * answer is not sent again: it may have been taken. */
+bool rmd_send_detected(rmd_ctx_t *ctx, int64_t budget_us)
+{
+	int64_t end = rss_timestamp_us() + budget_us;
+	rmd_detect_event_t ev;
+	while (rss_timestamp_us() < end && rmd_detect_next(&ctx->detect, &ev)) {
+		char cmd[2048]; /* 16 zones' names and a label, a quote in each byte's place */
+		if (rmd_detect_command(&ctx->detect, &ev, cmd, sizeof(cmd)) < 0)
+			RSS_WARN("%s event not sent: its names are too long", ev.label);
+		else if (!send_event(cmd, ev.label, ev.length_us, ev.score))
+			return false;
+	}
+	return true;
 }

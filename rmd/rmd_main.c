@@ -15,6 +15,8 @@
 #include "rmd.h"
 #include "../rai/rai_sock.h"
 
+#define RMD_SEND_US 200000 /* for the events of one poll; the last command can run past it */
+
 static const char *state_names[] = {"idle", "active", "cooldown"};
 
 static void load_config(rmd_ctx_t *ctx)
@@ -29,6 +31,7 @@ static void load_config(rmd_ctx_t *ctx)
 	ctx->settings.record_post_sec = rss_config_get_int(cfg, "motion", "record_post_sec", 30);
 	ctx->settings.gpio_pin = rss_config_get_int(cfg, "motion", "gpio_pin", -1);
 	rmd_track_load(ctx);
+	rmd_detect_load(&ctx->detect, cfg);
 }
 
 /* Send configured IVS parameters to RVD */
@@ -75,6 +78,7 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
 	*motion_us = 0;
 	char resp[256];
 	int ret = rss_ctrl_cmd(rai_ivs_sock(ctx->cfg), "ivs-status", resp, sizeof(resp), 1000);
+	ctx->answered = ret >= 0;
 	if (ret < 0) {
 		ctx->person_count = 0;
 		return false;
@@ -100,6 +104,19 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
 		RSS_DEBUG("motion response parse failed: %.80s", resp);
 	}
 	return motion;
+}
+
+/* The objects in view, for the timeline. A detector that did not answer the
+ * poll just before is not asked. */
+static void rmd_poll_detections(rmd_ctx_t *ctx)
+{
+	if (!ctx->detect.on)
+		return;
+	char resp[8192]; /* 20 boxes with their labels */
+	bool ok = ctx->answered && rss_ctrl_cmd(rai_ivs_sock(ctx->cfg), "ivs-detections", resp,
+						sizeof(resp), 1000) >= 0;
+	rmd_detect_poll(&ctx->detect, rss_timestamp_us(), ok ? resp : NULL);
+	rmd_send_detected(ctx, RMD_SEND_US);
 }
 
 static void rmd_update_state(rmd_ctx_t *ctx, bool motion)
@@ -314,6 +331,7 @@ int main(int argc, char **argv)
 		bool motion = rmd_poll_motion(&ctx, &strength, &motion_us);
 		rmd_update_state(&ctx, motion);
 		rmd_motion_poll(&ctx.motion, rss_timestamp_us(), strength, motion_us);
+		rmd_poll_detections(&ctx);
 		rmd_track_step(&ctx);
 
 		if (epoll_fd >= 0) {
@@ -333,10 +351,16 @@ int main(int argc, char **argv)
 
 cleanup:
 	rmd_track_shutdown(&ctx);
-	rmd_motion_end(&ctx.motion);
 	if (ctx.recording_active)
 		rmd_trigger_recording(&ctx, false);
 	rmd_gpio_set(&ctx, false);
+	/* last, as rmr may take its time and a stop has little */
+	rmd_motion_end(&ctx.motion);
+	rmd_detect_end(&ctx.detect);
+	int lost = rmd_send_detected(&ctx, RMD_SEND_US) ? 0 : 1;
+	lost += ctx.detect.queued;
+	if (lost)
+		RSS_WARN("%d event(s) lost: rmr did not answer in time, or does not run", lost);
 	if (ctx.ctrl)
 		rss_ctrl_destroy(ctx.ctrl);
 	if (epoll_fd >= 0)
