@@ -878,8 +878,8 @@ static bool extra_ring_name_ok(const rvd_state_t *st, const char *name, int upto
 		    name[i] != '_')
 			return false;
 	if (strcmp(name, "main") == 0 || strcmp(name, "sub") == 0 ||
-	    strncmp(name, "jpeg", 4) == 0 || strncmp(name, "audio", 5) == 0 ||
-	    (name[0] == 's' && isdigit((unsigned char)name[1])))
+	    strcmp(name, RVD_NN_RING) == 0 || strncmp(name, "jpeg", 4) == 0 ||
+	    strncmp(name, "audio", 5) == 0 || (name[0] == 's' && isdigit((unsigned char)name[1])))
 		return false;
 	for (int i = 0; i < upto; i++)
 		if (st->streams[i].is_extra && strcmp(st->streams[i].ring_type, name) == 0)
@@ -1941,7 +1941,7 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 		int chain_len = 0;
 
 		chain[chain_len++] = (rss_cell_t){RSS_DEV_FS, s->fs_chn, 0};
-		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active)
+		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active && st->ivs_grp >= 0)
 			chain[chain_len++] = (rss_cell_t){RSS_DEV_IVS, st->ivs_grp, 0};
 		if (st->osd_enabled && !s->no_osd &&
 		    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0))

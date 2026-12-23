@@ -26,6 +26,7 @@ TEST_SRCS = main.c test_catalog.c test_event.c test_reindex.c test_rtp_info.c te
             test_ring_size.c ../rvd/rvd_ring_size.c \
             test_frame_result.c ../rvd/rvd_frame_result.c \
             test_ivs_poll.c test_ivs_rate.c test_image.c \
+            test_rai.c ../rai/rai_state.c \
             test_ivs_raw.c ../rvd/rvd_ivs_raw.c \
             test_osd_pos.c ../rvd/rvd_osd_pos.c \
             test_osd_pool.c ../rvd/rvd_osd_pool.c \

@@ -13,6 +13,7 @@
 #include <sys/epoll.h>
 
 #include "rmd.h"
+#include "../rai/rai_sock.h"
 
 static const char *state_names[] = {"idle", "active", "cooldown"};
 
@@ -65,7 +66,7 @@ static void rmd_apply_ivs_config(rmd_ctx_t *ctx)
 			 ctx->settings.sensitivity, ctx->settings.skip_frames);
 }
 
-/* Query RVD for current motion state and person count. *motion_us is when
+/* Current motion state and person count, from rvd or rai. *motion_us is when
  * the frame last moved and *strength how much of it, percent: 0 and -1 from
  * a detector that does not measure motion. */
 static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
@@ -73,9 +74,11 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
 	*strength = -1;
 	*motion_us = 0;
 	char resp[256];
-	int ret = rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 1000);
-	if (ret < 0)
+	int ret = rss_ctrl_cmd(rai_ivs_sock(ctx->cfg), "ivs-status", resp, sizeof(resp), 1000);
+	if (ret < 0) {
+		ctx->person_count = 0;
 		return false;
+	}
 
 	/* Parse person count if available */
 	int persons = 0;
@@ -94,7 +97,7 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
 		}
 		cJSON_Delete(root);
 	} else {
-		RSS_DEBUG("RVD motion response parse failed: %.80s", resp);
+		RSS_DEBUG("motion response parse failed: %.80s", resp);
 	}
 	return motion;
 }
@@ -230,6 +233,28 @@ static int rmd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 }
 
+/* Wait for rvd's IVS to answer and be active */
+static void rmd_wait_for_rvd(rmd_ctx_t *ctx)
+{
+	RSS_INFO("waiting for RVD...");
+	for (int i = 0; i < 100 && *ctx->running; i++) {
+		char resp[256];
+		if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 500) >=
+		    0) {
+			cJSON *root = cJSON_Parse(resp);
+			if (root) {
+				bool active = cJSON_IsTrue(cJSON_GetObjectItem(root, "active"));
+				cJSON_Delete(root);
+				if (active) {
+					RSS_DEBUG("RVD IVS active");
+					break;
+				}
+			}
+		}
+		usleep(500000);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	rss_daemon_ctx_t dctx;
@@ -252,27 +277,14 @@ int main(int argc, char **argv)
 	ctx.motion.emit = rmd_send_event;
 	ctx.motion.user = &ctx;
 
-	/* Wait for RVD control socket */
-	RSS_INFO("waiting for RVD...");
-	for (int i = 0; i < 100 && *ctx.running; i++) {
-		char resp[256];
-		if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 500) >=
-		    0) {
-			cJSON *root = cJSON_Parse(resp);
-			if (root) {
-				bool active = cJSON_IsTrue(cJSON_GetObjectItem(root, "active"));
-				cJSON_Delete(root);
-				if (active) {
-					RSS_DEBUG("RVD IVS active");
-					break;
-				}
-			}
-		}
-		usleep(500000);
+	/* rvd's IVS algorithms take their settings from here; rai's model has none
+	 * of them, and rai may come and go. */
+	if (!rai_runs_motion(ctx.cfg)) {
+		rmd_wait_for_rvd(&ctx);
+		rmd_apply_ivs_config(&ctx);
+	} else if (!rss_config_get_bool(ctx.cfg, "rai", "enabled", false)) {
+		RSS_WARN("[motion] algorithm = ring detects nothing without [rai] enabled = true");
 	}
-
-	/* Apply motion config to RVD */
-	rmd_apply_ivs_config(&ctx);
 
 	/* GPIO init */
 	rmd_gpio_init(&ctx);
