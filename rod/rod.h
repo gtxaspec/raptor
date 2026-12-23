@@ -150,6 +150,7 @@ typedef struct {
 
 	int stream_w[ROD_MAX_STREAMS];
 	int stream_h[ROD_MAX_STREAMS];
+	int64_t detect_answer_us; /* the detector's last answer, 0 once its boxes are cleared */
 
 	rod_element_t elements[ROD_MAX_ELEMENTS];
 	int elem_count;

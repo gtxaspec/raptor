@@ -1,7 +1,7 @@
 /*
  * rmd_tracker.c -- follow a detection with the PTZ head ([track])
  *
- * Move, stop, look: while motion is active, take the newest boxes from rvd once the head
+ * Move, stop, look: while motion is active, take the newest boxes from rvd or rai once the head
  * has stopped and settled, pick the target, and send one relative move toward it if its
  * aim point is outside the dead zone. When motion ends the head goes back.
  */
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "rmd.h"
+#include "../rai/rai_sock.h"
 
 #define RMD_TRACK_MAX_BOXES    32 /* rvd sends at most RSS_IVS_MAX_DETECTIONS, 20 */
 #define RMD_TRACK_MAX_AVERAGE  32
@@ -84,11 +85,11 @@ void rmd_track_load(rmd_ctx_t *ctx)
 		 t->average);
 }
 
-/* The real I/O: rvd's control socket and motors-daemon. */
+/* The real I/O: the detecting daemon's control socket and motors-daemon. */
 static int real_detections(void *user, char *buf, int size)
 {
-	(void)user;
-	return rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-detections", buf, size, 1000);
+	rmd_ctx_t *ctx = user;
+	return rss_ctrl_cmd(rai_ivs_sock(ctx->cfg), "ivs-detections", buf, size, 1000);
 }
 
 static int real_busy(void *user)

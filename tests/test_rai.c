@@ -4,9 +4,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "greatest.h"
 #include "../rai/rai_state.h"
+#include "../rai/rai_sock.h"
 
 static rss_ivs_detect_result_t one_box(int cls, float conf)
 {
@@ -182,8 +185,35 @@ TEST rai_detections_carry_labels(void)
 	PASS();
 }
 
+/* rmd, [track] and rod ask the daemon that runs the model */
+TEST rai_answers_in_ring_mode_only(void)
+{
+	static const struct {
+		const char *conf, *sock;
+	} t[] = {
+		{"[motion]\nenabled = true\n", RSS_RUN_DIR "/rvd.sock"},
+		{"[motion]\nalgorithm = yolo\n", RSS_RUN_DIR "/rvd.sock"},
+		{"[motion]\nalgorithm = ring\n", RSS_RUN_DIR "/rai.sock"},
+	};
+
+	for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		char path[] = "/tmp/rai_sock_XXXXXX";
+		int fd = mkstemp(path);
+		ASSERT(fd >= 0);
+		ASSERT_EQ((ssize_t)strlen(t[i].conf), write(fd, t[i].conf, strlen(t[i].conf)));
+		close(fd);
+		rss_config_t *cfg = rss_config_load(path);
+		unlink(path);
+		ASSERT(cfg);
+		ASSERT_STR_EQ(t[i].sock, rai_ivs_sock(cfg));
+		rss_config_free(cfg);
+	}
+	PASS();
+}
+
 SUITE(rai_suite)
 {
+	RUN_TEST(rai_answers_in_ring_mode_only);
 	RUN_TEST(rai_not_active_reports_nothing);
 	RUN_TEST(rai_detections_as_rvd);
 	RUN_TEST(rai_holds_detections_for_two_seconds);
