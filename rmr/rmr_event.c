@@ -59,6 +59,13 @@ static const char *read_object(const cJSON *j, rmr_event_t *out)
 	if (!add(out, "class=") || !add_name(out, class->valuestring))
 		return "too long";
 
+	const cJSON *id = cJSON_GetObjectItemCaseSensitive(j, "id");
+	int64_t number;
+	if (id && !get_int(id, 1, UINT32_MAX, &number))
+		return "bad id";
+	if (id && !add(out, " id=%u", (unsigned)number))
+		return "too long";
+
 	const cJSON *zone = cJSON_GetObjectItemCaseSensitive(j, "zone");
 	if (zone && !cJSON_IsArray(zone))
 		return "bad zone";

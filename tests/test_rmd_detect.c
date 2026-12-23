@@ -364,13 +364,107 @@ TEST more_classes_than_there_is_room_for(void)
 {
 	sent_t s;
 	ASSERT(start(&s, "algorithm = yolo\n"));
-	for (int i = 0; i < RMD_DETECT_CLASSES + 5; i++) {
+	for (int i = 0; i < RMD_DETECT_PIECES + 5; i++) {
 		char box[64];
 		snprintf(box, sizeof(box), "{\"class\":%d,\"confidence\":0.5}", i);
 		look(100 * SEC + i, 100 * SEC + i, box);
 	}
 	end();
-	ASSERT_EQ(RMD_DETECT_CLASSES, s.n);
+	ASSERT_EQ(RMD_DETECT_PIECES, s.n);
+	PASS();
+}
+
+/* ── objects with a number ── */
+
+/* A box of object id */
+#define OBJ(id, class, label, conf, x, y)                                                          \
+	"{\"id\":" #id ","                                                                         \
+	"\"x0\":" #x "0,\"x1\":" #x "0,\"y0\":0,"                                                  \
+	"\"y1\":" #y "*,\"confidence\":" #conf ",\"class\":" #class ",\"label\":\"" label "\"}"
+/* One not confirmed yet */
+#define NEW(class, label, x, y)                                                                    \
+	"{\"id\":0,\"x0\":" #x "0,\"x1\":" #x "0,\"y0\":0,\"y1\":" #y "*,\"confidence\":0.9,"      \
+	"\"class\":" #class ",\"label\":\"" label "\"}"
+
+/* Two people: one comes and goes while the other stays */
+TEST each_object_is_an_event_of_its_own(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	look(99 * SEC, 99 * SEC, NEW(0, "person", 10, 10)); /* no number yet: nothing */
+	look(100 * SEC, 100 * SEC, OBJ(4, 0, "person", 0.7, 10, 10));
+	look(103 * SEC, 103 * SEC,
+	     OBJ(5, 0, "person", 0.9, 50, 50) "," OBJ(4, 0, "person", 0.8, 20, 10));
+	look(106 * SEC, 106 * SEC, OBJ(4, 0, "person", 0.7, 30, 10));
+	look(112 * SEC, 112 * SEC, OBJ(4, 0, "person", 0.7, 30, 10)); /* within 10 s */
+	ASSERT_EQ(0, s.n);
+	look(114 * SEC, 114 * SEC, OBJ(4, 0, "person", 0.7, 30, 10));
+	ASSERT_EQ(1, s.n); /* 5 is gone */
+	ASSERT_EQ(5, s.ev[0].id);
+	ASSERT_EQ(103 * SEC, s.ev[0].start_us);
+	ASSERT_EQ(0, s.ev[0].length_us);
+	ASSERT_EQ(90, s.ev[0].score);
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(4, s.ev[1].id);
+	ASSERT_EQ(100 * SEC, s.ev[1].start_us);
+	ASSERT_EQ(14 * SEC, s.ev[1].length_us);
+	ASSERT_EQ(80, s.ev[1].score);
+	ASSERT_EQ(1, s.ev[1].most);
+	PASS();
+}
+
+/* Taken for a cat at first, it is what the detector called it last */
+TEST an_object_has_the_class_it_had_last(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\nevent_classes = dog\nalert_classes = dog\n"));
+	look(100 * SEC, 100 * SEC, OBJ(7, 2, "cat", 0.5, 10, 10));
+	look(101 * SEC, 101 * SEC, OBJ(7, 1, "dog", 0.6, 10, 10) "," OBJ(7, 1, "dog", 0.4, 10, 10));
+	look(102 * SEC, 102 * SEC, OBJ(7, 1, "dog", 0.8, 10, 10));
+	look(103 * SEC, 103 * SEC, OBJ(8, 2, "cat", 0.8, 10, 10)); /* not one to note */
+	end();
+	ASSERT_EQ(1, s.n);
+	ASSERT_EQ(7, s.ev[0].id);
+	ASSERT_STR_EQ("dog", s.ev[0].label);
+	ASSERT(s.ev[0].alert);
+	ASSERT_EQ(2 * SEC, s.ev[0].length_us);
+	ASSERT_EQ(80, s.ev[0].score);
+	ASSERT_EQ(1, s.ev[0].most); /* two boxes, one object */
+	PASS();
+}
+
+TEST a_piece_of_an_object_keeps_its_number_and_name(void)
+{
+	sent_t s;
+	ASSERT(start(&s, "algorithm = ring\n"));
+	for (int t = 100; t <= 399; t++)
+		look(t * SEC, t * SEC, OBJ(4294967295, 0, "person", 0.7, 10, 10));
+	look(400 * SEC, 400 * SEC, OBJ(4294967295, 1, "dog", 0.7, 10, 10));
+	end();
+	ASSERT_EQ(2, s.n);
+	ASSERT_EQ(4294967295U, s.ev[0].id);
+	ASSERT_EQ(4294967295U, s.ev[1].id);
+	ASSERT_STR_EQ("person", s.ev[0].label); /* it was one until the cut */
+	ASSERT_STR_EQ("dog", s.ev[1].label);
+	ASSERT_EQ(300 * SEC, s.ev[0].length_us);
+	ASSERT_EQ(400 * SEC, s.ev[1].start_us);
+	PASS();
+}
+
+/* What is no number is a box without one yet */
+TEST a_number_that_is_not_one(void)
+{
+	static const char *const bad[] = {"0", "-1", "0.5", "4294967296", "1e300", "\"4\"", "null"};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		sent_t s;
+		char box[128];
+		ASSERT(start(&s, "algorithm = ring\n"));
+		snprintf(box, sizeof(box), "{\"id\":%s,\"class\":0,\"confidence\":1}", bad[i]);
+		look(100 * SEC, 100 * SEC, box);
+		end();
+		ASSERT_EQm(bad[i], 0, s.n);
+	}
 	PASS();
 }
 
@@ -536,7 +630,8 @@ TEST the_longest_command_goes_through(void)
 	ASSERT(start(&s, conf));
 	ASSERT_EQ(RMD_DETECT_ZONES, rmd.nzones);
 	char box[256];
-	snprintf(box, sizeof(box), "{\"class\":0,\"confidence\":1,\"label\":\"%0140d\"}", 0);
+	snprintf(box, sizeof(box),
+		 "{\"id\":4294967295,\"class\":0,\"confidence\":1,\"label\":\"%0140d\"}", 0);
 	look(20 * SEC, 20 * SEC, box);
 	end();
 	ASSERT_EQ(RMD_DETECT_ZONES, s.ev[0].nzones);
@@ -544,7 +639,8 @@ TEST the_longest_command_goes_through(void)
 	rmr_event_t e;
 	ASSERT(rmd_detect_command(&rmd, &s.ev[0], cmd, sizeof(cmd)) > 0);
 	ASSERT_EQ(NULL, rmr_event_parse(cmd, 100 * SEC, T0 + 100 * SEC, &e));
-	ASSERT_EQ(6 + 127 + 6 + 16 * 31 + 15, (int)strlen(e.ev.extras));
+	ASSERT(strstr(e.ev.extras, " id=4294967295 "));
+	ASSERT_EQ(6 + 127 + 14 + 6 + 16 * 31 + 15, (int)strlen(e.ev.extras));
 	PASS();
 }
 
@@ -565,6 +661,10 @@ SUITE(rmd_detect_suite)
 	RUN_TEST(events_wait_and_the_queue_ends);
 	RUN_TEST(motion_algorithms_have_no_objects);
 	RUN_TEST(more_classes_than_there_is_room_for);
+	RUN_TEST(each_object_is_an_event_of_its_own);
+	RUN_TEST(an_object_has_the_class_it_had_last);
+	RUN_TEST(a_piece_of_an_object_keeps_its_number_and_name);
+	RUN_TEST(a_number_that_is_not_one);
 	RUN_TEST(zones_in_the_order_they_were_entered);
 	RUN_TEST(a_zone_to_the_edge_has_the_edge_in_it);
 	RUN_TEST(two_zones_at_once_are_in_their_order);

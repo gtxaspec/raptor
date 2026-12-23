@@ -133,8 +133,22 @@ static float fraction(double v, double size)
 	return f > 0 ? (f < 0.9999 ? (float)f : 0.9999f) : 0;
 }
 
-/* The box's class. False for one that is not an object: the move algorithm
- * gives the moving part of the picture as class -1. */
+/* The object's number: 0 from a detector that does not number them, and -1
+ * for a box that has no number yet, as one look alone can be a false find */
+static int64_t read_id(const cJSON *box)
+{
+	const cJSON *id = cJSON_GetObjectItemCaseSensitive(box, "id");
+	if (!id)
+		return 0;
+	return cJSON_IsNumber(id) && id->valuedouble >= 1 && id->valuedouble <= UINT32_MAX
+		       ? (int64_t)id->valuedouble
+		       : -1;
+}
+
+/* The box's class, by name if it has one. A detector that numbers its objects
+ * gives the object's `class` and `label` here, not those of one look: the last
+ * one is the event's. False for a box that is not an object: the move
+ * algorithm gives the moving part of the picture as class -1. */
 static bool read_label(const rmd_detect_t *d, const cJSON *box, char *label, int size)
 {
 	const cJSON *class = cJSON_GetObjectItemCaseSensitive(box, "class");
@@ -147,13 +161,23 @@ static bool read_label(const rmd_detect_t *d, const cJSON *box, char *label, int
 		rss_strlcpy(label, "person", size);
 	else
 		snprintf(label, size, "class%d", class->valueint);
+	return true;
+}
+
+static bool wanted(const rmd_detect_t *d, const char *label)
+{
 	return d->classes[0] == '\0' || listed(d->classes, label);
 }
 
 /* ── pieces ── */
 
-static void push(rmd_detect_t *d, const rmd_detect_event_t *ev)
+/* The class is looked at here, as an object's can change until its end */
+static void push(rmd_detect_t *d, rmd_detect_event_t *ev)
 {
+	if (!wanted(d, ev->label))
+		return;
+	if (listed(d->alert_classes, ev->label))
+		ev->alert = true;
 	if (d->queued == RMD_DETECT_QUEUE) {
 		RSS_WARN("%s event lost: %d wait for rmr", ev->label, d->queued);
 		return;
@@ -183,42 +207,45 @@ static void close_piece(rmd_detect_t *d, int i)
 
 void rmd_detect_end(rmd_detect_t *d)
 {
-	for (int i = 0; i < RMD_DETECT_CLASSES; i++)
+	for (int i = 0; i < RMD_DETECT_PIECES; i++)
 		close_piece(d, i);
 }
 
-static void open_piece(rmd_detect_t *d, int i, const char *label, int64_t start_us)
+static void open_piece(rmd_detect_t *d, int i, uint32_t id, const char *label, int64_t start_us)
 {
 	d->piece[i].open = true;
 	d->piece[i].last_us = start_us;
-	d->piece[i].ev = (rmd_detect_event_t){.start_us = start_us};
+	d->piece[i].ev = (rmd_detect_event_t){.start_us = start_us, .id = id};
 	rss_strlcpy(d->piece[i].ev.label, label, sizeof(d->piece[i].ev.label));
 }
 
-/* The class's piece for a result at at_us, or -1 with no room */
-static int piece_for(rmd_detect_t *d, const char *label, int64_t at_us)
+/* The piece of an object, or of a class without a number, for a result at
+ * at_us, or -1 with no room */
+static int piece_for(rmd_detect_t *d, uint32_t id, const char *label, int64_t at_us)
 {
 	int spare = -1;
-	for (int i = 0; i < RMD_DETECT_CLASSES; i++) {
+	for (int i = 0; i < RMD_DETECT_PIECES; i++) {
 		if (!d->piece[i].open) {
 			if (spare < 0)
 				spare = i;
 			continue;
 		}
 		rmd_detect_event_t *ev = &d->piece[i].ev;
-		if (strcmp(ev->label, label) != 0)
+		if (ev->id != id || (!id && strcmp(ev->label, label) != 0))
 			continue;
 		/* Cut before the result is added: it belongs to the next piece */
 		if (at_us - ev->start_us >= RMD_DETECT_PIECE_US) {
 			int64_t next = ev->start_us + RMD_DETECT_PIECE_US;
+			char name[RMD_DETECT_LABEL];
+			rss_strlcpy(name, ev->label, sizeof(name));
 			ev->length_us = RMD_DETECT_PIECE_US;
 			push(d, ev);
-			open_piece(d, i, label, next);
+			open_piece(d, i, id, name, next);
 		}
 		return i;
 	}
 	if (spare >= 0)
-		open_piece(d, spare, label, at_us);
+		open_piece(d, spare, id, label, at_us);
 	return spare;
 }
 
@@ -233,29 +260,33 @@ static void enter_zone(rmd_detect_event_t *ev, int zone)
 
 static void add_result(rmd_detect_t *d, const cJSON *reply, int64_t at_us)
 {
-	int count[RMD_DETECT_CLASSES] = {0};
+	int count[RMD_DETECT_PIECES] = {0};
 	double w = number(reply, "width"), h = number(reply, "height");
 	const cJSON *box;
 	cJSON_ArrayForEach(box, cJSON_GetObjectItemCaseSensitive(reply, "detections"))
 	{
 		char label[RMD_DETECT_LABEL];
-		if (!read_label(d, box, label, sizeof(label)))
+		int64_t id = read_id(box);
+		if (id < 0 || !read_label(d, box, label, sizeof(label)))
 			continue;
-		int i = piece_for(d, label, at_us);
+		/* an object's class can still become one to note */
+		if (!id && !wanted(d, label))
+			continue;
+		int i = piece_for(d, (uint32_t)id, label, at_us);
 		if (i < 0)
 			continue;
 		rmd_detect_event_t *ev = &d->piece[i].ev;
 		d->piece[i].last_us = at_us;
-		if (++count[i] > ev->most)
-			ev->most = count[i];
+		rss_strlcpy(ev->label, label, sizeof(ev->label)); /* an object's can change */
+		/* two boxes with one number are one object */
+		if (id || ++count[i] > ev->most)
+			ev->most = id ? 1 : count[i];
 
 		double score = number(box, "confidence") * 100 + 0.5;
 		int percent = score > 0 ? (score < 100 ? (int)score : 100) : 0;
 		if (percent > ev->score)
 			ev->score = percent;
 
-		if (listed(d->alert_classes, label))
-			ev->alert = true;
 		if (w <= 0 || h <= 0)
 			continue;
 		/* where it stands: the middle of the box's lower edge */
@@ -291,7 +322,7 @@ void rmd_detect_poll(rmd_detect_t *d, int64_t now_us, const char *reply)
 	/* Who left does before the result is added, whichever poll shows it */
 	bool fresh = d->seeded && at_us > d->seen_us;
 	int64_t until = fresh ? at_us : now_us;
-	for (int i = 0; i < RMD_DETECT_CLASSES; i++) {
+	for (int i = 0; i < RMD_DETECT_PIECES; i++) {
 		if (until - d->piece[i].last_us > RMD_DETECT_JOIN_US)
 			close_piece(d, i);
 	}
@@ -311,6 +342,8 @@ int rmd_detect_command(const rmd_detect_t *d, const rmd_detect_event_t *ev, char
 	if (!j)
 		return -1;
 	cJSON_AddStringToObject(j, "class", ev->label);
+	if (ev->id)
+		cJSON_AddNumberToObject(j, "id", ev->id);
 	if (ev->nzones) {
 		cJSON *zone = cJSON_AddArrayToObject(j, "zone");
 		for (int i = 0; i < ev->nzones; i++)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """fake_rmd_peers.py DIR -- the daemons rmd talks to, for test-rmd.sh
 
-Answers on rai.sock with the boxes in DIR/boxes (a line "class:label:x0:x1:y1"
-for each, on a 1000x500 picture; no file, no answer), and on rmr.sock at once,
+Answers on rai.sock with the boxes in DIR/boxes (a line "class:label:x0:x1:y1",
+and ":id" for a numbered object, on a 1000x500 picture; no file, no answer), and on rmr.sock at once,
 or not at all while DIR/deaf is there. DIR/log has each command and when it came:
 "seconds socket command".
 """
@@ -32,7 +32,8 @@ def rai(cmd):
     if cmd == "ivs-status":
         return {"status": "ok", "active": True, "motion": bool(rows), "persons": len(rows), "timestamp": now}
     boxes = [{"x0": int(a), "y0": 0, "x1": int(b), "y1": int(y), "confidence": 0.9, "class": int(c), "label": name}
-             for c, name, a, b, y in rows]
+             | ({"id": int(i[0])} if i else {})
+             for c, name, a, b, y, *i in rows]
     rai.last = now if boxes else getattr(rai, "last", 0)
     return {"status": "ok", "width": 1000, "height": 500, "timestamp": rai.last, "detections": boxes}
 

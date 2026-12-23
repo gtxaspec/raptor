@@ -89,7 +89,7 @@ timeline, is a line of five fields or more in the same day files:
 |---|---|---|
 | `sound`: the audio held above the threshold | peak level, whole dBFS, `-120` to `0` | none |
 | `motion`: part of the picture moved | peak strength, percent of the detector's zones, `0` to `100` | `step`, `s` |
-| `detect`: an object of a class was in view | best score, percent, `0` to `100` | `class`, `zone`, `n` |
+| `detect`: an object, or a class of them, was in view | best score, percent, `0` to `100` | `class`, `id`, `zone`, `n` |
 | `alert`: the same, for one the user asked to be told of | as `detect` | as `detect` |
 
 - `s`: the strength over time, numbers separated by commas, one for every
@@ -97,13 +97,22 @@ timeline, is a line of five fields or more in the same day files:
   every `poll_interval_ms`, so a peak between two looks can be missed, in
   `value` too.
 - `class`: the object's class, as `person`.
+- `id`: the object's number, where the detector gives each object one: the
+  line is about what had that number. Left out where it does not: the line
+  is then about all objects of the class. The number is the detector's best
+  guess: an object that was lost can come back with another, and two that
+  cross can swap theirs, so a count of numbers is not a count of objects.
+  Numbers begin again at 1 when the detector's daemon starts, so a reader
+  does not take lines far apart for one object by it either. An object that
+  left and came back can have several lines with one number.
 - `zone`: the zones it was in, separated by commas. Left out when in none.
 - `n`: the most of them at once. Left out when 1.
 - In a class or a zone, a space, `%`, `,`, `;` and a control character are
   written `%XX`.
 - A long event is written in pieces, so that it shows while it lasts and a
   power cut loses only what was not on the card yet: the next piece starts
-  where the one before ended, on the same stream and with the same class.
+  where the one before ended, on the same stream and with the same class,
+  and the same `id` if it has one (an object's class can still change).
   Each start is turned into UTC on its own, so two pieces can be a little
   apart or overlap: a reader that wants the whole joins those less than a
   second apart. A step of the clock between them can part them.
@@ -111,13 +120,18 @@ timeline, is a line of five fields or more in the same day files:
   seconds as the same event, with `0` in `s` for the still part. A step
   rmd did not look in is `0` too, with a `poll_interval_ms` over `step`.
   A look that rvd did not answer ends the event: what follows is a new one.
-- rmd cuts `detect` and `alert` every 5 minutes, one event for each class.
-  A class seen again within 10 seconds never left. An event ends when the
-  class was last seen, or at a look the detector did not answer.
-- A piece is an `alert` if its class is one to alert to, or if an object of
-  it was in a zone to alert to at any moment of the piece: with the classes
-  and zones as they were then. A piece is written as one of the two, never
-  as both; pieces that a reader joins are an alert if one of them is.
+- rmd cuts `detect` and `alert` every 5 minutes, one event for each object
+  with a number, or for each class where objects have none. One seen again
+  within 10 seconds never left. An event ends when it was last seen, or at
+  a look the detector did not answer.
+- An object without a number yet, from a detector that gives them, is not
+  noted. The class of one with a number is the one the detector gave it
+  last, and its event begins with the look that has the number.
+- A piece is an `alert` if its class is one to alert to, or if it, or an
+  object of the class, was in a zone to alert to at any moment of the
+  piece: with the classes and zones as they were then. A piece is written
+  as one of the two, never as both; pieces that a reader joins are an alert
+  if one of them is.
 - rmd sees the newest result at each poll. A class, a zone or a better
   score between two polls can be missed.
 - An object is in a zone when the middle of its box's lower edge is. `zone`
@@ -189,16 +203,16 @@ daemon; rmd sends motion and objects this way:
 - `start_us` is on the monotonic clock (`CLOCK_MONOTONIC`, microseconds),
   not UTC: rmr turns it into UTC when the command arrives. An event that
   ends more than a second in the future is refused.
-- `class` is required for `detect` and `alert`; `zone` holds 16 names at
-  most. `step` and `s` come together, 60 values at most, none of a step
-  that begins after the end.
+- `class` is required for `detect` and `alert`; `id` is a whole number from
+  1 to 4294967295; `zone` holds 16 names at most. `step` and `s` come
+  together, 60 values at most, none of a step that begins after the end.
 - The names go in as they are: rmr writes the `%XX`.
 - `ok` means the event is queued: it is on the card a moment later, unless
   the day is full or the card cannot be written, which rmr logs. An `error`
   says why not: a bad event, the catalog or recording off, or a card
   so far behind that 64 events wait.
 - An event is sent when it is over, once; rmd knows that 10 seconds after
-  the last motion, or the last time the class was seen. One sent while
+  the last motion, or the last time the object or class was seen. One sent while
   recording is off or rmr is down has no line.
 
 ## How lines are written and kept

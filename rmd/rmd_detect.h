@@ -1,7 +1,7 @@
 /*
  * rmd_detect.h -- detected objects as events for the recordings' timeline:
- * which class was in view, from when to when, in which zones, and whether
- * it is one to alert to
+ * which object or class was in view, from when to when, in which zones, and
+ * whether it is one to alert to
  */
 
 #ifndef RMD_DETECT_H
@@ -14,8 +14,8 @@
 
 #define RMD_DETECT_PIECE_US 300000000 /* a longer presence is cut into pieces */
 #define RMD_DETECT_GAP_US   10000000  /* polls this far apart are not one presence */
-#define RMD_DETECT_JOIN_US  10000000  /* a class seen again within this never left */
-#define RMD_DETECT_CLASSES  20	      /* at once: a detector gives 20 boxes at most */
+#define RMD_DETECT_JOIN_US  10000000  /* one seen again within this never left */
+#define RMD_DETECT_PIECES   32	      /* open at once: 20 boxes at most, and who just left */
 #define RMD_DETECT_QUEUE    32	      /* events that are over and not taken yet */
 #define RMD_DETECT_LABEL    128
 #define RMD_DETECT_ZONES    16
@@ -29,10 +29,12 @@ typedef struct {
 	float x[RMD_DETECT_POINTS], y[RMD_DETECT_POINTS];
 } rmd_zone_t;
 
-/* A class in view, or a piece of that. Times are rss_timestamp_us(). */
+/* An object in view, or a class where the detector does not number the objects,
+ * or a piece of that. Times are rss_timestamp_us(). */
 typedef struct {
 	int64_t start_us;
 	int64_t length_us;
+	uint32_t id; /* the object's number, 0 for a class */
 	char label[RMD_DETECT_LABEL];
 	bool alert; /* it was one at some moment of the piece */
 	int score;  /* the best, percent */
@@ -55,9 +57,9 @@ typedef struct {
 	int64_t poll_us;
 	struct {
 		bool open;
-		int64_t last_us; /* the newest result with the class in it */
+		int64_t last_us; /* the newest result with it */
 		rmd_detect_event_t ev;
-	} piece[RMD_DETECT_CLASSES];
+	} piece[RMD_DETECT_PIECES];
 	int first, queued;
 	rmd_detect_event_t queue[RMD_DETECT_QUEUE];
 } rmd_detect_t;

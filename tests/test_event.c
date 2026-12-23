@@ -34,6 +34,10 @@ TEST an_alert_with_zones(void)
 			"\"class\":\"person\",\"zone\":[\"gate 1\",\"a,b;c%\\u007f\"],\"n\":2}"));
 	ASSERT_EQ(RMR_CAT_EV_ALERT, e.ev.kind);
 	ASSERT_STR_EQ("class=person zone=gate%201,a%2Cb%3Bc%25%7F n=2", e.ev.extras);
+	ASSERT_EQ(NULL, parse("{\"event\":\"detect\",\"stream\":\"sub\",\"start_us\":0,"
+			      "\"length_us\":0,\"value\":0,\"class\":\"dog\",\"id\":4294967295,"
+			      "\"zone\":[\"yard\"]}"));
+	ASSERT_STR_EQ("class=dog id=4294967295 zone=yard", e.ev.extras);
 	/* one of it, in no zone: neither is said */
 	ASSERT_EQ(NULL,
 		  parse("{\"event\":\"detect\",\"stream\":\"sub\",\"start_us\":0,"
@@ -49,7 +53,9 @@ TEST an_alert_with_zones(void)
 TEST a_bad_command_is_refused(void)
 {
 	static const char *const bad[] = {
-		"", "[1]", "{}", EV("party", ""),
+		"", "[1]", "{}", EV("party", ""), EV("detect", ",\"class\":\"dog\",\"id\":0"),
+		EV("detect", ",\"class\":\"dog\",\"id\":4294967296"),
+		EV("detect", ",\"class\":\"dog\",\"id\":\"4\""),
 		"{\"event\":\"motion\",\"start_us\":1,\"length_us\":1,\"value\":5}",
 		"{\"event\":\"motion\",\"stream\":\"\",\"start_us\":1,\"length_us\":1,\"value\":5}",
 		"{\"event\":\"motion\",\"stream\":\"sub\",\"length_us\":1,\"value\":5}",

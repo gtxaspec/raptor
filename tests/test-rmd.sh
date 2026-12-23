@@ -112,6 +112,17 @@ check "one event each ($(events))" test "$(events)" -eq 2
 check "the recording is stopped before the events" \
 	awk '/"stop"/ && !e { s = 1 } /"event"/ { e = 1 } END { exit !(s && e) }' "$WORK/log"
 
+echo "--- objects with a number"
+boxes
+: > "$WORK/log"
+start_rmd
+boxes 0:person:600:800:400:4 0:person:0:200:400:5 0:person:0:200:400:0
+sleep 1
+stop_rmd
+check "two people are two events ($(events))" test "$(events)" -eq 2
+check "each with its number" \
+	awk '/"event".*"id": *4,/ { a = 1 } /"event".*"id": *5}/ { b = 1 } END { exit !(a && b) }' "$WORK/log"
+
 echo "--- rmr does not answer"
 boxes
 : > "$WORK/log"
