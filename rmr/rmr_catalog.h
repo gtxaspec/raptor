@@ -151,7 +151,8 @@ typedef struct {
 	int days;    /* day files written or removed */
 	int added;   /* lines for files that had none */
 	int fixed;   /* lines replaced by what the file says */
-	int removed; /* lines dropped: no file, torn, malformed, duplicate */
+	int removed; /* lines dropped: no file, torn, malformed, duplicate, an
+		      * event past the day's limits */
 	int skipped; /* files left without a line: not playable */
 	int errors;  /* files or folders that could not be read or written */
 } rmr_cat_report_t;

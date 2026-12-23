@@ -397,6 +397,25 @@ static int lines_dedup(strs_t *o, bool by_path)
 	return 0;
 }
 
+/* A day's events once each, cut to what a day keeps: 1 when some were
+ * past it, 0 when all fit, -1 out of memory. *bytes is their size. */
+static int events_trim(strs_t *ev, size_t *bytes)
+{
+	if (lines_dedup(ev, false) != 0)
+		return -1;
+	*bytes = 0;
+	for (int i = 0; i < ev->n; i++) {
+		size_t len = strlen(ev->v[i]) + 1;
+		if (i >= CAT_DAY_EVENTS || *bytes + len > CAT_EVENT_SIZE) {
+			while (ev->n > i)
+				free(ev->v[--ev->n]);
+			return 1;
+		}
+		*bytes += len;
+	}
+	return 0;
+}
+
 /* The day file's lines: each file's, the others worth keeping, and the
  * events. A day file that is not a regular file is read as none: the
  * rewrite puts a file in its place. */
@@ -415,6 +434,7 @@ static int read_day_file(job_t *j, jday_t *d)
 		return err == ENOENT || err == ELOOP || err == EINVAL ? 0 : -1;
 	int bad = 0, ret = 0;
 	bool ev_full = false;
+	size_t ev_bytes = 0;
 	while (!ret && !aborted(c) && cat_next_line(in, line, sizeof(line), &bad)) {
 		rmr_cat_line_t p;
 		d->raw++;
@@ -424,15 +444,19 @@ static int read_day_file(job_t *j, jday_t *d)
 			 * a day from its files. */
 			if (!cat_is_event_line(line) || ev_full)
 				continue;
-			if (d->events.n >= CAT_DAY_EVENTS) {
-				if (lines_dedup(&d->events, false) != 0) {
-					ret = -1;
-					continue;
-				}
-				ev_full = d->events.n >= CAT_DAY_EVENTS;
-			}
-			if (!ev_full && strs_add(&d->events, line) != 0)
+			if (strs_add(&d->events, line) != 0) {
 				ret = -1;
+				continue;
+			}
+			ev_bytes += strlen(line) + 1;
+			/* trimmed at twice the limit, so that each sort frees
+			 * a limit's worth or is the last */
+			if (d->events.n >= 2 * CAT_DAY_EVENTS || ev_bytes >= 2 * CAT_EVENT_SIZE) {
+				int r = events_trim(&d->events, &ev_bytes);
+				ev_full = r > 0;
+				if (r < 0)
+					ret = -1;
+			}
 			continue;
 		}
 		jfile_t *f = find_file(d, p.path);
@@ -459,7 +483,7 @@ static int read_day_file(job_t *j, jday_t *d)
 		if (!ret && (d->others.n >= DAY_FILES_MAX || strs_add(&d->others, line) != 0))
 			ret = -1;
 	}
-	if (!ret && (lines_dedup(&d->others, true) != 0 || lines_dedup(&d->events, false) != 0))
+	if (!ret && (lines_dedup(&d->others, true) != 0 || events_trim(&d->events, &ev_bytes) < 0))
 		ret = -1;
 	d->raw += bad;
 	if (ferror(in))

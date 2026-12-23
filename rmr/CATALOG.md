@@ -63,25 +63,32 @@ Example, two lines of one day file:
 ## An event line
 
 Something that happened on a stream with no file of its own, a mark for a
-timeline, is a line of five fields in the same day files:
+timeline, is a line of five fields or more in the same day files:
 
-    start_us length_us event stream value
+    start_us length_us event stream value [key=value ...]
 
 - `start_us`, `length_us`: as in a file's line. `length_us` is how long
   the event lasted.
-- `event`: `sound`, the audio held above the threshold. No other event
-  is written yet.
+- `event`: a lower-case letter, then lower-case letters, digits, `_` or
+  `-`, 15 bytes at most. rmr knows one: `sound`, the audio held above the
+  threshold.
 - `stream`: the track's ring name, under 64 bytes.
-- `value`: for `sound`, the peak level in whole dBFS, `-120` to `0`.
+- `value`: an integer of 32 bits. For `sound`, the peak level in whole
+  dBFS, `-120` to `0`.
+- `key=value`: what else an event says, none for `sound`. A key has the
+  form of an event's name, at any length. A value is not empty.
+- No field holds a space or a control character, and the line is under
+  1024 bytes, its newline included.
 - The day file is the local day of `start_us`, the day rmr's day folders
   use, at the zone offset its writer takes as rmr names its files.
 - An event line is appended as a file's line is (see "How lines are
   written and kept"), on its writer's thread before it returns: a writer
   of events calls it on a thread of its own, never on the frame path.
 
-The third field is a word, so a reader of file lines (rule 2, and the
-`NF == 7` of the awk search) passes over it. Example, between two file
-lines:
+The third field tells an event from a file: a file's line has its size
+there, a number. The count of fields does not, as an event with two extras
+has seven. A reader of file lines (rule 2, and the `$3` of the awk search)
+passes over an event by it. Example, between two file lines:
 
     1797120000000000 60000000 4194304 segment main - 2026-12-13/00-00-00.mp4
     1797120020000000 3000000 sound main -18
@@ -96,32 +103,35 @@ its events at the next rebuild, or at the next index that rewrites the
 day (an index rewrites a day with a file that has no line, and removes a
 day file that names no file left).
 
-A day keeps at most 20000 events. rmr counts the events it writes to
-each day file since it started, whichever days the others went to, and
-writes no more than 20000 to one (it logs that once): it does not count
-what the file already held, so after a restart a day can pass 20000. A
-job that finds more keeps the first 20000 and drops the rest, counted in
-`removed`. Events never make a day fail: its files are indexed whatever
-its events.
+A day keeps at most 20000 events, and 2 MB of them. rmr counts the events
+it writes to each day file since it started, whichever days the others
+went to, and writes no more than 20000 to one (it logs that once): it does
+not count what the file already held, so after a restart a day can pass
+20000. A job that finds more than either limit, duplicates aside, keeps
+the first and drops the rest, counted in `removed`. Events never make a
+day fail: its files are indexed whatever its events.
 
 A reader of events:
 
 1. Reads only complete lines (rule 1).
-2. Takes a line of exactly five fields whose `start_us` and `length_us`
+2. Takes a line of five fields or more whose `start_us` and `length_us`
    are non-negative integers, whose `event` is a name it knows, and whose
-   `value` is an integer in that event's range. It skips any other.
+   `value` is an integer in that event's range. It skips any other, and
+   one with an extra that is not `key=value`. It passes over an extra
+   whose key it does not know.
 3. Reads the day files of a window as rule 4 says.
 
 With BusyBox awk, the sound events of a day:
 
-    awk 'NF == 5 && $3 == "sound" && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+    awk 'NF >= 5 && $3 == "sound" && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
       $5 ~ /^-?[0-9]+$/ && $5 >= -120 && $5 <= 0 { print $1, $2, $4, $5 }' \
       /mnt/mmcblk0p1/raptor/index/2026-12-13.idx
 
 awk reads a last line with no newline as a line, so this does not apply
 rule 1, and a line torn inside `value` (`-1` of `-18`) passes its checks.
 A script that must not take one checks the last byte first:
-`[ -z "$(tail -c 1 FILE)" ]` is true when the last line is whole.
+`[ -z "$(tail -c 1 FILE)" ]` is true when the last line is whole. It does
+not check the extras either.
 
 ## How lines are written and kept
 
@@ -259,9 +269,9 @@ queued, not when it is done: poll `catalog-status`.
 folder could not be read or a day file not written, those days are as they
 were; `stopped`: rmr stopped), `days` (day files written or removed),
 `added` (lines for files that had none), `fixed` (lines replaced by what the
-file says), `removed` (lines dropped: no file, torn, malformed, duplicate),
-`skipped` (unplayable files, no line) and `errors` (files or folders that
-could not be read or written). A day file can be rewritten with all of
+file says), `removed` (lines dropped: no file, torn, malformed, duplicate,
+or an event past the day's limits), `skipped` (unplayable files, no line)
+and `errors` (files or folders that could not be read or written). A day file can be rewritten with all of
 `added`, `fixed` and `removed` at 0: its lines were only put in start
 order, which a rebuild does as it writes a day.
 
@@ -342,8 +352,10 @@ I/O. The job's reads and writes do share the card with the recording.
   are not listed, so none is added for them.
 - `undated.idx` is not touched.
 - A day file a job writes keeps each event line once, as it is, in start
-  order with the file lines. A malformed event line is dropped, and so are
-  the day's events as "An event line" says.
+  order with the file lines. That includes an event whose name or extras
+  this rmr does not know, written by a later one: no recording holds an
+  event, so one dropped here could not be made again. A malformed event
+  line is dropped, and so are the day's events as "An event line" says.
 
 A job opens the root's folder when it starts and does all its reads and
 writes under that folder, so a card put in the slot while it runs is never
@@ -404,6 +416,9 @@ rmr's own writes are appends:
   (seven valid fields, the path short), rule 3 does (not `.mp4`, or no such
   file). On FAT and exFAT the tail of a day file can also read back as zero
   bytes, which rule 2 skips too.
+- An event line names no file to check. One that was cut in its `value` or
+  its extras and then ended this way can read as a whole one, with a short
+  number, a short last value, or fewer extras, and a job keeps it.
 - A day file that rmr had just created can be empty or gone after the cut
   (rule 5).
 - No line is written twice. The catalog does not fsync per line (that

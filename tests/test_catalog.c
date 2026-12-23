@@ -555,6 +555,8 @@ TEST catalog_event_lines(void)
 	bad = ev;
 	bad.stream = "a b";
 	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
+	bad.stream = "main\x01"; /* a job would drop its line */
+	ASSERT(rmr_catalog_write_event(c, &bad) < 0);
 	/* a stream a reader would drop: 64 bytes or more */
 	char longest[80];
 	memset(longest, 's', sizeof(longest));

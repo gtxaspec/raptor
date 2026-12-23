@@ -22,6 +22,9 @@
 #define CAT_DAY_EVENTS 20000 /* event lines a day keeps */
 #define CAT_ROOTS      4     /* storage roots besides the catalog's own */
 
+/* The size of the event lines a day keeps: a job holds them in memory */
+#define CAT_EVENT_SIZE 2097152
+
 /* A parsed line; strings are copies */
 typedef struct {
 	long long start_us, length_us;
@@ -171,7 +174,8 @@ void cat_day_key(const char *rel, char *out, size_t cap);
 void cat_day_name(const char *key, char *out, size_t cap);
 const char *cat_kind_name(rmr_cat_kind_t k);
 bool cat_parse_line(const char *line, rmr_cat_line_t *p);
-/* A whole event line ("start_us length_us sound stream value"), or false */
+/* A whole event line ("start_us length_us event stream value [key=value ...]"),
+ * its name known here or not, or false */
 bool cat_is_event_line(const char *line);
 /* The next complete line of f that fits out; torn, overlong and NUL-holding
  * ones are passed over and counted in *bad (may be NULL). */

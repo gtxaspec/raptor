@@ -12,9 +12,10 @@
  * path (rmr's day folders), or "undated". CATALOG.md has the reader's
  * rules.
  *
- * An event (a mark with no file of its own) is a line of five fields:
+ * An event (a mark with no file of its own) is a line of five fields or
+ * more:
  *
- *   start_us length_us sound stream value
+ *   start_us length_us event stream value [key=value ...]
  *
  * in the day file of its start's local day. Its third field is not a
  * number, so a reader of file lines skips it.
@@ -330,20 +331,43 @@ static bool take_int(const char **s, long long min, long long max, long long *ou
 	return !*end && errno != ERANGE && *out >= min && *out <= max;
 }
 
+/* The form of an event's name and of an extra's key */
+static bool word_ok(const char *s, size_t n)
+{
+	if (!n || !(s[0] >= 'a' && s[0] <= 'z'))
+		return false;
+	for (size_t i = 1; i < n; i++)
+		if (!(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9') && s[i] != '_' &&
+		    s[i] != '-')
+			return false;
+	return true;
+}
+
+/* Any well-formed event, one this rmr does not write included: no
+ * recording holds an event, so one a job drops is gone. */
 bool cat_is_event_line(const char *line)
 {
 	unsigned long long start, length;
 	long long value;
-	char kind[16], stream[64];
+	char kind[16], stream[64], extra[CAT_LINE];
 	const char *s = line;
+	for (const char *p = line; *p; p++)
+		if (iscntrl((unsigned char)*p))
+			return false;
 	if (!take_number(&s, INT64_MAX, &start) || !take_number(&s, INT64_MAX, &length) ||
-	    !take_field(&s, kind, sizeof(kind)) || !take_field(&s, stream, sizeof(stream)) ||
-	    !take_int(&s, -120, 0, &value) || s[strspn(s, " ")])
+	    !take_field(&s, kind, sizeof(kind)) || !word_ok(kind, strlen(kind)) ||
+	    !take_field(&s, stream, sizeof(stream)) || !take_int(&s, INT32_MIN, INT32_MAX, &value))
 		return false;
-	for (size_t i = 0; i < sizeof(ev_names) / sizeof(ev_names[0]); i++)
-		if (!strcmp(kind, ev_names[i]))
-			return true;
-	return false;
+	if (!strcmp(kind, ev_names[RMR_CAT_EV_SOUND]) && (value < -120 || value > 0))
+		return false;
+	while (s[strspn(s, " ")]) {
+		if (!take_field(&s, extra, sizeof(extra)))
+			return false;
+		size_t n = strcspn(extra, "=");
+		if (!word_ok(extra, n) || extra[n] != '=' || !extra[n + 1])
+			return false;
+	}
+	return true;
 }
 
 /* A line with no newline is torn and is not returned */
@@ -858,6 +882,10 @@ int rmr_catalog_write_event(rmr_catalog_t *c, const rmr_cat_event_t *ev)
 			 (long long)ev->length_us, ev_names[ev->kind], ev->stream, ev->value);
 	if (l <= 0 || (size_t)l >= sizeof(line))
 		return -1;
+	line[l - 1] = '\0';
+	if (!cat_is_event_line(line)) /* what a job would drop */
+		return -1;
+	line[l - 1] = '\n';
 	pthread_mutex_lock(&c->append);
 	/* A day keeps CAT_DAY_EVENTS events: past that, rmr writes no more
 	 * to it in this run, and says so once. Counted per day, whichever

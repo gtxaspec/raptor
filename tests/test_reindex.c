@@ -509,7 +509,6 @@ TEST rebuild_keeps_event_lines(void)
 	append("index/2026-12-13.idx", ev);
 	append("index/2026-12-13.idx", ev);				     /* twice */
 	append("index/2026-12-13.idx", "1797120006000000 1 sound main 5\n"); /* peak out of range */
-	append("index/2026-12-13.idx", "1797120006000000 1 bark main -5\n"); /* no such event */
 	/* a day with events and no recording left */
 	append("index/2026-12-12.idx", "1797033600000000 2000000 sound main -30\n");
 
@@ -532,6 +531,78 @@ TEST rebuild_keeps_event_lines(void)
 	s = run_job(c, RMR_CAT_JOB_INDEX);
 	ASSERT_EQ(1, s.last.added);
 	ASSERT_EQ(1, lines_of("index/2026-12-13.idx", "sound main -30"));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+static void count_file(void *ctx, const rmr_cat_row_t *row)
+{
+	if (row->kind == RMR_CAT_SEGMENT)
+		(*(int *)ctx)++;
+}
+
+/* An event of a later rmr, its name or its extras not known here: no
+ * recording holds it, so a job keeps it as it is. Malformed ones go, and
+ * the search for files passes over one of seven fields. */
+TEST events_of_a_later_rmr_are_kept(void)
+{
+	static const char *const keep[] = {
+		"1797120001000000 12000000 motion sub 62 step=2000 s=0,12,62,40,8,0\n",
+		"1797120002000000 9500000 detect sub 87 class=person\n",
+		"1797120003000000 9500000 alert sub 91 class=person zone=front%20door,drive n=2\n",
+		"1797120004000000 0 a-1_b main -2147483648\n",
+		/* a name of 15 bytes, a stream of 63 */
+		"1797120004500000 0 abcdefghijklmno "
+		"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk 2147483647\n",
+		"1797120005000000 2000000 sound main -30 later=1\n",
+	};
+	static const char *const drop[] = {
+		"1797120006000000 1 detect sub\n",		     /* no value */
+		"1797120006000000 1 detect sub high class=person\n", /* not a number */
+		"1797120006000000 1 detect sub 2147483648\n",	     /* over 32 bits */
+		"1797120006000000 1 detect sub 87 person\n",	     /* no key */
+		"1797120006000000 1 detect sub 87 =person\n",	     /* an empty key */
+		"1797120006000000 1 detect sub 87 class=\n",	     /* an empty value */
+		"1797120006000000 1 detect sub 87 Class=person\n",   /* a key's form */
+		"1797120006000000 1 detect sub 87 class=a\tb\n",     /* a control character */
+		"1797120006000000 1 Detect sub 87\n",		     /* a name's form */
+		"1797120006000000 1 abcdefghijklmnop sub 87\n",	     /* a name of 16 */
+		"1797120006000000 1 sound main -121\n",
+		"1797120006000000 1 sound main 5 later=1\n",		    /* sound's own range */
+		"1797120006000000 1 detect sub 87 class=person zone=a b\n", /* a space in a value */
+	};
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	char l[512], want[2048] = "";
+	strcat(want, line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	append("index/2026-12-13.idx", l);
+	for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+		append("index/2026-12-13.idx", keep[i]);
+		strcat(want, keep[i]);
+	}
+	for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); i++)
+		append("index/2026-12-13.idx", drop[i]);
+
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ((int)(sizeof(drop) / sizeof(drop[0])), s.last.removed);
+	ASSERT_STR_EQ(want, slurp("index/2026-12-13.idx"));
+
+	/* an index that rewrites the day keeps them too */
+	record("2026-12-13/00-01-00.mp4", T0 + 60 * SEC, 20, 10, true);
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(0, s.last.removed);
+	for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
+		ASSERT(strstr(slurp("index/2026-12-13.idx"), keep[i]) != NULL);
+
+	rmr_cat_query_t q = {NULL, NULL, -1, 0, INT64_MAX};
+	int files = 0;
+	ASSERT_EQ(2, rmr_catalog_find(c, &q, count_file, &files));
+	ASSERT_EQ(2, files);
 	rmr_catalog_close(c);
 	root_free();
 	PASS();
@@ -599,6 +670,81 @@ TEST too_many_events_never_fail_a_day(void)
 	s = run_job(c, RMR_CAT_JOB_REBUILD);
 	ASSERT_EQ(RMR_CAT_OK, s.last.result);
 	ASSERT_EQ(0, s.last.removed);
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* A job holds a day's events in memory, so their size has a limit too */
+TEST events_past_their_size_are_dropped(void)
+{
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	char l[1024], x[941], path[600];
+	append("index/2026-12-13.idx", line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	memset(x, 'x', sizeof(x) - 1);
+	x[sizeof(x) - 1] = '\0';
+	snprintf(path, sizeof(path), "%s/index/2026-12-13.idx", root);
+	FILE *f = fopen(path, "a");
+	ASSERT(f != NULL);
+	int len = 0;
+	for (int i = 0; i < 3000; i++)
+		len = fprintf(f, "%lld 1 detect sub 87 class=%s\n", (long long)T0 + 1000 + i, x);
+	/* past the limit even a short one goes, and the day's file stays */
+	fprintf(f, "%lld 1 detect sub 87\n", (long long)T0 + 9000);
+	fclose(f);
+	int fit = 2 * 1024 * 1024 / len;
+	ASSERT(fit > 2000 && fit < 3000);
+
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(0, s.last.errors);
+	ASSERT_EQ(3001 - fit, s.last.removed);
+	ASSERT_EQ(1 + fit, big_lines("index/2026-12-13.idx", NULL));
+	ASSERT_EQ(1, big_lines("index/2026-12-13.idx", a));
+	/* and the day is settled */
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_EQ(1 + fit, big_lines("index/2026-12-13.idx", NULL));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* Duplicates take no room: a day of exactly the limit, its first half
+ * there four times, keeps every event */
+TEST duplicate_events_take_no_room(void)
+{
+	root_new();
+	const char *a = "2026-12-13/00-00-00.mp4";
+	record(a, T0, 20, 10, true);
+	char l[1024], x[1024], path[600];
+	append("index/2026-12-13.idx", line(l, sizeof(l), T0, 2 * SEC, a, "segment", "main", "-"));
+	/* a line of 1024 bytes with its newline: 2048 of them are 2 MB */
+	int head = snprintf(l, sizeof(l), "%lld 1 detect sub 87 class=", (long long)T0 + 1000);
+	memset(x, 'x', sizeof(x));
+	x[1023 - head] = '\0';
+	snprintf(path, sizeof(path), "%s/index/2026-12-13.idx", root);
+	FILE *f = fopen(path, "a");
+	ASSERT(f != NULL);
+	for (int i = 0; i < 4 * 1024; i++)
+		fprintf(f, "%lld 1 detect sub 87 class=%s\n", (long long)T0 + 1000 + i % 1024, x);
+	for (int i = 1024; i < 2048; i++)
+		fprintf(f, "%lld 1 detect sub 87 class=%s\n", (long long)T0 + 1000 + i, x);
+	fclose(f);
+
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(3 * 1024, s.last.removed);
+	ASSERT_EQ(1 + 2048, big_lines("index/2026-12-13.idx", NULL));
+	/* one more is past it */
+	append("index/2026-12-13.idx", "1797120009000000 1 detect sub 87\n");
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(1, s.last.removed);
+	ASSERT_EQ(1 + 2048, big_lines("index/2026-12-13.idx", NULL));
 	rmr_catalog_close(c);
 	root_free();
 	PASS();
@@ -1890,7 +2036,10 @@ SUITE(reindex_suite)
 	RUN_TEST(index_without_capture_times_reads_the_name);
 	RUN_TEST(rebuild_repairs_a_damaged_catalog);
 	RUN_TEST(rebuild_keeps_event_lines);
+	RUN_TEST(events_of_a_later_rmr_are_kept);
 	RUN_TEST(too_many_events_never_fail_a_day);
+	RUN_TEST(events_past_their_size_are_dropped);
+	RUN_TEST(duplicate_events_take_no_room);
 	RUN_TEST(unplayable_files_are_skipped_and_remembered);
 	RUN_TEST(open_files_are_left_alone);
 	RUN_TEST(lock_of_a_file_not_yet_written);
