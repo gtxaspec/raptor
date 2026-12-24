@@ -26,13 +26,19 @@
 #define DIRECT_ALIGN  4096	   /* offset, length and address of a direct write */
 #define DIRECT_STAGE  (512 * 1024) /* staged before one direct write (multiple of the above) */
 
-enum { OP_WRITE, OP_PWRITE, OP_SYNC, OP_CLOSE, OP_DIRECT };
+enum { OP_WRITE, OP_PWRITE, OP_SYNC, OP_CLOSE, OP_DIRECT, OP_OPEN };
 
 typedef struct {
 	int fd;
 	int kind;
 	uint32_t len;
-	uint64_t off;
+	union {
+		uint64_t off;
+		struct { /* OP_OPEN */
+			int (*fn)(void *arg);
+			void *arg;
+		} open;
+	};
 } io_op_t;
 
 struct rmr_io {
@@ -285,6 +291,18 @@ static int dio_patch(struct direct *d, struct iovec *iov, int cnt, uint64_t off)
 	return err;
 }
 
+/* Open the file and put it behind the placeholder fd. Returns an errno. */
+static int open_behind(int fd, int (*fn)(void *arg), void *arg)
+{
+	errno = 0;
+	int file = fn(arg);
+	if (file < 0)
+		return errno ? errno : EIO;
+	int err = dup2(file, fd) < 0 ? errno : 0;
+	close(file);
+	return err;
+}
+
 /* Called with the lock held */
 static void hand_to_sync(rmr_io_t *io, int fd, int kind)
 {
@@ -420,7 +438,9 @@ static void *writer(void *arg)
 		/* The producer never writes past rd, so these bytes are ours */
 		int err = 0;
 		struct direct *d = op.kind == OP_DIRECT ? NULL : dio_find(io, op.fd);
-		if (op.kind == OP_DIRECT) {
+		if (op.kind == OP_OPEN) {
+			err = open_behind(op.fd, op.open.fn, op.open.arg);
+		} else if (op.kind == OP_DIRECT) {
 			dio_start(io, op.fd);
 		} else if ((op.kind == OP_WRITE || op.kind == OP_PWRITE) && !failed) {
 			struct iovec iov[2];
@@ -464,8 +484,9 @@ static void *writer(void *arg)
 }
 
 /* Called with the lock held; waits for room, then queues. */
-static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len, uint64_t off)
+static void enqueue(rmr_io_t *io, io_op_t op, const void *data)
 {
+	uint32_t len = op.len;
 	while (io->op_wr - io->op_rd == io->nops || io->size - (io->wr - io->rd) < len)
 		pthread_cond_wait(&io->not_full, &io->lock);
 
@@ -479,8 +500,7 @@ static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t l
 		if (used > io->peak)
 			io->peak = used;
 	}
-	io->ops[io->op_wr & (io->nops - 1)] =
-		(io_op_t){.fd = fd, .kind = kind, .len = len, .off = off};
+	io->ops[io->op_wr & (io->nops - 1)] = op;
 	io->op_wr++;
 	pthread_cond_signal(&io->not_empty);
 }
@@ -501,7 +521,7 @@ static int queue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len,
 	pthread_mutex_lock(&io->lock);
 	int failed = err_get(io, fd);
 	if (!failed)
-		enqueue(io, fd, kind, data, len, off);
+		enqueue(io, (io_op_t){.fd = fd, .kind = kind, .len = len, .off = off}, data);
 	pthread_mutex_unlock(&io->lock);
 	return failed ? -1 : 0;
 }
@@ -586,6 +606,17 @@ void rmr_io_destroy(rmr_io_t *io)
 	free(io);
 }
 
+int rmr_io_open(rmr_io_t *io, int (*open_file)(void *arg), void *arg)
+{
+	int fd = open("/dev/null", O_WRONLY);
+	if (fd < 0)
+		return -1;
+	pthread_mutex_lock(&io->lock);
+	enqueue(io, (io_op_t){.fd = fd, .kind = OP_OPEN, .open = {open_file, arg}}, NULL);
+	pthread_mutex_unlock(&io->lock);
+	return fd;
+}
+
 int rmr_io_write(rmr_io_t *io, int fd, const void *buf, uint32_t len)
 {
 	if (len == 0)
@@ -620,7 +651,7 @@ void rmr_io_close(rmr_io_t *io, int fd)
 	if (fd < 0)
 		return;
 	pthread_mutex_lock(&io->lock);
-	enqueue(io, fd, OP_CLOSE, NULL, 0, 0);
+	enqueue(io, (io_op_t){.fd = fd, .kind = OP_CLOSE}, NULL);
 	pthread_mutex_unlock(&io->lock);
 }
 

@@ -189,8 +189,8 @@ int rmr_storage_open_file(rmr_storage_t *st, int64_t rt_us, const char *suffix, 
 					path_out_size);
 }
 
-int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
-			     char *path_out, int path_out_size)
+int rmr_storage_name_file_at(const rmr_storage_t *st, int64_t rt_us, int utc_off_s,
+			     const char *suffix, char *path_out, int path_out_size)
 {
 	if (!st)
 		return -1;
@@ -199,19 +199,46 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 	struct tm tm;
 	gmtime_r(&t, &tm);
 
-	/* {base}/YYYY-MM-DD/[HH/] */
+	/* {base}/YYYY-MM-DD/[HH/]HH-MM-SS[_<suffix>].mp4 */
 	char dir[320];
 	int dn = snprintf(dir, sizeof(dir), "%s/%04d-%02d-%02d", st->base_path, tm.tm_year + 1900,
 			  tm.tm_mon + 1, tm.tm_mday);
 	if (st->hour_dirs && dn > 0 && (size_t)dn < sizeof(dir))
 		snprintf(dir + dn, sizeof(dir) - (size_t)dn, "/%02d", tm.tm_hour);
-	rss_mkdir_p(dir);
 
-	/* Filename: HH-MM-SS.mp4, HH-MM-SS_<suffix>.mp4. A name already taken
-	 * (a resume within the same second, whose predecessor may still have
-	 * writes queued on the writer thread) gets .1 to .9 before .mp4:
-	 * truncating it would mix the two files in one inode. */
 	bool tagged = suffix && suffix[0];
+	int n = snprintf(path_out, path_out_size, "%s/%02d-%02d-%02d%s%s.mp4", dir, tm.tm_hour,
+			 tm.tm_min, tm.tm_sec, tagged ? "_" : "", tagged ? suffix : "");
+	return n > 0 && n < path_out_size ? 0 : -1;
+}
+
+int rmr_storage_create_file(rmr_storage_t *st, char *path, int path_size)
+{
+	char want[320];
+	int stem = snprintf(want, sizeof(want), "%s", path) - (int)strlen(".mp4");
+	char *slash = strrchr(want, '/');
+	if (!st || !slash || stem <= 0 || stem >= (int)(sizeof(want) - strlen(".mp4"))) {
+		errno = EINVAL;
+		return -1;
+	}
+	/* The day and hour only, never the root: a card unmounted since the
+	 * caller checked it would get its mount point filled instead */
+	*slash = '\0';
+	if (mkdir(want, 0755) != 0 && errno == ENOENT && st->hour_dirs) {
+		char *hour = strrchr(want, '/');
+		if (hour) {
+			*hour = '\0';
+			mkdir(want, 0755);
+			*hour = '/';
+			mkdir(want, 0755);
+		}
+	}
+	*slash = '/';
+
+	/* A name already taken (a resume within the same second, whose
+	 * predecessor may still have writes queued on the writer thread)
+	 * gets .1 to .9 before .mp4: truncating it would mix the two files
+	 * in one inode. */
 	int fd = -1;
 	for (int n = 0; n < 10; n++) {
 		char dup[3] = "";
@@ -219,16 +246,17 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 			dup[0] = '.';
 			dup[1] = (char)('0' + n);
 		}
-		snprintf(path_out, path_out_size, "%s/%02d-%02d-%02d%s%s%s.mp4", dir, tm.tm_hour,
-			 tm.tm_min, tm.tm_sec, tagged ? "_" : "", tagged ? suffix : "", dup);
-		fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		snprintf(path, path_size, "%.*s%s.mp4", stem, want, dup);
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
 		if (fd < 0 && errno == ENOSPC && rmr_storage_enforce_limit(st) > 0)
-			fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
 		if (fd >= 0 || errno != EEXIST)
 			break;
 	}
 	if (fd < 0) {
-		RSS_ERROR("failed to open segment: %s: %m", path_out);
+		int err = errno;
+		RSS_ERROR("failed to open segment: %s: %m", path);
+		errno = err;
 		return fd;
 	}
 	struct stat sb;
@@ -243,6 +271,15 @@ int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, co
 		pthread_mutex_unlock(&st->made_lock);
 	}
 	return fd;
+}
+
+int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
+			     char *path_out, int path_out_size)
+{
+	if (rmr_storage_name_file_at(st, rt_us, utc_off_s, suffix, path_out, path_out_size) < 0)
+		return -1;
+	rss_mkdir_p(st->base_path);
+	return rmr_storage_create_file(st, path_out, path_out_size);
 }
 
 int rmr_storage_open_segment(rmr_storage_t *st, char *path_out, int path_out_size)
