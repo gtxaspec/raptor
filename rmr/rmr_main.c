@@ -337,6 +337,16 @@ static bool segment_opened(rmr_track_t *t)
 	return true;
 }
 
+/* Recording ended before a create worked again: a lock still waiting for its
+ * file is given up, not left for whatever is recorded next */
+static void lock_due_drop(rmr_track_t *t)
+{
+	if (!t->segment_lock_due || open_pending(&t->segment_open))
+		return;
+	RSS_WARN("%s: a lock's file was never created, the lock for it is dropped", t->ring_name);
+	t->segment_lock_due = false;
+}
+
 /* The segment being written and the one before it, on every track */
 static int lock_now(rmr_state_t *st, int after_sec)
 {
@@ -540,11 +550,12 @@ static void close_clip(rmr_track_t *t)
 	}
 	if (t->clip_fd >= 0) {
 		wait_open(&t->clip_open);
-		clip_opened(t);
+		bool created = clip_opened(t);
 		atomic_store(&t->clip_open.state, RMR_OPEN_NONE);
 		rmr_io_close(st->io, t->clip_fd);
-		RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
-			  t->clip_bytes);
+		if (created)
+			RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
+				  t->clip_bytes);
 		t->clip_fd = -1;
 		rmr_storage_request_cleanup(st->clip_storage);
 	}
@@ -1364,6 +1375,8 @@ static void track_housekeep(rmr_state_t *st, rmr_track_t *t, bool rec, bool clip
 		if (is_primary(t))
 			RSS_INFO("recording stopped");
 	}
+	if (t->segment_lock_due && !t->mux && !(rec && rmr_storage_available(st->storage)))
+		lock_due_drop(t);
 	if (!clip_want)
 		t->clip_wait_key = false;
 	if (t->clip_mux && !clip_want && !open_pending(&t->clip_open))
@@ -1832,6 +1845,7 @@ static void close_all_files(rmr_state_t *st)
 	for (int i = 0; i < st->track_count; i++) {
 		if (st->tracks[i].mux)
 			close_segment(&st->tracks[i]);
+		lock_due_drop(&st->tracks[i]);
 		if (st->tracks[i].clip_mux)
 			close_clip(&st->tracks[i]);
 	}

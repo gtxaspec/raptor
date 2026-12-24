@@ -606,7 +606,7 @@ if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthrea
 	ASAN_RT="$(ldd "$OUT/rmr" 2> /dev/null | awk '/libasan|libtsan/{print $3; exit}')"
 	mkdir -p "$WORK/nocreate"
 	base_conf "$WORK/nocreate" > "$WORK/nocreate.conf"
-	printf 'mode = continuous\nstream = 0\n\n[log]\nlevel = debug\n' >> "$WORK/nocreate.conf"
+	printf 'mode = both\nstream = 0\n\n[log]\nlevel = debug\n' >> "$WORK/nocreate.conf"
 	touch "$WORK/create-fails"
 	LD_PRELOAD="$ASAN_RT $SHIM" SLOW_CREATE_MS=60 CREATE_FAIL_FLAG="$WORK/create-fails" start rmr-nocreate "$OUT/rmr" -c "$WORK/nocreate.conf" -f -d
 	RMR_PID=$LAST_PID
@@ -614,8 +614,12 @@ if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthrea
 	# (60 ms after it was asked for) and the main loop noticing
 	T0=$SECONDS
 	while [ $((SECONDS - T0)) -lt 20 ] && [ "$(grep -c "failed to open segment" "$WORK/rmr-nocreate.log")" -lt 6 ]; do
-		for _ in 1 2 3 4; do ev lock & done
-		wait $(jobs -p | tail -n 4)
+		LOCKS=()
+		for _ in 1 2 3 4; do
+			ev lock &
+			LOCKS+=($!)
+		done
+		wait "${LOCKS[@]}"
 	done
 	N=$(grep -c "failed to open segment" "$WORK/rmr-nocreate.log")
 	[ "$N" -ge 6 ] && [ "$(st_get "d['recording']")" = "True" ] &&
@@ -624,6 +628,40 @@ if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthrea
 	rm -f "$WORK/create-fails"
 	wait_for 5 "d['file'] and d['frames'] > 25" && pass "recording starts once files can be created" ||
 		fail "no recording after the creates work: $(status)"
+	# Recording ends with a lock still waiting for its file: it is given up,
+	# and the clip that was never created is not logged as closed
+	GIVEN_UP="a lock's file was never created"
+	touch "$WORK/create-fails"
+	ev start
+	T0=$SECONDS
+	while [ $((SECONDS - T0)) -lt 20 ] && ! grep -q "$GIVEN_UP" "$WORK/rmr-nocreate.log"; do
+		ev enable
+		LOCKS=()
+		for _ in 1 2 3 4 5 6; do
+			ev lock &
+			LOCKS+=($!)
+		done
+		wait "${LOCKS[@]}"
+		sleep 0.0$((RANDOM % 10))
+		ev disable
+		sleep 0.2
+	done
+	ev stop
+	wait_for 5 "not d['clip']" || fail "clip still wanted after stop: $(status)"
+	grep -q "$GIVEN_UP" "$WORK/rmr-nocreate.log" && pass "a lock whose file never came ends with the recording" ||
+		fail "the lock was not given up"
+	N=$(grep -c "failed to open segment: .*/clips/" "$WORK/rmr-nocreate.log")
+	C=$(grep -c "motion clip closed" "$WORK/rmr-nocreate.log")
+	[ "$N" -ge 1 ] && [ "$C" -eq 0 ] && pass "a clip that was never created is not logged as closed" ||
+		fail "$N failed clip creates, $C clips logged as closed"
+	rm -f "$WORK/create-fails"
+	ev enable
+	wait_for 5 "d['file'] and d['frames'] > 25" || fail "no recording after enable: $(status)"
+	F=$(st_get "d['file']")
+	case "$F" in
+		*/locked/* | "") fail "a lock from before the stop reached a later file: ${F:-none}" ;;
+		*) pass "the next recording is not locked" ;;
+	esac
 	kill "$RMR_PID"
 	wait "$RMR_PID" 2> /dev/null
 else
