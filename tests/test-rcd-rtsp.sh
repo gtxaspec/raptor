@@ -70,10 +70,18 @@ PY
 }
 frame "$WORK/a.h264" h264 25 "$WORK/a.frm" || exit 1
 frame "$WORK/b.hevc" hevc 15 "$WORK/b.frm" || exit 1
+# still noise: keyframes over 1 MB, the frames between them tiny
+ffmpeg -v error -f lavfi -i "color=gray:size=1920x1080:rate=5,noise=alls=100" -frames:v 1 -pix_fmt yuv420p \
+	"$WORK/noise.png" || exit 1
+ffmpeg -v error -loop 1 -framerate 5 -i "$WORK/noise.png" -frames:v 10 -pix_fmt yuv420p \
+	-c:v libx264 -preset ultrafast -qp 14 -bf 0 -g 5 -x264-params repeat-headers=1 -f h264 "$WORK/big.h264" || exit 1
+frame "$WORK/big.h264" h264 5 "$WORK/big.frm" || exit 1
 
-"$OUT/ringfeed" 600 main:0:320:240:25:64:2048:"$WORK/a.frm" sub:1:320:240:15:64:1024:"$WORK/b.frm" \
+# ringfeed frees nothing when it is stopped early
+ASAN_OPTIONS="log_path=$WORK/asan:detect_leaks=0" "$OUT/ringfeed" 600 main:0:320:240:25:64:2048:"$WORK/a.frm" sub:1:320:240:15:64:1024:"$WORK/b.frm" \
 	> "$WORK/ringfeed.log" 2>&1 &
 PIDS+=($!)
+FEED_PID=$!
 sleep 1
 
 cat > "$WORK/cam.conf" << EOF
@@ -257,6 +265,31 @@ case "$ERR" in
 *) fail "wrong login reported: '$ERR'" ;;
 esac
 grep -q "t3st-only\|wrong@" "$WORK/rcd.log" && fail "credentials in rcd's log" || pass "no credentials in rcd's log"
+
+# a keyframe larger than the ring is counted, and the small frames still arrive
+kill "$CAM_PID" "$FEED_PID" 2> /dev/null
+wait "$CAM_PID" "$FEED_PID" 2> /dev/null
+"$OUT/ringfeed" 60 main:0:1920:1080:5:16:16384:"$WORK/big.frm" > "$WORK/ringfeed-big.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+cam_start || fail "fake camera restart, large keyframes"
+sed -i '/^\[camera2\]/,$d; s/^sub = false/&\nmain_frame_kb = 8192\nmain_data_mb = 1/' "$WORK/raptor.conf"
+reconfig "rtsp://nvr:t3st-only@127.0.0.1:18554/stream0"
+wait_state 1 streaming 10 || fail "streaming with large keyframes"
+sleep 4
+KEYS=$(cam_field 1 streams.0.keyframes)
+DROP=$(cam_field 1 streams.0.dropped)
+FRAMES=$(cam_field 1 streams.0.frames)
+if [ "$KEYS" = 0 ] && [ "${DROP:-0}" -gt 0 ]; then
+	pass "keyframes over the ring size counted as dropped ($DROP)"
+else
+	fail "keyframes over the ring size: keyframes ${KEYS:-?}, dropped ${DROP:-?}"
+fi
+PUB=$("$OUT/ringdump" s1_main 2>&1 | sed -n 's/.*drop_publish=\([0-9]*\).*/\1/p')
+[ "${PUB:-0}" -gt 0 ] && pass "and in the ring's drop_publish ($PUB)" || fail "refused frames not counted in the ring"
+[ "${FRAMES:-0}" -gt 0 ] && pass "frames that fit are still published ($FRAMES)" || fail "no frame published"
+N=$(grep -c "the ring refused it" "$WORK/rcd.log")
+[ "$N" -ge 1 ] && [ "$N" -le 2 ] && pass "refused frames logged, not once each ($N)" || fail "refused frames logged $N times"
 
 kill "$RCD_PID" "$CAM_PID" 2> /dev/null
 wait "$RCD_PID" "$CAM_PID" 2> /dev/null

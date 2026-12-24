@@ -56,6 +56,7 @@ typedef struct {
 	rcd_seq_t seq;	   /* runs on, so a reconnect gap counts as loss */
 	bool info_set;
 	int64_t last_frame_us;
+	int64_t last_refused_us; /* last warning about a frame the ring refused */
 	_Atomic uint32_t frames, keyframes, dropped;
 	_Atomic uint64_t bytes;
 } rcd_stream_t;

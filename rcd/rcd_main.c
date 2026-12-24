@@ -47,6 +47,7 @@
 #define RCD_STALL_US	3000000
 #define RCD_UTC_US	5000000
 #define RCD_RETRY_US	2000000
+#define RCD_REFUSED_WARN_US 5000000 /* at most one warning per stream in this time */
 #define RCD_POWER_AFTER 3 /* failed sessions in a row before a power cycle */
 
 extern char **environ;
@@ -238,12 +239,25 @@ void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64
 	}
 	uint16_t nal = h265 ? (key ? RSS_NAL_H265_IDR : RSS_NAL_H265_SLICE)
 			    : (key ? RSS_NAL_H264_IDR : RSS_NAL_H264_SLICE);
-	rss_ring_publish_iov(s->ring, iov, n, ts, nal, key ? 1 : 0, seq);
-
 	uint64_t bytes = 0;
 	for (uint32_t k = 0; k < n; k++)
 		bytes += iov[k].length;
-	s->last_frame_us = now;
+	s->last_frame_us = now; /* the camera is alive, whatever the ring says */
+
+	int ret = rss_ring_publish_iov(s->ring, iov, n, ts, nal, key ? 1 : 0, seq);
+	if (ret != 0) {
+		atomic_fetch_add(&s->dropped, 1);
+		rss_ring_report_drop(s->ring, seq);
+		if (s->last_refused_us == 0 || now - s->last_refused_us > RCD_REFUSED_WARN_US) {
+			s->last_refused_us = now;
+			RSS_WARN("camera%d: %s: %llu byte %s dropped, the ring refused it (%d, "
+				 "%s_data_mb = %d)",
+				 c->index, stream_name[idx], (unsigned long long)bytes,
+				 key ? "keyframe" : "frame", ret, stream_name[idx],
+				 c->data_mb[idx]);
+		}
+		return;
+	}
 	atomic_fetch_add(&s->frames, 1);
 	atomic_fetch_add(&s->bytes, bytes);
 	if (key)
