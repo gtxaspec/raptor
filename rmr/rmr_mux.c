@@ -1035,6 +1035,10 @@ int rmr_mux_write_audio(rmr_mux_t *mux, const rmr_audio_sample_t *sample)
 {
 	if (!mux || !sample || !sample->data || !sample->size)
 		return -1;
+	/* The header was written without an audio track: its fragments would name
+	 * a track the file does not have. */
+	if (!mux->has_audio)
+		return -1;
 	if (mux->a_count >= MUX_MAX_SAMPLES)
 		return -1;
 
