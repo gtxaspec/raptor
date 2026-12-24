@@ -59,7 +59,8 @@ static int queue_write(rmr_state_t *st, int fd, const void *buf, uint32_t len, u
 	return 0;
 }
 
-/* A storage call on the main loop longer than this starves the rings */
+/* A storage call longer than this starves the rings on the main loop, and
+ * eats into the write buffer on the writer thread */
 #define SLOW_STORAGE_US 200000
 
 static void slow_storage(const char *what, const char *path, int64_t t0)
@@ -229,6 +230,68 @@ static void setup_mux_tracks(rmr_mux_t *mux, const rmr_track_t *t)
 	}
 }
 
+/* ── Creating files ── */
+
+/* On the writer thread: a create reads and writes the card's directory,
+ * which takes tens of milliseconds and up to a second on a busy card */
+static int create_file(void *arg)
+{
+	rmr_file_open_t *o = arg;
+	int64_t t0 = rss_timestamp_us();
+	int fd = rmr_storage_create_file(o->storage, o->path, sizeof(o->path));
+	int err = errno;
+	slow_storage("open", o->path, t0);
+	atomic_store(&o->state, fd >= 0 ? RMR_OPEN_DONE : RMR_OPEN_FAILED);
+	errno = err;
+	return fd;
+}
+
+/* Queue the create of the file named for rt_us. Returns the descriptor to
+ * write it through, or -1; path_out has the name asked for. */
+static int queue_open(rmr_state_t *st, rmr_file_open_t *o, rmr_storage_t *storage, int64_t rt_us,
+		      int utc_off_s, const char *tag, char *path_out, size_t path_out_size)
+{
+	o->storage = storage;
+	if (rmr_storage_name_file_at(storage, rt_us, utc_off_s, tag, o->path, sizeof(o->path)) <
+	    0) {
+		RSS_ERROR("failed to open segment: path too long: %s", o->path);
+		return -1;
+	}
+	snprintf(path_out, path_out_size, "%s", o->path);
+	atomic_store(&o->state, RMR_OPEN_PENDING);
+	int fd = rmr_io_open(st->io, create_file, o);
+	if (fd < 0) {
+		RSS_ERROR("failed to open segment: %s: %m", o->path);
+		atomic_store(&o->state, RMR_OPEN_NONE);
+	}
+	return fd;
+}
+
+static bool open_pending(rmr_file_open_t *o)
+{
+	return atomic_load(&o->state) == RMR_OPEN_PENDING;
+}
+
+/* The outcome of a create: RMR_OPEN_DONE once, RMR_OPEN_FAILED until the
+ * file is closed, else RMR_OPEN_NONE. */
+static int take_open(rmr_file_open_t *o)
+{
+	int state = atomic_load(&o->state);
+	if (state == RMR_OPEN_PENDING)
+		return RMR_OPEN_NONE;
+	if (state == RMR_OPEN_DONE)
+		atomic_store(&o->state, RMR_OPEN_NONE);
+	return state;
+}
+
+/* Before a file closes for good (shutdown, a storage or stream gone): its
+ * name is still to come. Closes that can wait are put off instead. */
+static void wait_open(rmr_file_open_t *o)
+{
+	while (open_pending(o))
+		usleep(5000);
+}
+
 /* ── Locking: protect recordings from loop deletion ── */
 
 /* Moves one recording into the locked tree; *locked set when it is there.
@@ -251,14 +314,41 @@ static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
 	return r == 0;
 }
 
+/* When the segment's file is there: take the name it got, report it, and lock
+ * it when a lock came before it. False when it could not be created. */
+static bool segment_opened(rmr_track_t *t)
+{
+	rmr_state_t *st = t->st;
+	int state = take_open(&t->segment_open);
+	if (state == RMR_OPEN_DONE) {
+		snprintf(t->segment_path, sizeof(t->segment_path), "%s", t->segment_open.path);
+		RSS_INFO("recording segment: %s", t->segment_path);
+		if (t->segment_lock_due || t->segment_start_rt_us <= st->lock_until_rt_us)
+			lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
+		if (t->segment_lock_due)
+			rmr_storage_request_cleanup(st->lock_storage);
+		t->segment_lock_due = false;
+	} else if (state == RMR_OPEN_FAILED) {
+		/* a lock that came for it goes to the next one */
+		t->segment_path[0] = '\0';
+		t->frames_written = 0;
+		return false;
+	}
+	return true;
+}
+
 /* The segment being written and the one before it, on every track */
 static int lock_now(rmr_state_t *st, int after_sec)
 {
 	int n = 0;
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux &&
-		    lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked))
+		segment_opened(t);
+		if (open_pending(&t->segment_open)) {
+			t->segment_lock_due = true; /* once it is there */
+			n++;
+		} else if (t->mux && lock_file(st, t->segment_path, sizeof(t->segment_path),
+					       &t->segment_locked))
 			n++;
 		if (lock_file(st, t->prev_path, sizeof(t->prev_path), &t->prev_locked))
 			n++;
@@ -293,17 +383,17 @@ static int start_segment(rmr_track_t *t)
 	int64_t now_rt = rss_wallclock_us();
 	int64_t name_rt = rmr_name_stamp_take(&st->segment_name, &t->segment_stamp, now_rt, now_rt,
 					      rmr_storage_next_boundary(now_rt, seg_len));
-	int64_t t0 = rss_timestamp_us();
 	tz_note(st, st->segment_name.utc_off_s);
-	int fd = rmr_storage_open_file_at(st->storage, name_rt, st->segment_name.utc_off_s, t->tag,
-					  t->segment_path, sizeof(t->segment_path));
-	slow_storage("open", t->segment_path, t0);
+	int fd = queue_open(st, &t->segment_open, st->storage, name_rt, st->segment_name.utc_off_s,
+			    t->tag, t->segment_path, sizeof(t->segment_path));
 	if (fd < 0)
 		return -1;
 
 	t->mux = rmr_mux_create(direct_write, t);
 	if (!t->mux) {
-		rmr_storage_close_segment(fd);
+		wait_open(&t->segment_open);
+		atomic_store(&t->segment_open.state, RMR_OPEN_NONE);
+		rmr_io_close(st->io, fd);
 		return -1;
 	}
 
@@ -323,10 +413,6 @@ static int start_segment(rmr_track_t *t)
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
 	t->segment_locked = false;
-
-	RSS_INFO("recording segment: %s", t->segment_path);
-	if (now_rt <= st->lock_until_rt_us)
-		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
 	return 0;
 }
 
@@ -356,12 +442,17 @@ static void close_segment_inner(rmr_track_t *t)
 	t->segment_fd = -1;
 
 	if (fd >= 0) {
-		snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
-		t->prev_locked = t->segment_locked;
+		wait_open(&t->segment_open);
+		segment_opened(t);
+		atomic_store(&t->segment_open.state, RMR_OPEN_NONE);
+		if (t->segment_path[0]) { /* else it was never created */
+			snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
+			t->prev_locked = t->segment_locked;
+			RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
+				  t->segment_path, t->frames_written, t->bytes_written);
+		}
 		t->segment_locked = false;
 		rmr_io_close(st->io, fd);
-		RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
-			  t->segment_path, t->frames_written, t->bytes_written);
 	}
 }
 
@@ -378,14 +469,16 @@ static int open_clip(rmr_track_t *t)
 		st->clip_length_sec > 0 ? now + (int64_t)st->clip_length_sec * 1000000 : INT64_MAX;
 	int64_t name_rt =
 		rmr_name_stamp_take(&st->clip_name, &t->clip_stamp, now, rss_wallclock_us(), until);
-	int fd = rmr_storage_open_file_at(st->clip_storage, name_rt, st->clip_name.utc_off_s,
-					  t->tag, t->clip_path, sizeof(t->clip_path));
+	int fd = queue_open(st, &t->clip_open, st->clip_storage, name_rt, st->clip_name.utc_off_s,
+			    t->tag, t->clip_path, sizeof(t->clip_path));
 	if (fd < 0)
 		return -1;
 
 	t->clip_mux = rmr_mux_create(clip_write, t);
 	if (!t->clip_mux) {
-		rmr_storage_close_segment(fd);
+		wait_open(&t->clip_open);
+		atomic_store(&t->clip_open.state, RMR_OPEN_NONE);
+		rmr_io_close(st->io, fd);
 		return -1;
 	}
 
@@ -414,9 +507,18 @@ static int open_clip(rmr_track_t *t)
 		if (st->tele_hist[i % 8].ts_us >= since)
 			gps_write(t->clip_mux, clip_write, &t->clip_bytes, t,
 				  &st->tele_hist[i % 8]);
-
-	RSS_INFO("motion clip started: %s", t->clip_path);
 	return 0;
+}
+
+/* As segment_opened, for the clip */
+static bool clip_opened(rmr_track_t *t)
+{
+	int state = take_open(&t->clip_open);
+	if (state == RMR_OPEN_DONE) {
+		snprintf(t->clip_path, sizeof(t->clip_path), "%s", t->clip_open.path);
+		RSS_INFO("motion clip started: %s", t->clip_path);
+	}
+	return state != RMR_OPEN_FAILED;
 }
 
 static void clip_replay_step(rmr_track_t *t, bool force);
@@ -437,6 +539,9 @@ static void close_clip(rmr_track_t *t)
 		t->clip_mux = NULL;
 	}
 	if (t->clip_fd >= 0) {
+		wait_open(&t->clip_open);
+		clip_opened(t);
+		atomic_store(&t->clip_open.state, RMR_OPEN_NONE);
 		rmr_io_close(st->io, t->clip_fd);
 		RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
 			  t->clip_bytes);
@@ -1011,7 +1116,13 @@ static void io_service(rmr_state_t *st)
 	int err;
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->segment_fd >= 0 && (err = rmr_io_error(st->io, t->segment_fd)) != 0) {
+		/* The write error first: a failed create sets its state before
+		 * the error, so it is never taken for a full card. The error is
+		 * logged; the next keyframe tries again. */
+		err = t->segment_fd >= 0 ? rmr_io_error(st->io, t->segment_fd) : 0;
+		if (!segment_opened(t)) {
+			close_segment(t);
+		} else if (err) {
 			RSS_ERROR("recording write failed: %s", strerror(err));
 			/* Looping, the next keyframe's open makes room or fails
 			 * on its own; stopping here would end recording for good. */
@@ -1022,7 +1133,12 @@ static void io_service(rmr_state_t *st)
 			}
 			close_segment(t);
 		}
-		if (t->clip_fd >= 0 && (err = rmr_io_error(st->io, t->clip_fd)) != 0) {
+		err = t->clip_fd >= 0 ? rmr_io_error(st->io, t->clip_fd) : 0;
+		if (!clip_opened(t)) {
+			t->replaying = false;
+			t->clip_wait_key = true;
+			close_clip(t);
+		} else if (err) {
 			RSS_ERROR("clip write failed: %s", strerror(err));
 			close_clip(t);
 		}
@@ -1243,20 +1359,23 @@ static bool clip_wanted(rmr_state_t *st)
  * never reaches its next keyframe, so its files end at their period. */
 static void track_housekeep(rmr_state_t *st, rmr_track_t *t, bool rec, bool clip_want)
 {
-	if (t->mux && !rec) {
+	if (t->mux && !rec && !open_pending(&t->segment_open)) {
 		close_segment(t);
 		if (is_primary(t))
 			RSS_INFO("recording stopped");
 	}
-	if (t->clip_mux && !clip_want)
+	if (!clip_want)
+		t->clip_wait_key = false;
+	if (t->clip_mux && !clip_want && !open_pending(&t->clip_open))
 		close_clip(t);
 	if (t->ring && !t->idle)
 		return;
-	if (t->mux && rss_wallclock_us() >= t->segment_boundary_rt_us) {
+	if (t->mux && !open_pending(&t->segment_open) &&
+	    rss_wallclock_us() >= t->segment_boundary_rt_us) {
 		close_segment(t);
 		rmr_storage_request_cleanup(st->storage);
 	}
-	if (t->clip_mux && st->clip_length_sec > 0 &&
+	if (t->clip_mux && !open_pending(&t->clip_open) && st->clip_length_sec > 0 &&
 	    rss_timestamp_us() - t->clip_start_us >= (int64_t)st->clip_length_sec * 1000000)
 		close_clip(t);
 }
@@ -1312,7 +1431,8 @@ static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
 		if (meta->is_key) {
 			segment_flush(t);
 			t->frames_since_flush = 0;
-			if (rmr_storage_should_rotate_at(st->storage, t->segment_start_rt_us,
+			if (!open_pending(&t->segment_open) &&
+			    rmr_storage_should_rotate_at(st->storage, t->segment_start_rt_us,
 							 now_rt)) {
 				close_segment(t);
 				rmr_storage_request_cleanup(st->storage);
@@ -1365,9 +1485,10 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 	rmr_state_t *st = t->st;
 
 	/* Start clip with pre-buffer */
-	if (clip_want && !t->clip_mux && rmr_storage_available(st->clip_storage)) {
-		if (open_clip_with_prebuffer(t) == 0)
-			RSS_INFO("motion clip active");
+	if (clip_want && !t->clip_mux && (meta->is_key || !t->clip_wait_key) &&
+	    rmr_storage_available(st->clip_storage)) {
+		t->clip_wait_key = false;
+		open_clip_with_prebuffer(t);
 	}
 	if (!t->clip_mux)
 		return;
@@ -1389,7 +1510,7 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 		clip_write_video(t, mux_data, mux_len, meta->timestamp, meta->is_key);
 
 	/* Check clip length cap */
-	if (st->clip_length_sec > 0) {
+	if (st->clip_length_sec > 0 && !open_pending(&t->clip_open)) {
 		int64_t elapsed = rss_timestamp_us() - t->clip_start_us;
 		if (elapsed >= (int64_t)st->clip_length_sec * 1000000) {
 			close_clip(t);

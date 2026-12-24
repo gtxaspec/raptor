@@ -213,6 +213,40 @@ TEST storage_open_file_suffix(void)
 	PASS();
 }
 
+/* A file named while the card was there and created after it went: the
+ * create fails, and leaves nothing on the file system below the mount */
+TEST storage_create_file_never_makes_the_root(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	for (int hours = 0; hours < 2; hours++) {
+		rmr_storage_config_t cfg = {
+			.base_path = dir, .segment_minutes = 1, .hour_dirs = hours};
+		rmr_storage_t *st = rmr_storage_create(&cfg);
+		ASSERT(st);
+		char path[256];
+		ASSERT_EQ(0, rmr_storage_name_file_at(st, local_rt_us(16, 59, 0, 22), 0, "R", path,
+						      sizeof(path)));
+		ASSERT_EQ(0, rmdir(dir));
+		errno = 0;
+		ASSERT_EQ(-1, rmr_storage_create_file(st, path, sizeof(path)));
+		ASSERT_EQ(ENOENT, errno);
+		ASSERT_EQ(-1, access(dir, F_OK));
+		/* back again: the same name is created, its directories too */
+		ASSERT_EQ(0, mkdir(dir, 0755));
+		int fd = rmr_storage_create_file(st, path, sizeof(path));
+		ASSERT(fd >= 0);
+		close(fd);
+		char cmd[600];
+		snprintf(cmd, sizeof(cmd), "rm -rf '%s'/*", dir);
+		if (system(cmd) != 0)
+			FAIL();
+		rmr_storage_destroy(st);
+	}
+	rmdir(dir);
+	PASS();
+}
+
 /* A resume in the same second must not truncate the file it follows */
 TEST storage_open_file_never_truncates(void)
 {
@@ -1198,6 +1232,7 @@ SUITE(storage_suite)
 	RUN_TEST(storage_refuses_rootfs_autocreate);
 	RUN_TEST(storage_open_file_suffix);
 	RUN_TEST(storage_open_file_never_truncates);
+	RUN_TEST(storage_create_file_never_makes_the_root);
 	RUN_TEST(storage_name_stamp_pairs_tracks);
 	RUN_TEST(storage_name_stamp_never_reuses_own);
 	RUN_TEST(storage_name_stamp_holds_zone);

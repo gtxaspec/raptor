@@ -4,13 +4,14 @@
  * The recorder's main loop reads frames from the ring; a write, sync
  * or close that stalls on the storage (an SD card erasing, an NFS
  * server) must not stall that loop, or the ring overflows and frames
- * are lost. Operations queue in order behind a preallocated byte ring
- * and run on one writer thread: data reaches each file in the order
- * it was queued, and a sync or close covers everything queued before
- * it. Syncs and closes run on a second thread, in the order queued,
- * so a slow flush never holds up the writes behind it. A full queue
- * blocks the caller -- the ring then absorbs the stall for as long as
- * its own depth allows.
+ * are lost. Creating a file reads and writes the card too, so it is
+ * queued like the rest. Operations queue in order behind a
+ * preallocated byte ring and run on one writer thread: data reaches
+ * each file in the order it was queued, and a sync or close covers
+ * everything queued before it. Syncs and closes run on a second
+ * thread, in the order queued, so a slow flush never holds up the
+ * writes behind it. A full queue blocks the caller -- the ring then
+ * absorbs the stall for as long as its own depth allows.
  */
 
 #ifndef RMR_IO_H
@@ -25,6 +26,13 @@ rmr_io_t *rmr_io_create(uint32_t buffer_bytes);
 
 /* Drains the queue, then stops the thread. */
 void rmr_io_destroy(rmr_io_t *io);
+
+/* Queue the opening of a file. open_file(arg) runs on the writer thread and
+ * returns a descriptor, or -1 with errno set; arg must live until it has.
+ * Returns at once the descriptor to queue the file's writes, syncs and
+ * close on: a placeholder that becomes the file when the open runs, or -1.
+ * A failed open is the descriptor's error (rmr_io_error). */
+int rmr_io_open(rmr_io_t *io, int (*open_file)(void *arg), void *arg);
 
 /* Queue a copy of buf for write(fd). Returns -1 when fd has failed. */
 int rmr_io_write(rmr_io_t *io, int fd, const void *buf, uint32_t len);

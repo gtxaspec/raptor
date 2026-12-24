@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -406,6 +407,79 @@ TEST io_slow_sync_does_not_block_writes(void)
 	PASS();
 }
 
+/* A file whose create takes as long as a busy card's */
+struct slow_open {
+	const char *path;
+	int delay_ms;
+	int err; /* fail with this instead */
+};
+
+static int slow_open(void *arg)
+{
+	struct slow_open *o = arg;
+	usleep((useconds_t)o->delay_ms * 1000);
+	if (o->err) {
+		errno = o->err;
+		return -1;
+	}
+	return open(o->path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+}
+
+/* The caller goes on at once while the file is created, and what it queues
+ * meanwhile is in the file, in order; the descriptor then is that file */
+TEST io_open_does_not_block_the_caller(void)
+{
+	char path[64];
+	int fd = tmp_fd(path, sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	unlink(path);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	struct slow_open o = {.path = path, .delay_ms = 300};
+	int64_t t0 = now_ms();
+	fd = rmr_io_open(io, slow_open, &o);
+	ASSERT(fd >= 0);
+	ASSERT_EQ(0, rmr_io_write(io, fd, "AAAAAA", 6));
+	ASSERT_EQ(0, rmr_io_pwrite(io, fd, "bb", 2, 1));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "CC", 2));
+	int64_t queued = now_ms() - t0;
+	rmr_io_drain(io);
+	ASSERTm("the caller waited for the create", queued < 150);
+	struct stat by_fd, by_path;
+	ASSERT_EQ(0, fstat(fd, &by_fd));
+	ASSERT_EQ(0, stat(path, &by_path));
+	ASSERT(by_fd.st_ino == by_path.st_ino && by_fd.st_dev == by_path.st_dev);
+	rmr_io_close(io, fd);
+	rmr_io_drain(io);
+	ASSERT_EQ(-1, fcntl(fd, F_GETFD));
+	rmr_io_destroy(io);
+	uint8_t back[32];
+	ASSERT_EQ(8u, (uint32_t)slurp(path, back, sizeof(back)));
+	ASSERT_MEM_EQ("AbbAAACC", back, 8);
+	unlink(path);
+	PASS();
+}
+
+/* A file that cannot be created is its descriptor's error until the close */
+TEST io_open_error_reported(void)
+{
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	struct slow_open o = {.path = "/nonexistent", .err = ENOSPC};
+	int fd = rmr_io_open(io, slow_open, &o);
+	ASSERT(fd >= 0);
+	rmr_io_drain(io);
+	ASSERT_EQ(ENOSPC, rmr_io_error(io, fd));
+	ASSERT_EQ(-1, rmr_io_write(io, fd, "x", 1));
+	rmr_io_close(io, fd);
+	rmr_io_drain(io);
+	ASSERT_EQ(0, rmr_io_error(io, fd));
+	ASSERT_EQ(-1, fcntl(fd, F_GETFD));
+	rmr_io_destroy(io);
+	PASS();
+}
+
 /* Syncs and the close of one file run in the order queued: the file is
  * flushed twice, then fsync'd and closed, never closed under a flush */
 TEST io_close_after_its_syncs(void)
@@ -529,6 +603,8 @@ SUITE(io_suite)
 	RUN_TEST(io_write_larger_than_ring);
 	RUN_TEST(io_error_reported);
 	RUN_TEST(io_slow_sync_does_not_block_writes);
+	RUN_TEST(io_open_does_not_block_the_caller);
+	RUN_TEST(io_open_error_reported);
 	RUN_TEST(io_close_after_its_syncs);
 	RUN_TEST(io_syncs_coalesce);
 	RUN_TEST(io_sync_error_reported);
