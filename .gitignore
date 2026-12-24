@@ -36,6 +36,7 @@ fuzz/fuzz_sdp
 fuzz/fuzz_stun
 fuzz/fuzz_http_auth
 fuzz/fuzz_wt_json
+fuzz/fuzz_rcd_rtsp
 # Local fuzz runs grow the corpus in place; the committed seed corpus
 # stays tracked (ignore only hides new files). Refresh seeds with add -f.
 fuzz/corpus/

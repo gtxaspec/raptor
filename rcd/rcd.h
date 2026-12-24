@@ -41,6 +41,13 @@ typedef struct {
 	/* The camera streams once per power-up (Novatek EthCam): after a
 	 * session that streamed, the core power-cycles it before the next. */
 	bool one_session_per_boot;
+	/* The camera is reached over the network by a URL, not on the camera
+	 * link: its ip key may be left out, and the core never power-cycles the
+	 * link's supply for it (that supply feeds the link's cameras). */
+	bool network;
+	/* The camera's clock starts afresh each session, and its frame rate is
+	 * only what it announces: frames are numbered by rcd_seq_paced(). */
+	bool session_clock;
 } rcd_driver_t;
 
 typedef struct {
@@ -52,6 +59,7 @@ typedef struct {
 	rcd_seq_t seq;	   /* runs on, so a reconnect gap counts as loss */
 	bool info_set;
 	int64_t last_frame_us;
+	int64_t last_refused_us; /* last warning about a frame the ring refused */
 	_Atomic uint32_t frames, keyframes, dropped;
 	_Atomic uint64_t bytes;
 } rcd_stream_t;
@@ -86,7 +94,8 @@ struct rcd_cam {
 /* Keep going? False once the daemon stops or a restart was asked for. */
 bool rcd_should_run(rcd_cam_t *c);
 
-/* Create (first time) or refresh the stream's ring; resets clock mapping. */
+/* Create (first time) or refresh the stream's ring; restarts the clock
+ * mapping for a driver with session_clock. */
 int rcd_stream_open(rcd_cam_t *c, int idx, int codec, int width, int height, int fps);
 
 /* Timestamp of a frame: the camera's own microsecond clock, or this
@@ -119,5 +128,6 @@ int rcd_send_all(int fd, const void *data, size_t len, int timeout_ms);
 /* ── Drivers ── */
 
 extern const rcd_driver_t rcd_drv_ethcam;
+extern const rcd_driver_t rcd_drv_rtsp;
 
 #endif

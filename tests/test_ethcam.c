@@ -235,6 +235,121 @@ TEST rcd_seq_gaps_and_reboots(void)
 	PASS();
 }
 
+/* a network camera announced as 25 fps: gaps against the rate it keeps */
+TEST rcd_seq_paced_gaps(void)
+{
+	rcd_seq_t q = {0};
+	uint64_t eff, t = 1000000;
+	uint32_t seq = rcd_seq_paced(&q, t, 40000, false, &eff);
+	ASSERT_EQ(0u, seq);
+	for (uint32_t i = 1; i <= 50; i++) /* it sends 5: nothing is lost */
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += 200000, 40000, false, &eff));
+	ASSERT_EQ(t, eff);
+	/* its server skipped 9 frames; no packet is missing */
+	ASSERT_EQ(60u, rcd_seq_paced(&q, t += 2000000, 40000, false, &eff));
+	for (uint32_t i = 61; i <= 80; i++)
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += 200000, 40000, false, &eff));
+	/* one frame gone with missing packets */
+	ASSERT_EQ(82u, rcd_seq_paced(&q, t += 400000, 40000, true, &eff));
+	ASSERT_EQ(83u, rcd_seq_paced(&q, t += 200000, 40000, false, &eff));
+	/* a stamp that repeats still advances */
+	ASSERT_EQ(84u, rcd_seq_paced(&q, t, 40000, false, &eff));
+	ASSERT(eff > t);
+	ASSERT_EQ(0u, q.resets);
+	PASS();
+}
+
+TEST rcd_seq_paced_rate_change(void)
+{
+	rcd_seq_t q = {0};
+	uint64_t eff, t = 0;
+	uint32_t seq = 0;
+	for (int i = 0; i < 50; i++)
+		seq = rcd_seq_paced(&q, t += 40000, 40000, false, &eff);
+	ASSERT_EQ(49u, seq);
+	/* 25 to 5 fps at once: three intervals look like pauses, then it is the rate */
+	for (uint32_t i = 1; i <= 3; i++)
+		ASSERT_EQ(49u + 5 * i, rcd_seq_paced(&q, t += 200000, 40000, false, &eff));
+	for (uint32_t i = 65; i < 100; i++)
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += 200000, 40000, false, &eff));
+	/* and back */
+	for (uint32_t i = 100; i < 150; i++)
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += 40000, 40000, false, &eff));
+	PASS();
+}
+
+/* a link that stays slow: of each second only the first two frames arrive */
+TEST rcd_seq_paced_pauses_that_stay(void)
+{
+	rcd_seq_t q = {0};
+	uint64_t eff;
+	uint32_t seq = 0;
+	for (uint32_t f = 0; f <= 60 * 25; f++)
+		if (f % 25 < 2)
+			seq = rcd_seq_paced(&q, f * 40000ull, 40000, false, &eff);
+	/* all but the first pause, seen before the interval was known */
+	ASSERT_EQ(60u * 25 - 23, seq);
+	PASS();
+}
+
+/* stamps in bursts, and a short first interval: nothing is lost */
+TEST rcd_seq_paced_bursts(void)
+{
+	rcd_seq_t q = {0};
+	uint64_t eff, t = 0;
+	rcd_seq_paced(&q, t, 40000, false, &eff);
+	rcd_seq_paced(&q, t += 1000, 40000, false, &eff);
+	for (uint32_t i = 2; i < 100; i++)
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += 40000, 40000, false, &eff));
+	for (uint32_t i = 100; i < 400; i++)
+		ASSERT_EQ(i, rcd_seq_paced(&q, t += i % 3 ? 5000 : 110000, 40000, false, &eff));
+	PASS();
+}
+
+/* B-frames of a 25 fps camera that announces 5: stamps out of order */
+TEST rcd_seq_paced_b_frames(void)
+{
+	static const uint32_t order[] = {3, 1, 2};
+	rcd_seq_t q = {0};
+	uint64_t eff, prev = 0;
+	rcd_seq_paced(&q, 1000000, 200000, false, &eff);
+	for (uint32_t i = 0; i < 999; i++) {
+		uint64_t cam = 1000000 + (i / 3 * 3 + order[i % 3]) * 40000ull;
+		ASSERT_EQ(i + 1, rcd_seq_paced(&q, cam, 200000, false, &eff));
+		ASSERT(eff >= prev && eff <= cam + 700000);
+		prev = eff;
+	}
+	ASSERT_EQ(0u, q.resets);
+	PASS();
+}
+
+/* a new session's clock starts at 0, however short the one before was */
+TEST rcd_clock_restart_short_session(void)
+{
+	rcd_tsmap_t m = {0};
+	rcd_seq_t q = {0};
+	uint64_t eff;
+	int64_t now = 50000000, out = 0;
+	rcd_clock_restart(&m, &q); /* the first session: nothing to restart */
+	for (uint64_t c = 0; c <= 500000; c += 40000) {
+		rcd_seq_paced(&q, c, 40000, false, &eff);
+		out = rcd_tsmap(&m, eff, now + (int64_t)c);
+	}
+	ASSERT_EQ(0u, q.resets);
+	uint32_t last = q.seq;
+	int64_t prev = out;
+	now += 5500000;
+	rcd_clock_restart(&m, &q);
+	for (uint64_t c = 0; c <= 200000; c += 40000) {
+		ASSERT_EQ(++last, rcd_seq_paced(&q, c, 40000, false, &eff));
+		out = rcd_tsmap(&m, eff, now + (int64_t)c);
+		ASSERT_EQ(now + (int64_t)c, out);
+		ASSERT(out > prev);
+	}
+	ASSERT_EQ(1u, q.resets);
+	PASS();
+}
+
 TEST rcd_seq_zero_period(void)
 {
 	rcd_seq_t q = {0};
@@ -362,6 +477,12 @@ SUITE(ethcam_suite)
 	RUN_TEST(ethcam_tsmap_slews_and_stays_monotonic);
 	RUN_TEST(rcd_seq_stale_startup_stamps);
 	RUN_TEST(rcd_seq_gaps_and_reboots);
+	RUN_TEST(rcd_seq_paced_gaps);
+	RUN_TEST(rcd_seq_paced_rate_change);
+	RUN_TEST(rcd_seq_paced_pauses_that_stay);
+	RUN_TEST(rcd_seq_paced_bursts);
+	RUN_TEST(rcd_seq_paced_b_frames);
+	RUN_TEST(rcd_clock_restart_short_session);
 	RUN_TEST(rcd_seq_zero_period);
 	RUN_TEST(ethcam_untrusted_stream_info);
 	RUN_TEST(rcd_backoff_first_cycle_is_free);

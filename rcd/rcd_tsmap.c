@@ -42,6 +42,8 @@ int64_t rcd_tsmap(rcd_tsmap_t *m, uint64_t cam_us, int64_t local_us)
 }
 
 #define SEQ_RESTART_US 1000000
+#define PACE_SLACK     3
+#define SEQ_LEAD_US    500000
 
 uint32_t rcd_seq(rcd_seq_t *q, uint64_t cam_us, uint64_t period_us, uint64_t *eff)
 {
@@ -66,6 +68,70 @@ uint32_t rcd_seq(rcd_seq_t *q, uint64_t cam_us, uint64_t period_us, uint64_t *ef
 	q->last = t;
 	*eff = t;
 	return q->seq;
+}
+
+/* The usual interval: the second shortest of the last ones, 0 = not known yet. */
+static uint64_t usual_step(const rcd_seq_t *q)
+{
+	uint32_t n = q->nsteps < RCD_SEQ_STEPS ? q->nsteps : RCD_SEQ_STEPS;
+	uint32_t a = UINT32_MAX, b = UINT32_MAX;
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t s = q->steps[i];
+		if (s < a) {
+			b = a;
+			a = s;
+		} else if (s < b) {
+			b = s;
+		}
+	}
+	return n < 2 ? 0 : b;
+}
+
+uint32_t rcd_seq_paced(rcd_seq_t *q, uint64_t cam_us, uint64_t period_us, bool after_loss,
+		       uint64_t *eff)
+{
+	if (!q->init || q->restart || cam_us + SEQ_RESTART_US < q->last) {
+		if (q->init) {
+			q->resets++;
+			q->seq++;
+		}
+		q->init = true;
+		q->restart = false;
+		q->nsteps = 0;
+		q->last = q->newest = cam_us;
+	} else if (cam_us <= q->last) {
+		/* A repeated stamp, or one out of order (B-frames): a period on,
+		 * but never far ahead of the camera, whose rate may be higher than
+		 * announced: that would end in a false restart. */
+		if (cam_us > q->newest)
+			q->newest = cam_us;
+		uint64_t next = q->last + period_us;
+		if (next > q->newest + SEQ_LEAD_US)
+			next = q->newest + SEQ_LEAD_US;
+		if (next > q->last)
+			q->last = next;
+		q->seq++;
+	} else {
+		uint64_t step = cam_us - q->last;
+		uint64_t usual = usual_step(q);
+		uint64_t unit = usual > period_us ? usual : period_us;
+		uint64_t n = 1;
+		if (unit && (after_loss || (usual && step > PACE_SLACK * unit)))
+			n = (step + unit / 2) / unit;
+		q->seq += n ? (uint32_t)n : 1;
+		if (!after_loss)
+			q->steps[q->nsteps++ % RCD_SEQ_STEPS] =
+				step < UINT32_MAX ? (uint32_t)step : UINT32_MAX;
+		q->last = q->newest = cam_us;
+	}
+	*eff = q->last;
+	return q->seq;
+}
+
+void rcd_clock_restart(rcd_tsmap_t *m, rcd_seq_t *q)
+{
+	m->init = false; /* last_out stays: the output never goes back */
+	q->restart = true;
 }
 
 int rcd_backoff_take(rcd_backoff_t *b, int64_t now_us, int64_t *wait_us)
