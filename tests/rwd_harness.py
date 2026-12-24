@@ -182,9 +182,13 @@ def stun_ping(sock, info, timeout=1.0):
     return False
 
 
-def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False):
+def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False,
+              lossy=None):
     """Run an openssl DTLS client behind a relay that owns the ICE address.
-    Returns the number of RTP/SRTCP packets the camera sent afterwards."""
+    Returns the number of RTP/SRTCP packets the camera sent afterwards.
+    `lossy` decides what the relay passes on: from_peer() and from_camera()
+    take a DTLS datagram and return the one to forward, or None. The peer
+    then sends application data once its handshake is complete, and every 2 s."""
     cam = ("127.0.0.1", UDP_PORT)
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", port))
@@ -200,6 +204,9 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
         cmd += ["-cert", cert, "-key", key]
     ossl = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
+    if lossy:
+        ossl.stdin.write(b"done\n")
+        ossl.stdin.flush()
     peer = None
     rtp = 0
     end = time.time() + seconds
@@ -210,9 +217,14 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
             data, src = s.recvfrom(4096)
             if s is down:
                 peer = src
-                up.sendto(data, cam)
+                if lossy:
+                    data = lossy.from_peer(data)
+                if data:
+                    up.sendto(data, cam)
             elif 20 <= data[0] <= 25:
-                if peer:
+                if lossy:
+                    data = lossy.from_camera(data)
+                if peer and data:
                     down.sendto(data, peer)
             elif 128 <= data[0] <= 191:
                 rtp += 1
@@ -221,11 +233,83 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
         if time.time() - last_stun > 2:
             up.sendto(stun_request(info["ufrag"], info["pwd"])[0], cam)
             last_stun = time.time()
+            if lossy:
+                ossl.stdin.write(b"more\n")
+                ossl.stdin.flush()
     ossl.kill()
     ossl.wait()
     up.close()
     down.close()
     return rtp
+
+
+def dtls_records(datagram):
+    """The content type of each record in a DTLS datagram."""
+    types = []
+    while len(datagram) >= 13:
+        types.append(datagram[0])
+        datagram = datagram[13 + struct.unpack("!H", datagram[11:13])[0]:]
+    return types
+
+
+DTLS_CCS, DTLS_APPDATA = 20, 23
+
+
+class LateFlight:
+    """The peer's last flight arrives once, as one datagram, after the camera's
+    1 s retransmission timer has expired. Every other copy is lost."""
+
+    def __init__(self):
+        self.answered = False
+        self.flight = b""
+        self.sent = False
+
+    def from_camera(self, data):
+        self.answered = True
+        return data
+
+    def from_peer(self, data):
+        if not self.answered:
+            return data
+        if self.sent:
+            return None
+        self.flight += data
+        if DTLS_CCS not in dtls_records(self.flight)[:-1]:
+            return None
+        self.sent = True
+        time.sleep(1.5)
+        return self.flight
+
+
+class LostFinished:
+    """The camera's last flight is lost until the peer has asked for it again.
+    With `junk`, the peer's first application data is replaced by a datagram
+    that makes mbedTLS return a fatal error: a record and two stray bytes."""
+
+    JUNK = bytes.fromhex("14fefd0000000000000009000101aa")
+
+    def __init__(self, junk=False):
+        self.junk = junk
+        self.after = 0
+        self.flights = 0
+        self.lost = 0
+        self.peer_done = False
+
+    def from_camera(self, data):
+        if DTLS_CCS in dtls_records(data) and self.flights < 2:
+            self.lost += 1
+            return None
+        return data
+
+    def from_peer(self, data):
+        types = dtls_records(data)
+        self.flights += DTLS_CCS in types
+        if DTLS_APPDATA in types:
+            self.after += 1
+            if self.junk and not self.peer_done:
+                data = self.JUNK
+            self.peer_done = True
+        return data
 
 
 # ── fake WebSocket tracker ──
@@ -446,6 +530,49 @@ def scenario_dtls():
     check("matching certificate: fingerprint verified", "peer fingerprint verified" in log)
     check("matching certificate: SRTP stack up", "SRTP stack ready" in log)
     check("matching certificate: media flows", rtp > 0, "rtp=%s" % rtp)
+    d.stop()
+
+
+def scenario_dtls_loss():
+    print("a DTLS handshake survives late and lost datagrams")
+    cert, key, fp = make_cert("peer-loss")
+
+    d = Daemon("dtls-late")
+    _, info = whip(offer(fp=fp))
+    late = LateFlight()
+    rtp = dtls_peer(info, cert, key, seconds=12, until_rtp=True, lossy=late)
+    log = d.logtext()
+    check("late flight: delivered once, after the timer", late.sent)
+    check("late flight: handshake complete", "DTLS: handshake complete" in log)
+    check("late flight: media flows", rtp > 0, "rtp=%s" % rtp)
+    check("late flight: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    d = Daemon("dtls-lost")
+    _, info = whip(offer(fp=fp))
+    lost = LostFinished()
+    dtls_peer(info, cert, key, seconds=8, lossy=lost)
+    log = d.logtext()
+    check("lost last flight: camera done, flight lost",
+          "DTLS: handshake complete" in log and lost.lost > 0, "lost=%d" % lost.lost)
+    check("lost last flight: sent again, peer completes", lost.peer_done,
+          "peer sent its flight %d times" % lost.flights)
+    check("lost last flight: one handshake, session kept",
+          log.count("DTLS: handshake complete") == 1 and "removing" not in log)
+    check("lost last flight: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    d = Daemon("dtls-junk")
+    _, info = whip(offer(fp=fp))
+    junk = LostFinished(junk=True)
+    rtp = dtls_peer(info, cert, key, seconds=8, lossy=junk)
+    log = d.logtext()
+    check("junk after the handshake: more DTLS follows", junk.after >= 3, "%d" % junk.after)
+    check("junk after the handshake: later datagrams dropped",
+          "overwriting unconsumed record" not in log)
+    check("junk after the handshake: session kept, media flows",
+          rtp > 0 and "removing" not in log and d.alive(), "rtp=%s" % rtp)
+    check("junk after the handshake: no sanitizer report", not d.sanitizer_report())
     d.stop()
 
 
@@ -736,7 +863,7 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     cert, key, _ = make_cert("tracker")
     only = os.environ.get("RWD_ONLY", "").split(",")
-    for sc in (scenario_dtls, scenario_cors, scenario_wt_key, scenario_stall,
+    for sc in (scenario_dtls, scenario_dtls_loss, scenario_cors, scenario_wt_key, scenario_stall,
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()
