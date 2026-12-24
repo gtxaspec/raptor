@@ -437,6 +437,57 @@ TEST mux_multi_fragment(void)
 	PASS();
 }
 
+/* Audio for a file whose header has no audio track: refused, so the file is the
+ * one it would be without that audio */
+TEST mux_audio_without_track(void)
+{
+	uint8_t *plain = NULL;
+	uint32_t plain_len = 0;
+	for (int with_audio = 0; with_audio < 2; with_audio++) {
+		mux_buf_reset();
+		rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+		ASSERT(mux);
+		rmr_video_params_t vp = {
+			.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+		rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps),
+				  NULL, 0);
+		rmr_mux_start(mux);
+
+		for (int i = 0; i < 5; i++) {
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(512, i == 0 ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600,
+						 .pts = i * 3600,
+						 .is_key = i == 0};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+			if (with_audio) {
+				uint8_t aac[64] = {0};
+				rmr_audio_sample_t as = {
+					.data = aac, .size = sizeof(aac), .dts = i * 1024};
+				ASSERT_EQ(-1, rmr_mux_write_audio(mux, &as));
+			}
+		}
+		rmr_mux_flush_fragment(mux);
+		rmr_mux_destroy(mux);
+
+		if (!with_audio) {
+			plain = g_buf;
+			plain_len = g_len;
+			g_buf = NULL;
+			g_len = g_cap = 0;
+		}
+	}
+	ASSERT_EQ(plain_len, g_len);
+	ASSERT_EQ(0, memcmp(plain, g_buf, g_len));
+
+	free(plain);
+	mux_buf_reset();
+	PASS();
+}
+
 TEST mux_verify_avcC(void)
 {
 	mux_buf_reset();
@@ -927,6 +978,7 @@ SUITE(mux_suite)
 	RUN_TEST(mux_audio_pcmu);
 	RUN_TEST(mux_combined);
 	RUN_TEST(mux_multi_fragment);
+	RUN_TEST(mux_audio_without_track);
 	RUN_TEST(mux_verify_avcC);
 	RUN_TEST(mux_finalize);
 	RUN_TEST(mux_empty_flush);
