@@ -7,6 +7,9 @@ damages the interleaved media on its way to the client.
 --drop N         drop every Nth RTP packet on channel 0 (a packet-loss link)
 --stall-after S  stop forwarding media S seconds into the stream, keeping the
                  connection open (a camera that hangs)
+--skip A:S       A seconds in, leave out the frames of S seconds and renumber the
+                 rest, as a server that throws away frames before it packs them
+--cut-first S    close the first connection after S seconds of media
 --dump FILE      write every RTP packet on channel 0, as forwarded, to FILE as
                  [u16 big-endian length][packet] (test vectors for depacketizers)
 
@@ -36,8 +39,9 @@ def pump_up(src, dst):
             pass
 
 
-def pump_down(src, dst, drop, stall_after, dump=None):
+def pump_down(src, dst, drop, stall_after, dump=None, skip=None, cut=0):
     buf = b""
+    skipping, skipped, last_ts = False, 0, None
     n = 0
     start = None
     try:
@@ -59,6 +63,18 @@ def pump_down(src, dst, drop, stall_after, dump=None):
                         start = time.monotonic()
                     if stall_after and time.monotonic() - start > stall_after:
                         continue
+                    if cut and time.monotonic() - start > cut:
+                        raise OSError("cut")
+                    if frame[1] == 0 and skip and len(frame) >= 16:
+                        if frame[8:12] != last_ts:  # a frame starts
+                            t = time.monotonic() - start
+                            skipping = skip[0] <= t < skip[0] + skip[1]
+                        last_ts = frame[8:12]
+                        if skipping:
+                            skipped += 1
+                            continue
+                        seq = (((frame[6] << 8) | frame[7]) - skipped) & 0xFFFF
+                        frame = frame[:6] + bytes((seq >> 8, seq & 0xFF)) + frame[8:]
                     if frame[1] == 0:
                         n += 1
                         if drop and n % drop == 0:
@@ -96,8 +112,12 @@ def main():
     ap.add_argument("server", type=int)
     ap.add_argument("--drop", type=int, default=0)
     ap.add_argument("--stall-after", type=float, default=0)
+    ap.add_argument("--skip", help="A:S, in seconds")
+    ap.add_argument("--cut-first", type=float, default=0)
     ap.add_argument("--dump")
     a = ap.parse_args()
+    skip = tuple(float(x) for x in a.skip.split(":")) if a.skip else None
+    cut = a.cut_first
     ls = socket.socket()
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     ls.bind(("127.0.0.1", a.listen))
@@ -109,9 +129,10 @@ def main():
         threading.Thread(target=pump_up, args=(c, s), daemon=True).start()
         threading.Thread(
             target=pump_down,
-            args=(s, c, a.drop, a.stall_after, open(a.dump, "ab", buffering=0) if a.dump else None),
+            args=(s, c, a.drop, a.stall_after, open(a.dump, "ab", buffering=0) if a.dump else None, skip, cut),
             daemon=True,
         ).start()
+        cut = 0
 
 
 if __name__ == "__main__":

@@ -108,6 +108,10 @@ python3 -u "$SCRIPT_DIR/rtsp_fault_proxy.py" 18555 18554 --drop 50 > "$WORK/prox
 PIDS+=($!)
 python3 -u "$SCRIPT_DIR/rtsp_fault_proxy.py" 18556 18554 --stall-after 3 > "$WORK/proxy-stall.log" 2>&1 &
 PIDS+=($!)
+python3 -u "$SCRIPT_DIR/rtsp_fault_proxy.py" 18557 18554 --skip 3:1 > "$WORK/proxy-skip.log" 2>&1 &
+PIDS+=($!)
+python3 -u "$SCRIPT_DIR/rtsp_fault_proxy.py" 18558 18554 --cut-first 0.7 > "$WORK/proxy-cut.log" 2>&1 &
+PIDS+=($!)
 
 # camera1 and camera2 straight from rsd; a camera through the lossy proxy
 # would take a third slot, so loss and stalls are run on camera1 later
@@ -250,6 +254,27 @@ DROP=$(cam_field 1 streams.0.dropped)
 PUB=$("$OUT/ringdump" s1_main 2>&1 | sed -n 's/.*drop_publish=\([0-9]*\).*/\1/p')
 [ "${PUB:-0}" -gt 0 ] && pass "dropped units counted in the ring's drop_publish ($PUB)" || fail "drops not counted in the ring"
 
+# a camera that throws away a second of frames: no packet is missing
+reconfig "rtsp://nvr:t3st-only@127.0.0.1:18557/stream0"
+wait_state 1 streaming 10 || fail "streaming through the skipping proxy"
+sleep 5
+SRC=$("$OUT/ringdump" s1_main 2>&1 | sed -n 's/.*drop_source=\([0-9]*\).*/\1/p')
+if [ "${SRC:-0}" -ge 20 ] && [ "$SRC" -le 30 ] && [ "$(cam_field 1 streams.0.dropped)" = 0 ]; then
+	pass "a second of frames the camera skipped is counted (drop_source $SRC)"
+else
+	fail "frames the camera skipped: drop_source ${SRC:-?}, dropped $(cam_field 1 streams.0.dropped)"
+fi
+
+# a first session under a second: the next one is a restart of the clock all the same
+reconfig "rtsp://nvr:t3st-only@127.0.0.1:18558/stream0"
+for _ in $(seq 100); do [ "$(cam_field 1 sessions)" = 2 ] && break; sleep 0.1; done
+R=$(cam_field 1 streams.0.camera_restarts)
+if [ "$(cam_field 1 sessions)" = 2 ] && [ "$R" = 1 ]; then
+	pass "a short first session restarts the camera's clock"
+else
+	fail "after a short first session: sessions $(cam_field 1 sessions), camera_restarts ${R:-?}"
+fi
+
 reconfig "rtsp://nvr:t3st-only@127.0.0.1:18556/stream0"
 if wait_state 1 streaming 10 && wait_state 1 error 10; then
 	pass "hung camera detected ($(cam_field 1 error))"
@@ -266,10 +291,11 @@ case "$ERR" in
 esac
 grep -q "t3st-only\|wrong@" "$WORK/rcd.log" && fail "credentials in rcd's log" || pass "no credentials in rcd's log"
 
-# a keyframe larger than the ring is counted, and the small frames still arrive
+# a keyframe larger than the ring is counted, and the small frames still arrive;
+# the camera announces 25 fps and sends 5, which is not a loss
 kill "$CAM_PID" "$FEED_PID" 2> /dev/null
 wait "$CAM_PID" "$FEED_PID" 2> /dev/null
-"$OUT/ringfeed" 60 main:0:1920:1080:5:16:16384:"$WORK/big.frm" > "$WORK/ringfeed-big.log" 2>&1 &
+"$OUT/ringfeed" 60 main:0:1920:1080:25:16:16384:"$WORK/big.frm" > "$WORK/ringfeed-big.log" 2>&1 &
 PIDS+=($!)
 sleep 1
 cam_start || fail "fake camera restart, large keyframes"
@@ -288,6 +314,9 @@ fi
 PUB=$("$OUT/ringdump" s1_main 2>&1 | sed -n 's/.*drop_publish=\([0-9]*\).*/\1/p')
 [ "${PUB:-0}" -gt 0 ] && pass "and in the ring's drop_publish ($PUB)" || fail "refused frames not counted in the ring"
 [ "${FRAMES:-0}" -gt 0 ] && pass "frames that fit are still published ($FRAMES)" || fail "no frame published"
+SRC=$("$OUT/ringdump" s1_main 2>&1 | sed -n 's/.*drop_source=\([0-9]*\).*/\1/p')
+FPS=$(cam_field 1 streams.0.fps)
+[ "$FPS" = 25 ] && [ "$SRC" = 0 ] && pass "a camera below its announced rate loses nothing" || fail "announced $FPS fps, 5 sent: drop_source=${SRC:-?}"
 N=$(grep -c "the ring refused it" "$WORK/rcd.log")
 [ "$N" -ge 1 ] && [ "$N" -le 2 ] && pass "refused frames logged, not once each ($N)" || fail "refused frames logged $N times"
 

@@ -256,4 +256,5 @@ const rcd_driver_t rcd_drv_rtsp = {
 	.session = drv_session,
 	.cleanup = drv_cleanup,
 	.network = true,
+	.session_clock = true,
 };

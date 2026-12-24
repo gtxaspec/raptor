@@ -177,6 +177,8 @@ int rcd_stream_open(rcd_cam_t *c, int idx, int codec, int width, int height, int
 	s->fps = fps;
 	pthread_mutex_unlock(&c->info_lock);
 	s->info_set = false;
+	if (c->driver->session_clock)
+		rcd_clock_restart(&s->tsmap, &s->seq);
 	s->last_frame_us = rss_timestamp_us();
 	s->open = true;
 	RSS_INFO("camera%d: %s %dx%d@%d %s", c->index, stream_name[idx], width, height, s->fps,
@@ -215,6 +217,14 @@ static uint64_t period_us(const rcd_stream_t *s)
 	return 1000000u / (uint64_t)s->fps;
 }
 
+static uint32_t frame_seq(rcd_cam_t *c, rcd_stream_t *s, uint64_t cam_us, bool after_loss,
+			  uint64_t *eff)
+{
+	if (c->driver->session_clock)
+		return rcd_seq_paced(&s->seq, cam_us, period_us(s), after_loss, eff);
+	return rcd_seq(&s->seq, cam_us, period_us(s), eff);
+}
+
 void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64_t cam_ts_us,
 		 bool key)
 {
@@ -224,7 +234,7 @@ void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64
 	uint32_t seq = RSS_SRC_SEQ_NONE;
 	if (cam_ts_us != RCD_TS_LOCAL) {
 		uint64_t eff;
-		seq = rcd_seq(&s->seq, cam_ts_us, period_us(s), &eff);
+		seq = frame_seq(c, s, cam_ts_us, false, &eff);
 		ts = rcd_tsmap(&s->tsmap, eff, now);
 	}
 	bool h265 = s->codec == RSS_CODEC_H265;
@@ -272,7 +282,7 @@ void rcd_drop(rcd_cam_t *c, int idx, uint64_t cam_ts_us)
 	uint64_t eff;
 	rss_ring_report_drop(s->ring, cam_ts_us == RCD_TS_LOCAL
 					      ? RSS_SRC_SEQ_NONE
-					      : rcd_seq(&s->seq, cam_ts_us, period_us(s), &eff));
+					      : frame_seq(c, s, cam_ts_us, true, &eff));
 }
 
 bool rcd_keyframe_wanted(rcd_cam_t *c, int idx)

@@ -45,6 +45,9 @@ typedef struct {
 	 * link: its ip key may be left out, and the core never power-cycles the
 	 * link's supply for it (that supply feeds the link's cameras). */
 	bool network;
+	/* The camera's clock starts afresh each session, and its frame rate is
+	 * only what it announces: frames are numbered by rcd_seq_paced(). */
+	bool session_clock;
 } rcd_driver_t;
 
 typedef struct {
@@ -91,7 +94,8 @@ struct rcd_cam {
 /* Keep going? False once the daemon stops or a restart was asked for. */
 bool rcd_should_run(rcd_cam_t *c);
 
-/* Create (first time) or refresh the stream's ring; resets clock mapping. */
+/* Create (first time) or refresh the stream's ring; restarts the clock
+ * mapping for a driver with session_clock. */
 int rcd_stream_open(rcd_cam_t *c, int idx, int codec, int width, int height, int fps);
 
 /* Timestamp of a frame: the camera's own microsecond clock, or this
