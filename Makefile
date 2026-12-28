@@ -7,7 +7,7 @@
 #
 # Required:
 #   PLATFORM       - Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, A1, NA51055,
-#                    INFINITY6C
+#                    INFINITY6C, HI3516CV6XX
 #   CROSS_COMPILE  - Cross-compiler prefix
 
 ifeq ($(filter clean distclean build,$(MAKECMDGOALS)),)
@@ -178,8 +178,8 @@ endif
 # System libs for HAL-linked daemons
 ifeq ($(PLATFORM),NA51055)
 LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lvendor_isp -lhdal -lpthread -lrt -lm -ldl -latomic
-else ifeq ($(PLATFORM),INFINITY6C)
-# SigmaStar: the HAL reaches the MI libraries through dlopen; no vendor library is linked.
+else ifneq ($(filter INFINITY6C HI3516CV6XX,$(PLATFORM)),)
+# SigmaStar, HiSilicon: the HAL reaches the vendor libraries through dlopen; none is linked.
 LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lpthread -lrt -lm -ldl -latomic
 else
 # Shim must come BEFORE Ingenic SDK libs — symbols must be resolved first.
@@ -264,6 +264,7 @@ build-raptor-hal:
 	$(Q)$(MAKE) -C $(HAL_DIR) PLATFORM=$(PLATFORM) CROSS_COMPILE=$(CROSS_COMPILE) \
 		$(if $(DEBUG),DEBUG=1,) \
 		$(if $(HDAL_INCLUDE),HDAL_INCLUDE=$(HDAL_INCLUDE),) \
+		$(if $(HISILICON_SDK),HISILICON_SDK=$(HISILICON_SDK),) \
 		$(if $(filter 1,$(V4L2_OPENIMP)),V4L2_OPENIMP=1,)
 
 $(LIB_HAL_VIDEO_FILE) $(LIB_HAL_AUDIO_FILE): build-raptor-hal

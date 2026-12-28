@@ -192,7 +192,7 @@ make PLATFORM=T31 CROSS_COMPILE=mipsel-linux- SYSROOT=/path/to/sysroot
 
 Required variables:
 
-- `PLATFORM` -- target SoC: `T10`, `T20`, `T21`, `T23`, `T30`, `T31`, `T32`, `T33`, `T40`, `T41`, `A1`, `NA51055`
+- `PLATFORM` -- target SoC: `T10`, `T20`, `T21`, `T23`, `T30`, `T31`, `T32`, `T33`, `T40`, `T41`, `A1`, `NA51055`, `HI3516CV6XX`
 - `CROSS_COMPILE` -- toolchain prefix (e.g., `mipsel-linux-`)
 
 Optional variables:
