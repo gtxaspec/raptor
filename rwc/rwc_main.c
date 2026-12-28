@@ -767,6 +767,35 @@ static int default_buffers(void)
 	return kb && kb < 64 * 1024 ? 2 : 4;
 }
 
+/*
+ * The UVC gadget names its video device after the controller it sits on
+ * (13500000.usb); a kernel with a V4L2 ISP has other video nodes before it.
+ * Without a [webcam] device, take the node whose name is a UDC.
+ */
+static void find_uvc_device(char *out, size_t len)
+{
+	rss_strlcpy(out, "/dev/video0", len);
+	for (int i = 0; i < 64; i++) {
+		char path[96], name[64], udc[96];
+		FILE *f;
+
+		snprintf(path, sizeof(path), "/sys/class/video4linux/video%d/name", i);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (fgets(name, sizeof(name), f)) {
+			name[strcspn(name, "\n")] = 0;
+			snprintf(udc, sizeof(udc), "/sys/class/udc/%s", name);
+			if (access(udc, F_OK) == 0) {
+				snprintf(out, len, "/dev/video%d", i);
+				fclose(f);
+				return;
+			}
+		}
+		fclose(f);
+	}
+}
+
 static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *ud)
 {
 	rwc_state_t *st = ud;
@@ -874,8 +903,11 @@ int main(int argc, char **argv)
 	st.mic_fd = -1;
 
 	/* Config */
-	const char *dev = rss_config_get_str(ctx.cfg, "webcam", "device", "/dev/video0");
-	rss_strlcpy(st.uvc_device, dev, sizeof(st.uvc_device));
+	const char *dev = rss_config_get_str(ctx.cfg, "webcam", "device", "auto");
+	if (!strcmp(dev, "auto"))
+		find_uvc_device(st.uvc_device, sizeof(st.uvc_device));
+	else
+		rss_strlcpy(st.uvc_device, dev, sizeof(st.uvc_device));
 
 	st.buf_count = rss_config_get_int(ctx.cfg, "webcam", "buffers", default_buffers());
 	if (st.buf_count < 2)
