@@ -174,7 +174,10 @@ start() {
 	mkdir -p "$RUNDIR"
 
 	# RVD must start first -- it creates SHM rings
-	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+	# newer schedulers give a busy task the same share as the video
+	case "$(uname -r)" in 3.*|4.*) rvd_nice="" ;; *) rvd_nice="-N -10" ;; esac
+	# shellcheck disable=SC2086
+	start-stop-daemon -S -b $rvd_nice -x /usr/bin/rvd -- -c "$CONF"
 	printf "  %-4s started\n" "rvd"
 
 	# Gate on the main ring: rvd creates it once the ISP pipeline is up.
