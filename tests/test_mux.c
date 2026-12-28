@@ -1308,6 +1308,79 @@ TEST mux_sidx_gap(void)
 	PASS();
 }
 
+/* Audio written to a file that has no audio track (rad came up after the file
+ * was started), in fragments whose video was dropped: it has no clock, so the
+ * index has no reference for it, only its bytes. Those before the first video
+ * move first_offset; those after it belong to the reference before them. */
+TEST mux_sidx_audio_without_track(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	uint32_t audio_len[2], video_len[2];
+	for (int g = 0; g < 2; g++) {
+		uint32_t from = g_len;
+		for (int f = 0; f < 3; f++) {
+			uint8_t aac[64] = {0};
+			rmr_audio_sample_t as = {
+				.data = aac, .size = sizeof(aac), .dts = (g * 3 + f) * 1024LL};
+			rmr_mux_write_audio(mux, &as);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+		audio_len[g] = g_len - from;
+
+		from = g_len;
+		for (int f = 0; f < 3; f++) {
+			int i = 10 + g * 3 + f;
+			bool key = f == 0;
+			uint32_t ns;
+			uint8_t *nal = make_fake_nal(key ? 512 : 128, key ? 0x65 : 0x41, &ns);
+			rmr_video_sample_t vs = {.data = nal,
+						 .size = ns,
+						 .dts = i * 3600LL,
+						 .pts = i * 3600LL,
+						 .is_key = key};
+			rmr_mux_write_video(mux, &vs);
+			free(nal);
+		}
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+		video_len[g] = g_len - from;
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint32_t moov_off = rd32(g_buf);
+	uint32_t first = moov_off + rd32(g_buf + moov_off);
+	uint8_t *ipatch;
+	uint32_t ilen;
+	uint64_t ioff;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &ipatch, &ilen, &ioff));
+	memcpy(g_buf + ioff, ipatch, ilen);
+	free(ipatch);
+
+	const uint8_t *s = g_buf + first;
+	ASSERT_EQ(2, rd16(s + 38));			 /* one reference per video fragment */
+	ASSERT_EQ(10 * 3600u, (uint32_t)rd64(s + 20));	 /* the first video sample's time */
+	ASSERT_EQ(audio_len[0], (uint32_t)rd64(s + 28)); /* first_offset */
+	ASSERT_EQ(video_len[0] + audio_len[1], rd32(s + 40) & 0x7FFFFFFFu);
+	ASSERT_EQ(3 * 3600u, rd32(s + 44));
+	ASSERT_EQ(0x90000000u, rd32(s + 48));
+	ASSERT_EQ(video_len[1] + 16u, rd32(s + 52) & 0x7FFFFFFFu); /* and the count box */
+	ASSERT_EQ(3 * 3600u, rd32(s + 56));
+	ASSERT_EQ(0x90000000u, rd32(s + 60));
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
 /* A reservation of two references and four fragments: the index names the
  * first two fragments and ends there; the other two follow it unindexed, and
  * the file still has its mfra at the end. */
@@ -1385,6 +1458,7 @@ SUITE(mux_suite)
 {
 	RUN_TEST(mux_sidx_capacity);
 	RUN_TEST(mux_sidx_gap);
+	RUN_TEST(mux_sidx_audio_without_track);
 	RUN_TEST(mux_sidx_grouped);
 	RUN_TEST(mux_sidx_mehd_video);
 	RUN_TEST(mux_sidx_audio_only);

@@ -893,6 +893,21 @@ static void sidx_add_fragment(rmr_mux_t *m, uint64_t ref_size, uint64_t dur, boo
 	}
 }
 
+/* Add `len` bytes that are no indexed fragment: they belong to the reference
+ * before them, or move first_offset when there is none yet. */
+static void sidx_add_bytes(rmr_mux_t *m, uint64_t len)
+{
+	if (m->sidx_count == 0) {
+		m->sidx_first_off += len;
+		return;
+	}
+	uint64_t sz = m->sidx_refs[m->sidx_count - 1].size + len;
+	if (sz > 0x7FFFFFFFu)
+		m->sidx_done = true;
+	else
+		m->sidx_refs[m->sidx_count - 1].size = (uint32_t)sz;
+}
+
 static int write_fragment(rmr_mux_t *m)
 {
 	if (m->v_count == 0 && m->a_count == 0)
@@ -1041,13 +1056,19 @@ static int write_fragment(rmr_mux_t *m)
 	 * reference track's clock (video's when there is video; an audio-only
 	 * fragment is converted to it, and is no sync sample for the video
 	 * track). A fragment the 31-bit size or the 32-bit duration cannot
-	 * describe ends the index here, so the entries stay contiguous. */
+	 * describe ends the index here, so the entries stay contiguous.
+	 * Audio without a sample rate has no clock to convert: the file was
+	 * started before the audio was known and has no track for it, so its
+	 * fragment is only bytes between the others. */
 	if (m->sidx_refs && !m->sidx_done) {
 		uint64_t ref_size =
 			(uint64_t)moof_size + mdat_header + m->v_data_len + m->a_data_len;
 		uint64_t dur = 0;
 		bool sap = true; /* every audio sample is a sync sample */
-		if (m->has_video && m->v_count > 0) {
+		bool no_clock = m->has_video && m->v_count == 0 && m->audio.sample_rate == 0;
+		if (no_clock) {
+			sidx_add_bytes(m, ref_size);
+		} else if (m->has_video && m->v_count > 0) {
 			for (uint32_t i = 0; i < m->v_count; i++)
 				dur += m->v_samples[i].duration;
 			sap = m->v_samples[0].flags == 0x02000000;
@@ -1060,7 +1081,8 @@ static int write_fragment(rmr_mux_t *m)
 			for (uint32_t i = 0; i < m->a_count; i++)
 				dur += m->a_samples[i].duration;
 		}
-		sidx_add_fragment(m, ref_size, dur, sap);
+		if (!no_clock)
+			sidx_add_fragment(m, ref_size, dur, sap);
 	}
 
 	/* Update running durations */
@@ -1413,15 +1435,7 @@ void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len)
 	mux->bytes_written += len;
 	if (!mux->sidx_refs || mux->sidx_done)
 		return;
-	if (mux->sidx_count == 0) {
-		mux->sidx_first_off += len;
-		return;
-	}
-	uint64_t sz = (uint64_t)mux->sidx_refs[mux->sidx_count - 1].size + len;
-	if (sz > 0x7FFFFFFFu)
-		mux->sidx_done = true;
-	else
-		mux->sidx_refs[mux->sidx_count - 1].size = (uint32_t)sz;
+	sidx_add_bytes(mux, len);
 }
 
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms)
