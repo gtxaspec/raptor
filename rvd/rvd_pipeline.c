@@ -622,8 +622,18 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 		}
 	}
 
-	if (rss_config_get_bool(st->cfg, "motion", "enabled", false))
-		RSS_WARN("Novatek backend has no IVS yet; motion is disabled");
+	/* Motion needs the HAL's IVS ops and the sub stream (it reads that frame size).
+	 * Novatek has none, so it stays off there. */
+	const rss_hal_caps_t *ivs_caps = st->ops->get_caps ? st->ops->get_caps(st->hal_ctx) : NULL;
+	if (rss_config_get_bool(st->cfg, "motion", "enabled", false)) {
+		if (ivs_caps && ivs_caps->has_ivs && st->stream_count >= 2) {
+			st->ivs_enabled = true;
+			if (rvd_ivs_init(st) != RSS_OK)
+				st->ivs_enabled = false;
+		} else {
+			RSS_WARN("This backend has no IVS; motion is disabled");
+		}
+	}
 
 	for (int i = 0; i < st->stream_count; i++) {
 		ret = rvd_stream_init(st, i);
@@ -640,6 +650,12 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 			 : st->streams[i].enc_cfg.codec == RSS_CODEC_H265 ? "H.265"
 									  : "H.264",
 			 st->streams[i].enc_cfg.width, st->streams[i].enc_cfg.height);
+	}
+
+	if (st->ivs_active) {
+		int ivs_ret = rvd_ivs_start(st);
+		if (ivs_ret != RSS_OK)
+			RSS_WARN("IVS start failed: %d (motion detection disabled)", ivs_ret);
 	}
 	st->pipeline_ready = true;
 	return RSS_OK;
