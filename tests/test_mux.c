@@ -1381,6 +1381,238 @@ TEST mux_sidx_audio_without_track(void)
 	PASS();
 }
 
+/* `n` video frames of 3600 ticks from dts on, a keyframe first */
+static void put_video(rmr_mux_t *mux, int64_t dts, int n)
+{
+	for (int f = 0; f < n; f++, dts += 3600) {
+		uint32_t ns;
+		uint8_t *nal = make_fake_nal(f ? 128 : 512, f ? 0x41 : 0x65, &ns);
+		rmr_video_sample_t vs = {
+			.data = nal, .size = ns, .dts = dts, .pts = dts, .is_key = !f};
+		rmr_mux_write_video(mux, &vs);
+		free(nal);
+	}
+}
+
+/* Lost frames between two fragments: the reference before the gap lasts until
+ * the next fragment's own start, and mehd counts the gap, so a reader's time
+ * is the fragments' own. */
+TEST mux_sidx_lost_time(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	/* 60 s lost after the first fragment; the third starts 100 ticks early */
+	const int64_t starts[3] = {0, 60 * 90000LL + 10800, 60 * 90000LL + 21500};
+	for (int g = 0; g < 3; g++) {
+		put_video(mux, starts[g], 3);
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint8_t *p;
+	uint32_t len;
+	uint64_t off;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &p, &len, &off));
+	ASSERT_EQ(3, rd16(p + 38));
+	ASSERT_EQ((uint32_t)(starts[1] - starts[0]), rd32(p + 44));
+	ASSERT_EQ((uint32_t)(starts[2] - starts[1]), rd32(p + 56));
+	ASSERT_EQ(10800u, rd32(p + 68));
+	free(p);
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &p, &len, &off));
+	ASSERT_EQ((uint64_t)(starts[2] + 10800), rd64(p + 12));
+	free(p);
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* References grouped to 2 s, the first video 1 s into the file: a gap makes
+ * the open reference long enough, so the next keyframe starts another, and
+ * mehd counts from the first video sample. A gap the 32-bit duration cannot
+ * hold ends the index. */
+TEST mux_sidx_lost_time_grouped(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 2000);
+	rmr_mux_start(mux);
+
+	const int64_t t0 = 90000, t1 = t0 + 5 * 90000, t2 = t1 + 10800;
+	const int64_t far = t2 + 5000000000LL;
+	const int64_t starts[4] = {t0, t1, t2, far};
+	for (int g = 0; g < 4; g++) {
+		put_video(mux, starts[g], 3);
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint8_t *p;
+	uint32_t len;
+	uint64_t off;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &p, &len, &off));
+	ASSERT_EQ(2, rd16(p + 38));
+	ASSERT_EQ((uint64_t)t0, rd64(p + 20));
+	ASSERT_EQ((uint32_t)(t1 - t0), rd32(p + 44));
+	ASSERT_EQ(2 * 10800u, rd32(p + 56));
+	free(p);
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &p, &len, &off));
+	ASSERT_EQ((uint64_t)(far + 10800 - t0), rd64(p + 12));
+	free(p);
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* A fragment's last sample takes the duration of the one before it, which is
+ * too long after a gap inside the fragment. The next fragment's start puts
+ * that right in the reference, and in mehd. */
+TEST mux_sidx_gap_inside(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	const int64_t gap = 10 * 90000LL;
+	put_video(mux, 0, 1);
+	put_video(mux, gap, 1);
+	ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	put_video(mux, gap + 3600, 3);
+	ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint8_t *p;
+	uint32_t len;
+	uint64_t off;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &p, &len, &off));
+	ASSERT_EQ(2, rd16(p + 38));
+	ASSERT_EQ((uint32_t)gap + 3600u, rd32(p + 44));
+	ASSERT_EQ(10800u, rd32(p + 56));
+	free(p);
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &p, &len, &off));
+	ASSERT_EQ((uint64_t)gap + 4 * 3600u, rd64(p + 12));
+	free(p);
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* rad came back late, so the audio's times are seconds behind the video's,
+ * and one fragment's video was dropped: the audio left in it ends nothing.
+ * The index goes on to the last fragment, its bytes and its time. */
+TEST mux_sidx_audio_behind(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_audio_params_t ap = {.codec = RMR_AUDIO_AAC, .sample_rate = 16000, .channels = 1};
+	rmr_mux_set_audio(mux, &ap);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	const int64_t t0 = 4 * 90000;
+	uint32_t at[5];
+	for (int g = 0; g < 4; g++) {
+		at[g] = g_len;
+		if (g != 2)
+			put_video(mux, t0 + g * 10800, 3);
+		uint8_t aac[64] = {0};
+		rmr_audio_sample_t as = {.data = aac, .size = sizeof(aac), .dts = g * 1024LL};
+		rmr_mux_write_audio(mux, &as);
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+	}
+	at[4] = g_len;
+	ASSERT_EQ(0, rmr_mux_finalize(mux));
+
+	uint8_t *p;
+	uint32_t len;
+	uint64_t off;
+	ASSERT_EQ(0, rmr_mux_sidx_index(mux, &p, &len, &off));
+	ASSERT_EQ(3, rd16(p + 38));
+	ASSERT_EQ((uint64_t)t0, rd64(p + 20));
+	ASSERT_EQ(at[1] - at[0], rd32(p + 40) & 0x7FFFFFFFu);
+	ASSERT_EQ(10800u, rd32(p + 44));
+	ASSERT_EQ(at[3] - at[1], rd32(p + 52) & 0x7FFFFFFFu);
+	ASSERT_EQ(2 * 10800u, rd32(p + 56));
+	ASSERT_EQ(at[4] - at[3] + 16u, rd32(p + 64) & 0x7FFFFFFFu); /* and the count box */
+	ASSERT_EQ(10800u, rd32(p + 68));
+	free(p);
+	ASSERT_EQ(0, rmr_mux_mehd_index(mux, &p, &len, &off));
+	ASSERT_EQ((uint64_t)4 * 10800, rd64(p + 12));
+	free(p);
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
+/* A clock set back: a fragment that starts before the open reference does
+ * ends the index, and mehd does not go below 0. */
+TEST mux_sidx_time_back(void)
+{
+	mux_buf_reset();
+	rmr_mux_t *mux = rmr_mux_create(mem_write, NULL);
+	ASSERT(mux);
+
+	rmr_video_params_t vp = {
+		.codec = RMR_CODEC_H264, .width = 640, .height = 480, .timescale = 90000};
+	rmr_mux_set_video(mux, &vp, test_sps, sizeof(test_sps), test_pps, sizeof(test_pps), NULL,
+			  0);
+	rmr_mux_enable_index(mux, 8, 0);
+	rmr_mux_start(mux);
+
+	const int64_t t0 = 10 * 90000;
+	const int64_t starts[4] = {t0, t0 + 10800, t0, t0 - 90000};
+	const uint16_t refs[4] = {1, 2, 2, 2};
+	const uint64_t total[4] = {10800, 21600, 10800, 0};
+	for (int g = 0; g < 4; g++) {
+		uint8_t *p;
+		uint32_t len;
+		uint64_t off;
+		put_video(mux, starts[g], 3);
+		ASSERT_EQ(0, rmr_mux_flush_fragment(mux));
+		ASSERT_EQ(0, rmr_mux_sidx_index(mux, &p, &len, &off));
+		ASSERT_EQ(refs[g], rd16(p + 38));
+		free(p);
+		ASSERT_EQ(0, rmr_mux_mehd_index(mux, &p, &len, &off));
+		ASSERT_EQ(total[g], rd64(p + 12));
+		free(p);
+	}
+
+	rmr_mux_destroy(mux);
+	mux_buf_reset();
+	PASS();
+}
+
 /* A reservation of two references and four fragments: the index names the
  * first two fragments and ends there; the other two follow it unindexed, and
  * the file still has its mfra at the end. */
@@ -1458,6 +1690,11 @@ SUITE(mux_suite)
 {
 	RUN_TEST(mux_sidx_capacity);
 	RUN_TEST(mux_sidx_gap);
+	RUN_TEST(mux_sidx_lost_time);
+	RUN_TEST(mux_sidx_lost_time_grouped);
+	RUN_TEST(mux_sidx_gap_inside);
+	RUN_TEST(mux_sidx_audio_behind);
+	RUN_TEST(mux_sidx_time_back);
 	RUN_TEST(mux_sidx_audio_without_track);
 	RUN_TEST(mux_sidx_grouped);
 	RUN_TEST(mux_sidx_mehd_video);
