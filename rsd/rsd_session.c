@@ -1350,10 +1350,46 @@ static ssize_t rsd_conn_write(rsd_conn_writer_t *self, const char *p, size_t len
 	return n;
 }
 
+static bool rsd_conn_batch_flush(rsd_conn_writer_t *self)
+{
+	size_t len = self->batch_len;
+
+	self->batch_len = 0;
+	return len == 0 || rsd_conn_write(self, self->batch, len) == (ssize_t)len;
+}
+
+/* From here to rsd_conn_batch_end() the caller holds write_lock. */
+void rsd_conn_batch_begin(rsd_client_t *client)
+{
+	client->cw.batching = true;
+}
+
+/* False when a write of this batch failed, the final one or an earlier one:
+ * rsd_conn_write has then already shut the connection down, so the caller only
+ * stops sending the rest of the frame. */
+bool rsd_conn_batch_end(rsd_client_t *client)
+{
+	client->cw.batching = false;
+	return rsd_conn_batch_flush(&client->cw) && !atomic_load(&client->aborted);
+}
+
 static ssize_t rsd_conn_writer_t_write(VSelf, CharSlice99 data)
 {
 	VSELF(rsd_conn_writer_t);
-	return rsd_conn_write(self, data.ptr, data.len);
+
+	/* Allocated here, so clients with UDP transports never need it */
+	if (self->batching && !self->batch)
+		self->batch = malloc(RSD_BATCH_SIZE);
+	if (!self->batching || !self->batch)
+		return rsd_conn_write(self, data.ptr, data.len);
+
+	if (self->batch_len + data.len > RSD_BATCH_SIZE && !rsd_conn_batch_flush(self))
+		return -1;
+	if (data.len > RSD_BATCH_SIZE)
+		return rsd_conn_write(self, data.ptr, data.len);
+	memcpy(self->batch + self->batch_len, data.ptr, data.len);
+	self->batch_len += data.len;
+	return (ssize_t)data.len;
 }
 
 static void rsd_conn_writer_t_lock(VSelf)
