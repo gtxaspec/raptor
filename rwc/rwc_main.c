@@ -20,6 +20,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <glob.h>
+#include <limits.h>
+#include <sound/asound.h>
 
 #include <rss_ipc.h>
 #include <rss_common.h>
@@ -79,6 +81,7 @@ typedef struct {
 
 	/* Audio */
 	int mic_fd;
+	bool mic_pcm;
 	rss_ring_t *audio_ring;
 	uint64_t audio_seq;
 	uint8_t *audio_buf;
@@ -637,6 +640,97 @@ static void deliver_frame(rwc_state_t *st)
 }
 
 /* --------------------------------------------------------------------------
+ * USB microphone through the gadget's own sound card (mainline f_uac1): the
+ * card the function creates is written to with plain PCM ioctls, no alsa-lib.
+ */
+
+#define RWC_PCM_RATE 16000
+
+static void pcm_any(struct snd_pcm_hw_params *p)
+{
+	memset(p, 0, sizeof(*p));
+	for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
+		memset(p->masks[i].bits, 0xff, sizeof(p->masks[i].bits));
+	for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+	     i++) {
+		p->intervals[i].min = 0;
+		p->intervals[i].max = UINT_MAX;
+	}
+	p->rmask = ~0U;
+	p->info = ~0U;
+}
+
+static void pcm_mask(struct snd_pcm_hw_params *p, int param, unsigned int bit)
+{
+	struct snd_mask *m = &p->masks[param - SNDRV_PCM_HW_PARAM_FIRST_MASK];
+
+	memset(m->bits, 0, sizeof(m->bits));
+	m->bits[bit >> 5] = 1U << (bit & 31);
+}
+
+static void pcm_interval(struct snd_pcm_hw_params *p, int param, unsigned int v)
+{
+	struct snd_interval *i = &p->intervals[param - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+
+	i->min = i->max = v;
+	i->integer = 1;
+}
+
+/* The playback device of the card named UAC1Gadget: mono S16_LE, 16 kHz */
+static int pcm_open_gadget(void)
+{
+	char path[64], id[32];
+	struct snd_pcm_hw_params hw;
+	struct snd_pcm_sw_params sw;
+	int fd = -1;
+
+	for (int c = 0; c < 8 && fd < 0; c++) {
+		FILE *f;
+
+		snprintf(path, sizeof(path), "/proc/asound/card%d/id", c);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (fgets(id, sizeof(id), f) && !strncmp(id, "UAC1Gadget", 10)) {
+			snprintf(path, sizeof(path), "/dev/snd/pcmC%dD0p", c);
+			fd = open(path, O_WRONLY | O_NONBLOCK);
+		}
+		fclose(f);
+	}
+	if (fd < 0)
+		return -1;
+
+	pcm_any(&hw);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
+	pcm_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 1);
+	pcm_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, RWC_PCM_RATE);
+	if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
+		RSS_WARN("pcm hw_params: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+
+	memset(&sw, 0, sizeof(sw));
+	sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+	sw.period_step = 1;
+	sw.avail_min = 1;
+	sw.start_threshold = 1;
+	sw.stop_threshold =
+		hw.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]
+			.min;
+	sw.boundary = sw.stop_threshold;
+	if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 ||
+	    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+		RSS_WARN("pcm sw_params/prepare: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* --------------------------------------------------------------------------
  * Audio feed — read PCM from audio ring, byte-swap L16, write to /dev/uac_mic
  */
 
@@ -666,7 +760,9 @@ static void feed_audio(rwc_state_t *st)
 			samples[s] = __builtin_bswap16(samples[s]);
 
 		ssize_t nw = write(st->mic_fd, st->audio_buf, alen);
-		if (nw < 0 && errno != EAGAIN)
+		if (nw < 0 && st->mic_pcm && errno == EPIPE)
+			ioctl(st->mic_fd, SNDRV_PCM_IOCTL_PREPARE);
+		else if (nw < 0 && errno != EAGAIN)
 			RSS_DEBUG("uac_mic write: %s", strerror(errno));
 	}
 }
@@ -836,7 +932,11 @@ static void audio_init(rwc_state_t *st, const char *ring_name)
 	 * the kernel UAC function isn't loaded */
 	st->mic_fd = open("/dev/uac_mic", O_WRONLY | O_NONBLOCK);
 	if (st->mic_fd < 0) {
-		RSS_INFO("no /dev/uac_mic (audio disabled)");
+		st->mic_fd = pcm_open_gadget();
+		st->mic_pcm = st->mic_fd >= 0;
+	}
+	if (st->mic_fd < 0) {
+		RSS_INFO("no /dev/uac_mic and no UAC1Gadget sound card (audio disabled)");
 		goto disable;
 	}
 
@@ -861,7 +961,7 @@ static void audio_init(rwc_state_t *st, const char *ring_name)
 		goto disable;
 	}
 
-	RSS_INFO("audio: %s → /dev/uac_mic", ring_name);
+	RSS_INFO("audio: %s → %s", ring_name, st->mic_pcm ? "UAC1Gadget card" : "/dev/uac_mic");
 	return;
 
 disable:
@@ -991,7 +1091,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		int timeout = st.streaming ? 5 : 500;
+		int timeout = st.streaming ? 5 : (st.audio_ring ? 20 : 500);
 		int n = poll(fds, nfds, timeout);
 
 		if (n < 0) {
@@ -1007,11 +1107,11 @@ int main(int argc, char **argv)
 		if (nfds > 1 && (fds[1].revents & POLLIN))
 			rss_ctrl_accept_and_handle(st.ctrl, ctrl_handler, &st);
 
-		if (st.streaming) {
+		if (st.streaming)
 			deliver_frame(&st);
-			if (st.audio_enabled)
-				feed_audio(&st);
-		}
+		/* The microphone is a device of its own: it plays without video */
+		if (st.audio_enabled)
+			feed_audio(&st);
 
 		/* Ring reconnection (~every 2s at 50ms/tick when streaming) */
 		if (++reconnect_tick >= 40) {
