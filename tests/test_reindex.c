@@ -117,6 +117,24 @@ static long long size_of(const char *rel)
 	return stat(at(rel), &st) == 0 ? (long long)st.st_size : -1;
 }
 
+/* How many fragments the file holds, of any track */
+static int moofs_of(const char *rel)
+{
+	uint8_t h[8];
+	int n = 0;
+	FILE *f = fopen(at(rel), "rb");
+	if (!f)
+		return -1;
+	while (fread(h, 1, sizeof(h), f) == sizeof(h)) {
+		uint32_t len = (uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3];
+		n += !memcmp(h + 4, "moof", 4);
+		if (len < sizeof(h) || fseek(f, (long)len - (long)sizeof(h), SEEK_CUR))
+			break;
+	}
+	fclose(f);
+	return n;
+}
+
 /* How many lines of the day file name this path */
 static int lines_of(const char *idx, const char *path)
 {
@@ -147,6 +165,11 @@ static int to_file(const void *buf, uint32_t len, void *ctx)
 	return fwrite(buf, 1, len, ctx) == len ? 0 : -1;
 }
 
+/* record() loses this many seconds before frame at, all but some sound */
+static struct {
+	int at, sec;
+} lost;
+
 /* A recording as rmr writes one: frames at 10 fps, a fragment every
  * gop frames, each sample led by its capture time when utc_us is set.
  * closed: the mfra tail is there. */
@@ -162,22 +185,36 @@ static void record(const char *rel, int64_t utc_us, int frames, int gop, bool cl
 	rmr_video_params_t vp = {
 		.codec = RMR_CODEC_H264, .width = 640, .height = 360, .timescale = 90000};
 	rmr_mux_set_video(m, &vp, sps, sizeof(sps), pps, sizeof(pps), NULL, 0);
+	if (lost.sec) {
+		rmr_audio_params_t ap = {
+			.codec = RMR_AUDIO_PCMU, .sample_rate = 8000, .channels = 1};
+		rmr_mux_set_audio(m, &ap);
+	}
 	rmr_mux_start(m);
+	int64_t gap = 0; /* in tenths of a second, a frame's time */
 	for (int i = 0; i < frames; i++) {
 		uint8_t s[128];
 		int n = 0;
+		if (lost.sec && i == lost.at) {
+			uint8_t snd[160] = {0};
+			rmr_audio_sample_t as = {
+				.data = snd, .size = sizeof(snd), .dts = i * 800LL};
+			rmr_mux_flush_fragment(m);
+			rmr_mux_write_audio(m, &as);
+			gap = lost.sec * 10LL;
+		}
 		if (utc_us)
 			n = rss_sei_build_timestamp(s, sizeof(s), RSS_SEI_CODEC_H264,
 						    RSS_SEI_PREFIX_AVCC,
-						    (uint64_t)(utc_us + i * SEC / 10), 0);
+						    (uint64_t)(utc_us + (i + gap) * SEC / 10), 0);
 		static const uint8_t slice[24] = {0, 0, 0, 20, 0x65, 1, 2, 3};
 		memcpy(s + n, slice, sizeof(slice));
 		if (i % gop == 0)
 			rmr_mux_flush_fragment(m);
 		rmr_video_sample_t vs = {.data = s,
 					 .size = (uint32_t)n + sizeof(slice),
-					 .dts = i * 9000LL,
-					 .pts = i * 9000LL,
+					 .dts = (i + gap) * 9000LL,
+					 .pts = (i + gap) * 9000LL,
 					 .is_key = i % gop == 0};
 		rmr_mux_write_video(m, &vs);
 	}
@@ -389,6 +426,42 @@ TEST index_adds_the_missing_lines(void)
 	ASSERT_EQ(0, s.last.added);
 	ASSERT_EQ(0, stat(at("index/2026-12-12.idx"), &b));
 	ASSERT_EQ(a.st_ino, b.st_ino);
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* Time lost inside a recording counts in its length, a fragment of sound alone
+ * does not, and a rebuild keeps a length only while it is near the file's own */
+TEST lost_time_is_in_the_length(void)
+{
+	const char *rel = "2026-12-13/00-00-00.mp4", *idx = "index/2026-12-13.idx";
+	const int64_t own = 24 * SEC; /* 4 s of video and the 20 s between */
+	char want[256];
+	rmr_probe_t p;
+	root_new();
+	lost.at = 20;
+	lost.sec = 20;
+	record(rel, T0, 40, 10, true);
+	lost.sec = 0;
+	ASSERT_EQ(0, rmr_probe_file(AT_FDCWD, at(rel), &p, NULL, NULL));
+	ASSERT_EQ(5, moofs_of(rel));
+	ASSERT_EQ(4, p.fragments); /* the sound's is none of them */
+	ASSERT_EQ(own, p.media_us);
+
+	rmr_catalog_t *c = open_cat();
+	ASSERT_EQ(RMR_CAT_OK, run_job(c, RMR_CAT_JOB_INDEX).last.result);
+	ASSERT_STR_EQ(line(want, sizeof(want), T0, own, rel, "segment", "main", "-"), slurp(idx));
+	/* a line some seconds off the file is rmr's own, from open to close */
+	static const int off[] = {14, -14, 16, -16};
+	for (int i = 0; i < 4; i++) {
+		line(want, sizeof(want), T0, own + off[i] * SEC, rel, "segment", "main", "-");
+		put(idx, want, strlen(want));
+		ASSERT_EQ(RMR_CAT_OK, run_job(c, RMR_CAT_JOB_REBUILD).last.result);
+		if (abs(off[i]) > 15)
+			line(want, sizeof(want), T0, own, rel, "segment", "main", "-");
+		ASSERT_STR_EQ(want, slurp(idx));
+	}
 	rmr_catalog_close(c);
 	root_free();
 	PASS();
@@ -2033,6 +2106,7 @@ SUITE(reindex_suite)
 	RUN_TEST(probe_reads_rmr_files);
 	RUN_TEST(probe_takes_damaged_files);
 	RUN_TEST(index_adds_the_missing_lines);
+	RUN_TEST(lost_time_is_in_the_length);
 	RUN_TEST(index_without_capture_times_reads_the_name);
 	RUN_TEST(rebuild_repairs_a_damaged_catalog);
 	RUN_TEST(rebuild_keeps_event_lines);
