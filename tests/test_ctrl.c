@@ -383,11 +383,13 @@ void *rvd_ivs_thread(void *arg)
 	return NULL;
 }
 
+static bool ivs_owns_fs;
+
 bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn)
 {
 	(void)st;
 	(void)fs_chn;
-	return false;
+	return ivs_owns_fs;
 }
 
 int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
@@ -1545,6 +1547,55 @@ TEST privacy_says_which_streams_are_hidden(void)
 	PASS();
 }
 
+/* Raw frames are taken before the cover, bayer ones before the ISP. */
+TEST save_refuses_raw_pictures_under_privacy(void)
+{
+	static const char raw0[] =
+		"{\"cmd\":\"save\",\"format\":\"raw\",\"channel\":0,\"file\":\"/nonexistent/x\"}";
+	static const char raw1[] =
+		"{\"cmd\":\"save\",\"format\":\"raw\",\"channel\":1,\"file\":\"/nonexistent/x\"}";
+	/* stream 2 is stream 0's snapshot channel, on the same framesource */
+	static const char raw2[] =
+		"{\"cmd\":\"save\",\"format\":\"raw\",\"channel\":2,\"file\":\"/nonexistent/x\"}";
+	static const char bayer[] =
+		"{\"cmd\":\"save\",\"format\":\"bayer\",\"file\":\"/nonexistent/x\"}";
+
+	setup();
+	st.streams[1].fs_chn = 4; /* not its index */
+	st.privacy[1] = true;
+	call(raw1);
+	ASSERT(strstr(resp, "privacy is on"));
+	call(bayer);
+	ASSERT(strstr(resp, "privacy is on"));
+	call(raw0); /* the other stream is not under it */
+	ASSERT_FALSE(strstr(resp, "privacy is on"));
+	call(raw2);
+	ASSERT_FALSE(strstr(resp, "privacy is on"));
+
+	st.privacy[1] = false;
+	st.privacy[0] = true;
+	call(raw0);
+	ASSERT(strstr(resp, "privacy is on"));
+	call(raw2);
+	ASSERT(strstr(resp, "privacy is on"));
+	no_cover = 0; /* its cover is lost, so all the more */
+	call(raw0);
+	no_cover = -1;
+	ASSERT(strstr(resp, "privacy is on"));
+	ivs_owns_fs = true; /* the frame would come from the detector */
+	call(raw0);
+	ivs_owns_fs = false;
+	ASSERT(strstr(resp, "privacy is on"));
+
+	st.privacy[0] = false;
+	call(raw1);
+	ASSERT_FALSE(strstr(resp, "privacy is on"));
+	call(bayer);
+	ASSERT_FALSE(strstr(resp, "privacy is on"));
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  IVS gating: commands require ivs_active
  * ══════════════════════════════════════════════════════════════════ */
@@ -1820,6 +1871,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(privacy_per_channel_doesnt_affect_other);
 	RUN_TEST(privacy_response_excludes_jpeg);
 	RUN_TEST(privacy_says_which_streams_are_hidden);
+	RUN_TEST(save_refuses_raw_pictures_under_privacy);
 
 	/* IVS gating */
 	RUN_TEST(ivs_detections_blocked_when_inactive);
