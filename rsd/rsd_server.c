@@ -472,6 +472,8 @@ static void admit_client(rsd_server_t *srv, int fd, const struct sockaddr_storag
 		pthread_mutex_destroy(&client->write_lock);
 		goto reject_client;
 	}
+	if (srv->sendq_kb > 0)
+		client->sendq.max_bytes = (uint32_t)srv->sendq_kb * 1024u;
 	{
 		pthread_attr_t sa;
 		pthread_attr_init(&sa);

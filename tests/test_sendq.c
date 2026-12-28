@@ -271,8 +271,37 @@ TEST destroy_frees_pending_entries(void)
 	PASS();
 }
 
+TEST byte_cap_drops_video_and_keeps_audio(void)
+{
+	rsd_sendq_t q;
+	static uint8_t big[100 * 1024];
+	ASSERT_EQ(0, rsd_sendq_init(&q));
+	q.max_bytes = 250 * 1024;
+
+	ASSERT_EQ(RSD_SENDQ_OK, push_a(&q, 1));
+	ASSERT_EQ(RSD_SENDQ_OK, rsd_sendq_push_video(&q, big, sizeof(big), 2, 0, NULL, 0, false));
+	ASSERT_EQ(RSD_SENDQ_OK, rsd_sendq_push_video(&q, big, sizeof(big), 3, 0, NULL, 0, false));
+	/* third 100 KiB frame is over the cap: video is dropped, audio stays */
+	ASSERT_EQ(RSD_SENDQ_DROPPED,
+		  rsd_sendq_push_video(&q, big, sizeof(big), 4, 0, NULL, 0, false));
+	ASSERT_EQ(1, q.count);
+	ASSERT_EQ((uint32_t)sizeof(payload), q.bytes);
+	ASSERT_EQ(1u, q.overflows);
+
+	/* a frame bigger than the cap still goes in when the queue is empty */
+	rsd_sendq_entry_t e;
+	ASSERT(rsd_sendq_take_audio_locked(&q, &e));
+	rsd_sendq_release_entry(&e);
+	ASSERT_EQ(0u, q.bytes);
+	q.max_bytes = 1024;
+	ASSERT_EQ(RSD_SENDQ_OK, rsd_sendq_push_video(&q, big, sizeof(big), 5, 0, NULL, 0, false));
+	rsd_sendq_destroy(&q);
+	PASS();
+}
+
 SUITE(sendq_suite)
 {
+	RUN_TEST(byte_cap_drops_video_and_keeps_audio);
 	RUN_TEST(push_pop_order_preserved);
 	RUN_TEST(video_overflow_keeps_ordered_audio);
 	RUN_TEST(video_overflow_all_video_empties);

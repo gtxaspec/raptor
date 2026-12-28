@@ -17,6 +17,7 @@
 int rsd_sendq_init(rsd_sendq_t *q)
 {
 	memset(q, 0, sizeof(*q));
+	q->max_bytes = RSD_SENDQ_MAX_BYTES;
 	if (pthread_mutex_init(&q->lock, NULL) != 0)
 		return -1;
 	if (pthread_cond_init(&q->cond, NULL) != 0) {
@@ -64,6 +65,7 @@ static void sendq_drop_video_locked(rsd_sendq_t *q)
 			audio[audio_count++] = entry;
 		} else {
 			q->drop_video++;
+			q->bytes -= entry.len;
 			rsd_sendq_release_entry(&entry);
 		}
 	}
@@ -94,6 +96,7 @@ bool rsd_sendq_take_audio_locked(rsd_sendq_t *q, rsd_sendq_entry_t *out)
 			continue;
 
 		*out = q->entries[idx];
+		q->bytes -= out->len;
 		q->entries[idx].data = NULL;
 		/* Shift the entries behind it forward to fill the gap */
 		for (int j = i; j > 0; j--) {
@@ -171,7 +174,7 @@ int rsd_sendq_push_video(rsd_sendq_t *q, const uint8_t *data, uint32_t len, uint
 		return -1;
 	}
 
-	if (q->count >= RSD_SENDQ_SLOTS) {
+	if (q->count >= RSD_SENDQ_SLOTS || (q->bytes && q->bytes + len > q->max_bytes)) {
 		q->overflows++;
 		sendq_drop_video_locked(q);
 		q->drop_video++; /* incoming pre-keyframe frame */
@@ -187,6 +190,7 @@ int rsd_sendq_push_video(rsd_sendq_t *q, const uint8_t *data, uint32_t len, uint
 	slot->capture_us = capture_us;
 	slot->type = RSD_FRAME_VIDEO;
 	slot->codec = 0;
+	q->bytes += len;
 
 	q->head = (q->head + 1) % RSD_SENDQ_SLOTS;
 	q->count++;
@@ -250,6 +254,7 @@ int rsd_sendq_push_audio(rsd_sendq_t *q, uint32_t codec, const uint8_t *data, ui
 	slot->type = RSD_FRAME_AUDIO;
 	slot->codec = codec;
 	slot->zerocopy = false; /* unused, kept for ABI compat */
+	q->bytes += len;
 
 	q->head = (q->head + 1) % RSD_SENDQ_SLOTS;
 	q->count++;

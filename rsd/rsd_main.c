@@ -85,6 +85,7 @@ int main(int argc, char **argv)
 	if (srv.session_timeout < 10)
 		srv.session_timeout = 10;
 	srv.tcp_sndbuf = rss_config_get_int(dctx.cfg, "rtsp", "tcp_sndbuf", 64 * 1024);
+	srv.sendq_kb = rss_config_get_int(dctx.cfg, "rtsp", "sendq_kb", 512);
 	srv.send_timeout = rss_config_get_int(dctx.cfg, "rtsp", "send_timeout", 10);
 	if (srv.send_timeout < 1)
 		srv.send_timeout = 1;

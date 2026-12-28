@@ -299,6 +299,7 @@ typedef struct rsd_server {
 	int max_clients;     /* runtime limit (≤ RSD_MAX_CLIENTS) */
 	int session_timeout; /* RTSP session timeout in seconds */
 	int tcp_sndbuf;	     /* TCP send buffer size (bytes) */
+	int sendq_kb;	     /* per-client send queue cap in KiB */
 	int preauth_timeout; /* seconds a connection may go without one accepted request */
 	int send_timeout;    /* seconds a TCP write may make no progress before the client is cut */
 	bool rtcp_sr;	     /* send RTCP Sender Reports (default true) */

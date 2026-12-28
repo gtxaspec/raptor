@@ -281,6 +281,7 @@ void *rsd_client_send_thread(void *arg)
 		q->entries[q->tail].data = NULL;
 		q->tail = (q->tail + 1) % RSD_SENDQ_SLOTS;
 		q->count--;
+		q->bytes -= entry.len;
 		pthread_mutex_unlock(&q->lock);
 
 		if (entry.type == RSD_FRAME_VIDEO) {

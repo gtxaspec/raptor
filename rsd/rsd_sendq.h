@@ -19,6 +19,11 @@
  * next to the send-latency hit we'd otherwise take from a barrier
  * wait, especially on slow single-core SoCs. */
 #define RSD_SENDQ_SLOTS	  32
+/* Cap on the payload bytes one client may hold queued. 32 slots of noisy
+ * 2560x1440 frames is several MB, which a 64 MB camera does not have: with two
+ * clients rsd was OOM-killed. Over the cap a push counts as an overflow. The
+ * frame being sent is not counted. */
+#define RSD_SENDQ_MAX_BYTES (512u * 1024u)
 #define RSD_FRAME_VIDEO	  0
 #define RSD_FRAME_AUDIO	  1
 #define RSD_SENDQ_OK	  0
@@ -41,6 +46,8 @@ typedef struct {
 	int head;
 	int tail;
 	int count;
+	uint32_t bytes;	    /* payload bytes queued */
+	uint32_t max_bytes; /* 0 = RSD_SENDQ_MAX_BYTES */
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
 	bool shutdown;
