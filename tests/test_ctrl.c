@@ -319,14 +319,39 @@ void rvd_stream_publish_info(rvd_state_t *st, int idx)
 	rec.publish_chn = idx;
 }
 
+static int no_cover = -1; /* a stream that lost its cover */
+static bool refuse;	  /* no stream has one, so "on" is refused */
+
+/* The last thing rvd told rad, "" for nothing */
+static char rad_told[16];
+int __real_rss_ctrl_cmd(const char *path, const char *cmd, char *resp_buf, int resp_buf_size,
+			int timeout_ms);
+int __wrap_rss_ctrl_cmd(const char *path, const char *cmd, char *resp_buf, int resp_buf_size,
+			int timeout_ms);
+int __wrap_rss_ctrl_cmd(const char *path, const char *cmd, char *resp_buf, int resp_buf_size,
+			int timeout_ms)
+{
+	if (strcmp(path, RSS_RUN_DIR "/rad.sock") != 0)
+		return __real_rss_ctrl_cmd(path, cmd, resp_buf, resp_buf_size, timeout_ms);
+	rss_strlcpy(rad_told, cmd, sizeof(rad_told));
+	return 0;
+}
+
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
 {
+	if (enable && refuse)
+		return;
 	if (stream >= 0 && stream < st->stream_count) {
 		st->privacy[stream] = enable;
 	} else {
 		for (int i = 0; i < st->stream_count; i++)
 			st->privacy[i] = enable;
 	}
+}
+
+bool rvd_osd_privacy(const rvd_state_t *st, int s)
+{
+	return st->privacy[s] && s != no_cover;
 }
 
 /* One region the osd-show tests can act on. Anything else is "not found",
@@ -1479,6 +1504,47 @@ TEST privacy_response_excludes_jpeg(void)
 	PASS();
 }
 
+/* The microphone follows what was asked for, the answer what is hidden. */
+TEST privacy_says_which_streams_are_hidden(void)
+{
+	setup();
+	no_cover = 1;
+	call("{\"cmd\":\"privacy\",\"value\":\"on\"}");
+	no_cover = -1;
+	ASSERT(strstr(resp, "\"on\",\"off\""));
+	ASSERT(strstr(resp, "\"audio_muted\":true"));
+	ASSERT_STR_EQ("mute", rad_told);
+	call("{\"cmd\":\"privacy\",\"value\":\"off\",\"channel\":1}");
+	ASSERTm("stream 0 is under privacy", strstr(resp, "\"audio_muted\":true"));
+	ASSERT_STR_EQ("mute", rad_told);
+	call("{\"cmd\":\"privacy\",\"value\":\"off\"}");
+	ASSERT(strstr(resp, "\"audio_muted\":false"));
+	ASSERT_STR_EQ("unmute", rad_told);
+
+	rad_told[0] = 0;
+	refuse = true;
+	call("{\"cmd\":\"privacy\",\"value\":\"on\"}");
+	refuse = false;
+	ASSERT(strstr(resp, "\"off\",\"off\""));
+	ASSERTm("no stream is under privacy", strstr(resp, "\"audio_muted\":false"));
+	ASSERT_STR_EQm("a refused on opens the microphone", "", rad_told);
+
+	/* the toggle goes by the answer: stream 0 says off, so it asks for on */
+	st.privacy[0] = st.privacy[1] = true;
+	no_cover = 0;
+	call("{\"cmd\":\"privacy\"}");
+	no_cover = -1;
+	ASSERT(strstr(resp, "\"off\",\"on\""));
+	ASSERTm("stream 1 is under privacy", strstr(resp, "\"audio_muted\":true"));
+	/* and for one stream: stream 1 says off, so it stays asked for */
+	no_cover = 1;
+	call("{\"cmd\":\"privacy\",\"channel\":1}");
+	no_cover = -1;
+	ASSERTm("the toggle goes by the request", st.privacy[1]);
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  IVS gating: commands require ivs_active
  * ══════════════════════════════════════════════════════════════════ */
@@ -1753,6 +1819,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(privacy_toggle_flips_current);
 	RUN_TEST(privacy_per_channel_doesnt_affect_other);
 	RUN_TEST(privacy_response_excludes_jpeg);
+	RUN_TEST(privacy_says_which_streams_are_hidden);
 
 	/* IVS gating */
 	RUN_TEST(ivs_detections_blocked_when_inactive);

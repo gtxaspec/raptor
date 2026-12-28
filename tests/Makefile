@@ -57,6 +57,9 @@ TEST_HDRS = $(wildcard *.h ../*/*.h ../../raptor-hal/include/*.h \
 # test_osd_privacy.c includes it, for its static functions.
 TEST_INCS = ../rvd/rvd_osd.c
 
+# test_ctrl.c records what rvd tells rad.
+LDFLAGS += -Wl,--wrap=rss_ctrl_cmd
+
 tests: $(TEST_SRCS) $(LIB_SRCS) $(CTRL_SRCS) $(IPC_SRCS) $(SDP_SRC) $(TEST_HDRS) $(TEST_INCS)
 	$(CC) $(CFLAGS) -DRWD_H -include ../fuzz/fuzz_rwd_shim.h \
 		-o $@ $(TEST_SRCS) $(LIB_SRCS) $(CTRL_SRCS) $(IPC_SRCS) $(SDP_SRC) $(LDFLAGS)

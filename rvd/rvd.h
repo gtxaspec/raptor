@@ -170,7 +170,7 @@ struct rvd_state {
 
 	/* Privacy mode (full-frame cover, per-stream) */
 	int privacy_handles[RVD_MAX_STREAMS]; /* HAL region handles, -1 if none */
-	bool privacy[RVD_MAX_STREAMS];
+	bool privacy[RVD_MAX_STREAMS];	      /* asked for; see rvd_osd_privacy */
 	_Atomic bool pipeline_ready; /* set after FS enable + encoder start */
 
 #define RVD_MAX_BIND_STAGES 5 /* FS [→ IVS] [→ OSD] → ENC + headroom */
@@ -279,6 +279,7 @@ void rvd_osd_deinit_stream(rvd_state_t *st, int idx);
 void rvd_osd_check(rvd_state_t *st);
 void *rvd_osd_thread(void *arg);
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
+bool rvd_osd_privacy(const rvd_state_t *st, int s);
 
 /* rvd_ctrl.c */
 int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
