@@ -92,7 +92,8 @@ int rmr_mux_set_audio(rmr_mux_t *mux, const rmr_audio_params_t *params);
 /* Write file header (ftyp + moov). */
 int rmr_mux_start(rmr_mux_t *mux);
 
-/* Accumulate samples into current fragment. */
+/* Accumulate samples into current fragment. Audio is refused (-1) when the
+ * file has no audio track (no rmr_mux_set_audio before rmr_mux_start). */
 int rmr_mux_write_video(rmr_mux_t *mux, const rmr_video_sample_t *sample);
 int rmr_mux_write_audio(rmr_mux_t *mux, const rmr_audio_sample_t *sample);
 
