@@ -74,6 +74,16 @@ int rmr_tz_offset(int64_t rt_us);
 int rmr_storage_open_file_at(rmr_storage_t *st, int64_t rt_us, int utc_off_s, const char *suffix,
 			     char *path_out, int path_out_size);
 
+/* The two halves of rmr_storage_open_file_at. The name is formed without
+ * touching the storage; the create makes the day and hour directories (not
+ * the root: that is rmr_storage_available's) and the file, on any thread,
+ * and leaves the name it got in path (".1" to ".9" before
+ * ".mp4" when the one asked for is taken). name returns 0 or -1, create an
+ * fd or -1 with errno set. */
+int rmr_storage_name_file_at(const rmr_storage_t *st, int64_t rt_us, int utc_off_s,
+			     const char *suffix, char *path_out, int path_out_size);
+int rmr_storage_create_file(rmr_storage_t *st, char *path, int path_size);
+
 /* One file name shared by every track that opens a file for the same
  * period, so a front HH-MM-SS.mp4 pairs with its HH-MM-SS_R.mp4. */
 typedef struct {

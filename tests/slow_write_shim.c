@@ -2,19 +2,23 @@
  * slow_write_shim.c -- LD_PRELOAD: a slow card
  *
  * Writes to regular files go at SLOW_WRITE_KBPS (KB/s, shared by every
- * thread of the process), and fdatasync/fsync take SLOW_SYNC_MS, so rmr
- * meets the storage an SD card is. Once the file SYNC_FAIL_FLAG names
- * exists, fdatasync/fsync of a regular file fail with EIO while writes
- * still succeed: a card pulled under the page cache. Other fds (sockets,
- * pipes, rings, stdout/stderr) are untouched; unset variables leave that
- * part alone.
+ * thread of the process), fdatasync/fsync take SLOW_SYNC_MS and creating
+ * an .mp4 takes SLOW_CREATE_MS, so rmr meets the storage an SD card is.
+ * Once the file SYNC_FAIL_FLAG names exists, fdatasync/fsync of a regular
+ * file fail with EIO while writes still succeed: a card pulled under the
+ * page cache. While the file CREATE_FAIL_FLAG names exists, creating an
+ * .mp4 fails with ENOSPC. Other fds (sockets, pipes, rings, stdout/stderr) are
+ * untouched; unset variables leave that part alone.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -97,6 +101,38 @@ ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off)
 	pace(fd, iov_len(iov, cnt));
 	return real(fd, iov, cnt, off);
 }
+
+static int create(const char *name, const char *path, int flags, mode_t mode)
+{
+	const char *e = getenv("SLOW_CREATE_MS");
+	size_t n = strlen(path);
+	if (e && (flags & O_CREAT) && n > 4 && strcmp(path + n - 4, ".mp4") == 0)
+		usleep((useconds_t)atoi(e) * 1000);
+	const char *flag = getenv("CREATE_FAIL_FLAG");
+	if (flag && (flags & O_CREAT) && n > 4 && strcmp(path + n - 4, ".mp4") == 0 &&
+	    access(flag, F_OK) == 0) {
+		errno = ENOSPC;
+		return -1;
+	}
+	int (*real)(const char *, int, ...) =
+		(int (*)(const char *, int, ...))dlsym(RTLD_NEXT, name);
+	return real(path, flags, mode);
+}
+
+#define CREATE_SHIM(name)                                                                          \
+	int name(const char *path, int flags, ...)                                                 \
+	{                                                                                          \
+		mode_t mode = 0;                                                                   \
+		if (flags & O_CREAT) {                                                             \
+			va_list ap;                                                                \
+			va_start(ap, flags);                                                       \
+			mode = va_arg(ap, mode_t);                                                 \
+			va_end(ap);                                                                \
+		}                                                                                  \
+		return create(#name, path, flags, mode);                                           \
+	}
+CREATE_SHIM(open)
+CREATE_SHIM(open64)
 
 static void sync_pause(void)
 {

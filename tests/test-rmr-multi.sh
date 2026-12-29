@@ -563,6 +563,111 @@ else
 	fail "slow write shim did not build"
 fi
 
+echo "--- slow creates: the first files, a file change and a clip lose nothing ---"
+# Creating a file on an SD card takes tens of milliseconds, and up to a
+# second while the card is busy. On the main loop that left the rings
+# unread; on the writer thread the write buffer takes it.
+SHIM="$OUT/slow_write_shim.so"
+if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthread; then
+	ASAN_RT="$(ldd "$OUT/rmr" 2> /dev/null | awk '/libasan|libtsan/{print $3; exit}')"
+	mkdir -p "$WORK/slowopen"
+	base_conf "$WORK/slowopen" > "$WORK/slowopen.conf"
+	printf 'mode = both\nstreams = main, s1_main:R\n\n[log]\nlevel = debug\n' >> "$WORK/slowopen.conf"
+	LD_PRELOAD="$ASAN_RT $SHIM" SLOW_CREATE_MS=${SLOW_CREATE_MS:-800} start rmr-slowopen "$OUT/rmr" -c "$WORK/slowopen.conf" -f -d
+	RMR_PID=$LAST_PID
+	wait_for 10 "len(d['tracks']) == 2 and all(t['frames'] > 0 for t in d['tracks'])" || fail "slow-create rmr not recording: $(status)"
+	ev start
+	sleep 4
+	ev stop
+	for _ in $(seq 75); do
+		S=$(closed_pairs "$WORK/slowopen" | grep -v /clips/ | head -1)
+		[ -n "$S" ] && break
+		sleep 0.2
+	done
+	sleep 1
+	LOST=$(st_get "[t['frames_lost'] + t['dropped'] for t in d['tracks']]")
+	[ "$LOST" = "[0, 0]" ] && pass "no frame lost behind ${SLOW_CREATE_MS:-800} ms creates" || fail "frames lost or dropped behind slow creates: $LOST"
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+	STALL=$(grep -o "main loop stalled [0-9]* ms" "$WORK/rmr-slowopen.log" | head -3 | tr '\n' ' ')
+	[ -z "$STALL" ] && pass "the main loop never waits for a create" || fail "main loop waited for a create: $STALL"
+	R=$([ -n "$S" ] && verify "$S")
+	[ "$R" = ok ] && pass "segment behind slow creates verifies" || fail "slow-create segment: ${S:-none} $R"
+	C=$(closed_pairs "$WORK/slowopen/clips" | head -1)
+	R=$([ -n "$C" ] && verify "$C")
+	[ "$R" = ok ] && pass "clip behind slow creates verifies" || fail "slow-create clip: ${C:-none} $R"
+else
+	fail "slow write shim did not build"
+fi
+
+echo "--- creates that fail, with a lock sent meanwhile: recording goes on when they work ---"
+SHIM="$OUT/slow_write_shim.so"
+if cc -shared -fPIC -O2 -o "$SHIM" "$SCRIPT_DIR/slow_write_shim.c" -ldl -lpthread; then
+	ASAN_RT="$(ldd "$OUT/rmr" 2> /dev/null | awk '/libasan|libtsan/{print $3; exit}')"
+	mkdir -p "$WORK/nocreate"
+	base_conf "$WORK/nocreate" > "$WORK/nocreate.conf"
+	printf 'mode = both\nstream = 0\n\n[log]\nlevel = debug\n' >> "$WORK/nocreate.conf"
+	touch "$WORK/create-fails"
+	LD_PRELOAD="$ASAN_RT $SHIM" SLOW_CREATE_MS=60 CREATE_FAIL_FLAG="$WORK/create-fails" start rmr-nocreate "$OUT/rmr" -c "$WORK/nocreate.conf" -f -d
+	RMR_PID=$LAST_PID
+	# a lock is always waiting, so one is handled between a create failing
+	# (60 ms after it was asked for) and the main loop noticing
+	T0=$SECONDS
+	while [ $((SECONDS - T0)) -lt 20 ] && [ "$(grep -c "failed to open segment" "$WORK/rmr-nocreate.log")" -lt 6 ]; do
+		LOCKS=()
+		for _ in 1 2 3 4; do
+			ev lock &
+			LOCKS+=($!)
+		done
+		wait "${LOCKS[@]}"
+	done
+	N=$(grep -c "failed to open segment" "$WORK/rmr-nocreate.log")
+	[ "$N" -ge 6 ] && [ "$(st_get "d['recording']")" = "True" ] &&
+		pass "a failed create is tried again ($N times), recording stays on" ||
+		fail "after $N failed creates: $(status)"
+	rm -f "$WORK/create-fails"
+	wait_for 5 "d['file'] and d['frames'] > 25" && pass "recording starts once files can be created" ||
+		fail "no recording after the creates work: $(status)"
+	# Recording ends with a lock still waiting for its file: it is given up,
+	# and the clip that was never created is not logged as closed
+	GIVEN_UP="a lock's file was never created"
+	touch "$WORK/create-fails"
+	ev start
+	T0=$SECONDS
+	while [ $((SECONDS - T0)) -lt 20 ] && ! grep -q "$GIVEN_UP" "$WORK/rmr-nocreate.log"; do
+		ev enable
+		LOCKS=()
+		for _ in 1 2 3 4 5 6; do
+			ev lock &
+			LOCKS+=($!)
+		done
+		wait "${LOCKS[@]}"
+		sleep 0.0$((RANDOM % 10))
+		ev disable
+		sleep 0.2
+	done
+	ev stop
+	wait_for 5 "not d['clip']" || fail "clip still wanted after stop: $(status)"
+	grep -q "$GIVEN_UP" "$WORK/rmr-nocreate.log" && pass "a lock whose file never came ends with the recording" ||
+		fail "the lock was not given up"
+	N=$(grep -c "failed to open segment: .*/clips/" "$WORK/rmr-nocreate.log")
+	C=$(grep -c "motion clip closed" "$WORK/rmr-nocreate.log")
+	[ "$N" -ge 1 ] && [ "$C" -eq 0 ] && pass "a clip that was never created is not logged as closed" ||
+		fail "$N failed clip creates, $C clips logged as closed"
+	rm -f "$WORK/create-fails"
+	ev enable
+	wait_for 5 "d['file'] and d['frames'] > 25" || fail "no recording after enable: $(status)"
+	F=$(st_get "d['file']")
+	case "$F" in
+		*/locked/* | "") fail "a lock from before the stop reached a later file: ${F:-none}" ;;
+		*) pass "the next recording is not locked" ;;
+	esac
+	kill "$RMR_PID"
+	wait "$RMR_PID" 2> /dev/null
+else
+	fail "slow write shim did not build"
+fi
+
 echo "--- a card gone under the page cache: noticed by the default periodic sync ---"
 # After a card is pulled, write() still succeeds into the page cache; only a
 # sync reports the loss. With no sync_interval_ms in the config, a failing

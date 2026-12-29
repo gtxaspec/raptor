@@ -31,8 +31,18 @@
 
 typedef struct rmr_state rmr_state_t;
 
+/* A segment or clip file being created on the writer thread. path is the
+ * writer's while state is RMR_OPEN_PENDING, the main loop's otherwise. */
+enum { RMR_OPEN_NONE, RMR_OPEN_PENDING, RMR_OPEN_DONE, RMR_OPEN_FAILED };
+
+typedef struct {
+	rmr_storage_t *storage;
+	char path[256];
+	_Atomic int state;
+} rmr_file_open_t;
+
 /* One recorded video stream: its ring and every file it writes
- * (main thread only). */
+ * (main thread only, but for what rmr_file_open_t says). */
 typedef struct {
 	rmr_state_t *st;
 	char ring_name[RMR_RING_NAME_MAX];
@@ -70,6 +80,8 @@ typedef struct {
 	/* Continuous segment */
 	rmr_mux_t *mux;
 	int segment_fd;
+	rmr_file_open_t segment_open;
+	bool segment_lock_due;	/* a lock came while the file was being created */
 	uint64_t segment_bytes; /* file offset for GPS records */
 	char segment_path[256];
 	bool segment_locked; /* segment_path is already in the locked tree */
@@ -88,6 +100,8 @@ typedef struct {
 	/* Motion clip */
 	rmr_mux_t *clip_mux;
 	int clip_fd;
+	rmr_file_open_t clip_open;
+	bool clip_wait_key; /* the last create failed: retry at a keyframe */
 	char clip_path[256];
 	uint32_t clip_stamp;
 	rmr_sign_stream_t sign_clip;
