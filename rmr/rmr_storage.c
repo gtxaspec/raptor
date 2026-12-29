@@ -39,6 +39,9 @@ struct rmr_storage {
 	 * seconds on a dying card: never on the frame path. It hands its
 	 * pick over in picked; the main loop applies it. */
 	bool auto_root;
+	void (*on_delete)(void *ctx, const char *path);
+	void (*on_move)(void *ctx, const char *from, const char *to);
+	void *hook_ctx;
 	char subdir[32];
 	pthread_t pick_thr;
 	pthread_mutex_t pick_lock; /* never held across a pick */
@@ -114,6 +117,9 @@ rmr_storage_t *rmr_storage_create(const rmr_storage_config_t *cfg)
 	st->max_storage_mb = cfg->max_storage_mb;
 	st->max_storage_pct = cfg->max_storage_pct;
 	st->min_free_mb = cfg->min_free_mb;
+	st->on_delete = cfg->on_delete;
+	st->on_move = cfg->on_move;
+	st->hook_ctx = cfg->hook_ctx;
 	st->cleanup_delay_ms = cfg->cleanup_delay_ms;
 	st->hour_dirs = cfg->hour_dirs;
 	pthread_mutex_init(&st->clean_lock, NULL);
@@ -796,6 +802,8 @@ int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *o
 	rss_mkdir_p(dir);
 	if (rename(path, dst) < 0)
 		return -1;
+	if (locked->on_move)
+		locked->on_move(locked->hook_ctx, path, dst);
 	snprintf(out, (size_t)out_size, "%s", dst);
 	return 0;
 }
@@ -936,6 +944,8 @@ static int64_t unlink_paced(rmr_storage_t *st, const char *path, int *deleted, i
 	if (stat(path, &fst) != 0 || unlink(path) != 0)
 		return 0;
 	(*deleted)++;
+	if (st->on_delete)
+		st->on_delete(st->hook_ctx, path);
 	/* a fragmented segment's truncate holds f2fs locks the writer needs:
 	 * give it the card between files */
 	if (st->pacing)

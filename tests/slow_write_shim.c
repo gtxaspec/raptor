@@ -5,7 +5,10 @@
  * thread of the process), and fdatasync/fsync take SLOW_SYNC_MS, so rmr
  * meets the storage an SD card is. Once the file SYNC_FAIL_FLAG names
  * exists, fdatasync/fsync of a regular file fail with EIO while writes
- * still succeed: a card pulled under the page cache. Other fds (sockets,
+ * still succeed: a card pulled under the page cache (with SYNC_FAIL_MATCH
+ * set, only for files whose path contains it). Once the file
+ * WRITE_FAIL_FLAG names exists, writes to a regular file fail with
+ * ENOSPC: a full card. Other fds (sockets,
  * pipes, rings, stdout/stderr) are untouched; unset variables leave that
  * part alone.
  */
@@ -14,7 +17,9 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -53,6 +58,17 @@ static void pace(int fd, size_t len)
 		usleep((useconds_t)(wait * 1e6));
 }
 
+static int write_fails(int fd)
+{
+	const char *flag = getenv("WRITE_FAIL_FLAG");
+	struct stat st;
+	if (!flag || fd <= 2 || access(flag, F_OK) != 0 || fstat(fd, &st) != 0 ||
+	    !S_ISREG(st.st_mode))
+		return 0;
+	errno = ENOSPC;
+	return 1;
+}
+
 static size_t iov_len(const struct iovec *iov, int cnt)
 {
 	size_t n = 0;
@@ -67,6 +83,8 @@ ssize_t write(int fd, const void *buf, size_t len)
 	if (!real)
 		real = (ssize_t(*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
 	pace(fd, len);
+	if (write_fails(fd))
+		return -1;
 	return real(fd, buf, len);
 }
 
@@ -76,6 +94,8 @@ ssize_t pwrite(int fd, const void *buf, size_t len, off_t off)
 	if (!real)
 		real = (ssize_t(*)(int, const void *, size_t, off_t))dlsym(RTLD_NEXT, "pwrite");
 	pace(fd, len);
+	if (write_fails(fd))
+		return -1;
 	return real(fd, buf, len, off);
 }
 
@@ -85,6 +105,8 @@ ssize_t writev(int fd, const struct iovec *iov, int cnt)
 	if (!real)
 		real = (ssize_t(*)(int, const struct iovec *, int))dlsym(RTLD_NEXT, "writev");
 	pace(fd, iov_len(iov, cnt));
+	if (write_fails(fd))
+		return -1;
 	return real(fd, iov, cnt);
 }
 
@@ -95,6 +117,8 @@ ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off)
 		real = (ssize_t(*)(int, const struct iovec *, int, off_t))dlsym(RTLD_NEXT,
 										"pwritev");
 	pace(fd, iov_len(iov, cnt));
+	if (write_fails(fd))
+		return -1;
 	return real(fd, iov, cnt, off);
 }
 
@@ -112,10 +136,21 @@ static void sync_pause(void)
 static int sync_fails(int fd)
 {
 	const char *flag = getenv("SYNC_FAIL_FLAG");
+	const char *match = getenv("SYNC_FAIL_MATCH");
 	struct stat st;
 	if (!flag || fd <= 2 || access(flag, F_OK) != 0 || fstat(fd, &st) != 0 ||
 	    !S_ISREG(st.st_mode))
 		return 0;
+	if (match) {
+		char link[32], path[512];
+		snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+		ssize_t n = readlink(link, path, sizeof(path) - 1);
+		if (n <= 0)
+			return 0;
+		path[n] = 0;
+		if (!strstr(path, match))
+			return 0;
+	}
 	errno = EIO;
 	return 1;
 }

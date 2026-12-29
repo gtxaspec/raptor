@@ -422,7 +422,10 @@ $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_sign.c" -o "$OUT/rmr_sign.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_storage.c" -o "$OUT/rmr_storage.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_streams.c" -o "$OUT/rmr_streams.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_timelapse.c" -o "$OUT/rmr_timelapse.o"
-$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_gps.o "$OUT"/rmr_io.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_streams.o "$OUT"/rmr_timelapse.o $LIBS $LDFLAGS
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_catalog.c" -o "$OUT/rmr_catalog.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_probe.c" -o "$OUT/rmr_probe.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_reindex.c" -o "$OUT/rmr_reindex.o"
+$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_gps.o "$OUT"/rmr_io.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_streams.o "$OUT"/rmr_timelapse.o "$OUT"/rmr_catalog.o "$OUT"/rmr_probe.o "$OUT"/rmr_reindex.o $LIBS $LDFLAGS
 echo "  -> rmr"
 
 echo "=== RSP ==="
