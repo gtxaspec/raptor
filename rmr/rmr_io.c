@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #define IO_OPS_MIN    1024
 #define IO_OPS_PER_MB 128
 #define IO_ERR_FDS    8	 /* files tracked for errors at once */
+#define IO_WATCH_FDS  8	 /* open files reporting to a watch at once */
 #define SYNC_Q	      32 /* syncs and closes handed to the sync thread (power of 2) */
 
 #define IO_DIRECT_FDS 8		   /* files in direct mode at once */
@@ -33,6 +35,8 @@ typedef struct {
 	int kind;
 	uint32_t len;
 	uint64_t off;
+	rmr_io_watch_t *w; /* a sync or close: where its outcome goes */
+	uint32_t num;	   /* and its number there */
 } io_op_t;
 
 struct rmr_io {
@@ -58,6 +62,13 @@ struct rmr_io {
 		int err;
 	} errs[IO_ERR_FDS];
 
+	/* Open files whose syncs and closes report to a watch; a file leaves
+	 * when its close is queued, which carries the watch from there */
+	struct {
+		int fd; /* -1 free */
+		rmr_io_watch_t *w;
+	} watch[IO_WATCH_FDS];
+
 	/* Files written with O_DIRECT, owned by the writer thread: bytes
 	 * gather in an aligned stage and go out in whole blocks, so the
 	 * card is fed by DMA and the page cache never holds the recording */
@@ -82,6 +93,8 @@ struct rmr_io {
 	struct {
 		int fd;
 		int kind;
+		rmr_io_watch_t *w;
+		uint32_t num;
 	} sq[SYNC_Q];
 	uint32_t sq_rd, sq_wr; /* monotonic */
 	bool sync_busy;
@@ -116,6 +129,25 @@ static void err_clear(rmr_io_t *io, int fd)
 	for (int i = 0; i < IO_ERR_FDS; i++)
 		if (io->errs[i].fd == fd)
 			io->errs[i].err = 0;
+}
+
+/* Called with the lock held: the io threads and the queueing thread
+ * both record, and a later number never yields to an earlier one */
+static void watch_note(rmr_io_watch_t *w, uint32_t num, bool bad)
+{
+	if (!w)
+		return;
+	_Atomic uint32_t *at = bad ? &w->failed : &w->clean;
+	if (num > atomic_load(at))
+		atomic_store(at, num);
+}
+
+static int watch_slot(const rmr_io_t *io, int fd)
+{
+	for (int i = 0; i < IO_WATCH_FDS; i++)
+		if (io->watch[i].fd == fd)
+			return i;
+	return -1;
 }
 
 static int write_all(int fd, struct iovec *iov, int cnt, uint64_t off, bool positional)
@@ -286,16 +318,27 @@ static int dio_patch(struct direct *d, struct iovec *iov, int cnt, uint64_t off)
 }
 
 /* Called with the lock held */
-static void hand_to_sync(rmr_io_t *io, int fd, int kind)
+static void hand_to_sync(rmr_io_t *io, const io_op_t *op)
 {
-	if (kind == OP_SYNC)
-		for (uint32_t i = io->sq_rd; i != io->sq_wr; i++)
-			if (io->sq[i & (SYNC_Q - 1)].fd == fd)
-				return; /* not started yet: it covers this one too */
+	/* the entry at sq_rd is running while sync_busy: its flush may have
+	 * started before the writes this sync covers */
+	if (op->kind == OP_SYNC)
+		for (uint32_t i = io->sq_rd + io->sync_busy; i != io->sq_wr; i++)
+			if (io->sq[i & (SYNC_Q - 1)].fd == op->fd) {
+				/* not started yet: it covers this one too, and
+				 * its outcome is this one's */
+				if (op->w) {
+					io->sq[i & (SYNC_Q - 1)].w = op->w;
+					io->sq[i & (SYNC_Q - 1)].num = op->num;
+				}
+				return;
+			}
 	while (io->sq_wr - io->sq_rd == SYNC_Q)
 		pthread_cond_wait(&io->sync_room, &io->lock);
-	io->sq[io->sq_wr & (SYNC_Q - 1)].fd = fd;
-	io->sq[io->sq_wr & (SYNC_Q - 1)].kind = kind;
+	io->sq[io->sq_wr & (SYNC_Q - 1)].fd = op->fd;
+	io->sq[io->sq_wr & (SYNC_Q - 1)].kind = op->kind;
+	io->sq[io->sq_wr & (SYNC_Q - 1)].w = op->w;
+	io->sq[io->sq_wr & (SYNC_Q - 1)].num = op->num;
 	io->sq_wr++;
 	pthread_cond_signal(&io->sync_wake);
 }
@@ -328,7 +371,10 @@ static void *syncer(void *arg)
 			break;
 		int fd = io->sq[io->sq_rd & (SYNC_Q - 1)].fd;
 		int kind = io->sq[io->sq_rd & (SYNC_Q - 1)].kind;
+		rmr_io_watch_t *w = io->sq[io->sq_rd & (SYNC_Q - 1)].w;
+		uint32_t num = io->sq[io->sq_rd & (SYNC_Q - 1)].num;
 		bool failed = err_get(io, fd) != 0;
+		bool close_failed = false;
 		io->sync_busy = true;
 		pthread_mutex_unlock(&io->lock);
 
@@ -339,9 +385,11 @@ static void *syncer(void *arg)
 		} else {
 			/* The file's last chance to reach the card (a crash clip's
 			 * included): nobody is left to fail, so say so */
-			if (!failed && fsync(fd) < 0)
+			if (!failed && fsync(fd) < 0) {
 				RSS_WARN("recording fd %d: fsync at close failed: %s", fd,
 					 strerror(errno));
+				close_failed = true;
+			}
 			/* before close frees the number for the next open */
 			pthread_mutex_lock(&io->lock);
 			err_clear(io, fd);
@@ -353,6 +401,7 @@ static void *syncer(void *arg)
 		io->sync_busy = false;
 		if (err)
 			err_set(io, fd, err);
+		watch_note(w, num, failed || err || close_failed);
 		io->sq_rd++;
 		pthread_cond_broadcast(&io->sync_room);
 		if (all_idle(io))
@@ -448,7 +497,7 @@ static void *writer(void *arg)
 		pthread_mutex_lock(&io->lock);
 		/* Everything queued before a sync or close is written by now */
 		if (op.kind == OP_SYNC || op.kind == OP_CLOSE)
-			hand_to_sync(io, op.fd, op.kind);
+			hand_to_sync(io, &op);
 		io->busy = false;
 		if (err)
 			err_set(io, op.fd, err);
@@ -464,7 +513,8 @@ static void *writer(void *arg)
 }
 
 /* Called with the lock held; waits for room, then queues. */
-static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len, uint64_t off)
+static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len, uint64_t off,
+		    rmr_io_watch_t *w, uint32_t num)
 {
 	while (io->op_wr - io->op_rd == io->nops || io->size - (io->wr - io->rd) < len)
 		pthread_cond_wait(&io->not_full, &io->lock);
@@ -480,7 +530,7 @@ static void enqueue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t l
 			io->peak = used;
 	}
 	io->ops[io->op_wr & (io->nops - 1)] =
-		(io_op_t){.fd = fd, .kind = kind, .len = len, .off = off};
+		(io_op_t){.fd = fd, .kind = kind, .len = len, .off = off, .w = w, .num = num};
 	io->op_wr++;
 	pthread_cond_signal(&io->not_empty);
 }
@@ -501,7 +551,7 @@ static int queue(rmr_io_t *io, int fd, int kind, const void *data, uint32_t len,
 	pthread_mutex_lock(&io->lock);
 	int failed = err_get(io, fd);
 	if (!failed)
-		enqueue(io, fd, kind, data, len, off);
+		enqueue(io, fd, kind, data, len, off, NULL, 0);
 	pthread_mutex_unlock(&io->lock);
 	return failed ? -1 : 0;
 }
@@ -527,6 +577,8 @@ rmr_io_t *rmr_io_create(uint32_t buffer_bytes)
 	io->size = buffer_bytes;
 	for (int i = 0; i < IO_DIRECT_FDS; i++)
 		io->dio[i].fd = -1;
+	for (int i = 0; i < IO_WATCH_FDS; i++)
+		io->watch[i].fd = -1;
 	pthread_mutex_init(&io->lock, NULL);
 	pthread_cond_init(&io->not_empty, NULL);
 	pthread_cond_init(&io->not_full, NULL);
@@ -612,7 +664,17 @@ int rmr_io_direct_files(rmr_io_t *io)
 
 void rmr_io_sync(rmr_io_t *io, int fd)
 {
-	queue(io, fd, OP_SYNC, NULL, 0, 0);
+	if (fd < 0)
+		return;
+	pthread_mutex_lock(&io->lock);
+	int i = watch_slot(io, fd);
+	rmr_io_watch_t *w = i >= 0 ? io->watch[i].w : NULL;
+	uint32_t num = w ? ++w->queued : 0;
+	if (err_get(io, fd))
+		watch_note(w, num, true); /* refused: the file has failed */
+	else
+		enqueue(io, fd, OP_SYNC, NULL, 0, 0, w, num);
+	pthread_mutex_unlock(&io->lock);
 }
 
 void rmr_io_close(rmr_io_t *io, int fd)
@@ -620,8 +682,42 @@ void rmr_io_close(rmr_io_t *io, int fd)
 	if (fd < 0)
 		return;
 	pthread_mutex_lock(&io->lock);
-	enqueue(io, fd, OP_CLOSE, NULL, 0, 0);
+	int i = watch_slot(io, fd);
+	rmr_io_watch_t *w = i >= 0 ? io->watch[i].w : NULL;
+	if (i >= 0)
+		io->watch[i].fd = -1;
+	enqueue(io, fd, OP_CLOSE, NULL, 0, 0, w, w ? ++w->queued : 0);
 	pthread_mutex_unlock(&io->lock);
+}
+
+int rmr_io_watch(rmr_io_t *io, int fd, rmr_io_watch_t *w)
+{
+	if (fd < 0)
+		return -1;
+	pthread_mutex_lock(&io->lock);
+	int i = watch_slot(io, fd);
+	if (i < 0)
+		i = watch_slot(io, -1);
+	if (i >= 0) {
+		io->watch[i].fd = fd;
+		io->watch[i].w = w;
+	}
+	pthread_mutex_unlock(&io->lock);
+	return i >= 0 ? 0 : -1;
+}
+
+void rmr_io_watch_fail(rmr_io_watch_t *w)
+{
+	w->need = w->queued + 1;
+}
+
+bool rmr_io_watch_failing(const rmr_io_watch_t *w)
+{
+	uint32_t failed = atomic_load(&w->failed);
+	uint32_t need = failed ? failed + 1 : 0;
+	if (w->need > need)
+		need = w->need;
+	return need && atomic_load(&w->clean) < need;
 }
 
 void rmr_io_drain(rmr_io_t *io)

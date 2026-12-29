@@ -48,6 +48,7 @@ int __real_fsync(int fd);
 static int sync_delay_ms;
 static int sync_fail_fd = -1;
 static int sync_count;
+static int sync_started; /* flushes begun, before their delay */
 static int sync_log_n;
 static struct {
 	char kind;
@@ -66,6 +67,7 @@ static void log_sync(char kind, int fd)
 
 int __wrap_fdatasync(int fd)
 {
+	__atomic_add_fetch(&sync_started, 1, __ATOMIC_SEQ_CST);
 	if (sync_delay_ms)
 		usleep((useconds_t)sync_delay_ms * 1000);
 	log_sync('d', fd);
@@ -93,6 +95,7 @@ static void sync_reset(int delay_ms)
 	sync_delay_ms = delay_ms;
 	sync_fail_fd = -1;
 	sync_count = 0;
+	__atomic_store_n(&sync_started, 0, __ATOMIC_SEQ_CST);
 	sync_log_n = 0;
 }
 
@@ -517,6 +520,231 @@ TEST io_close_clean_is_quiet(void)
 	PASS();
 }
 
+/* A sync queued while the same file's flush runs is run in turn: the
+ * running flush may have started before the writes it is to cover */
+TEST io_sync_during_flush_runs_again(void)
+{
+	char a[64];
+	int fd = tmp_fd(a, sizeof(a));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	sync_reset(200);
+	ASSERT_EQ(0, rmr_io_write(io, fd, "a", 1));
+	rmr_io_sync(io, fd);
+	for (int i = 0; i < 200 && !__atomic_load_n(&sync_started, __ATOMIC_SEQ_CST); i++)
+		usleep(1000);
+	ASSERTm("the flush did not start", __atomic_load_n(&sync_started, __ATOMIC_SEQ_CST));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "b", 1));
+	rmr_io_sync(io, fd);
+	rmr_io_drain(io);
+	int n = 0;
+	for (int i = 0; i < sync_log_n; i++)
+		n += sync_log[i].fd == fd && sync_log[i].kind == 'd';
+	sync_reset(0);
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	unlink(a);
+	ASSERT_EQ(2, n);
+	PASS();
+}
+
+/* A failed flush is still seen once its file has closed, and cleared by
+ * a clean flush of the next file */
+TEST io_watch_outlives_the_close(void)
+{
+	char a[64], b[64];
+	int fa = tmp_fd(a, sizeof(a)), fb = tmp_fd(b, sizeof(b));
+	ASSERT(fa >= 0 && fb >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w = {0};
+	sync_reset(0);
+	sync_fail_fd = fa;
+	ASSERT_EQ(0, rmr_io_watch(io, fa, &w));
+	ASSERT_EQ(0, rmr_io_write(io, fa, "x", 1));
+	rmr_io_sync(io, fa);
+	rmr_io_close(io, fa);
+	rmr_io_drain(io);
+	int err_after_close = rmr_io_error(io, fa);
+	bool failing_after_close = rmr_io_watch_failing(&w);
+	sync_fail_fd = -1;
+	ASSERT_EQ(0, rmr_io_watch(io, fb, &w));
+	ASSERT_EQ(0, rmr_io_write(io, fb, "y", 1));
+	bool failing_before_sync = rmr_io_watch_failing(&w);
+	rmr_io_sync(io, fb);
+	rmr_io_drain(io);
+	bool failing_after_sync = rmr_io_watch_failing(&w);
+	rmr_io_close(io, fb);
+	rmr_io_destroy(io);
+	unlink(a);
+	unlink(b);
+	ASSERT_EQ(0, err_after_close);
+	ASSERTm("the failure is gone with its file", failing_after_close);
+	ASSERTm("cleared before a sync ran", failing_before_sync);
+	ASSERTm("a clean sync of the next file clears it", !failing_after_sync);
+	PASS();
+}
+
+/* An fsync that fails only at close counts */
+TEST io_watch_close_failure(void)
+{
+	char a[64];
+	int fd = tmp_fd(a, sizeof(a));
+	ASSERT(fd >= 0);
+	rss_log_init("test", RSS_LOG_ERROR, RSS_LOG_TARGET_STDERR, NULL);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w = {0};
+	sync_reset(0);
+	sync_fail_fd = fd;
+	ASSERT_EQ(0, rmr_io_watch(io, fd, &w));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "x", 1));
+	rmr_io_close(io, fd);
+	rmr_io_drain(io);
+	sync_reset(0);
+	rmr_io_destroy(io);
+	rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_STDERR, NULL);
+	unlink(a);
+	ASSERT(rmr_io_watch_failing(&w));
+	ASSERT_EQ(1, (int)w.failed);
+	PASS();
+}
+
+/* A failure the caller saw (a failed open) waits for a sync queued after
+ * it: one queued before, running clean, does not clear it */
+TEST io_watch_needs_a_later_sync(void)
+{
+	char a[64];
+	int fd = tmp_fd(a, sizeof(a));
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w = {0};
+	sync_reset(100);
+	ASSERT_EQ(0, rmr_io_watch(io, fd, &w));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "x", 1));
+	rmr_io_sync(io, fd);
+	rmr_io_watch_fail(&w); /* while that sync is queued or running */
+	rmr_io_drain(io);
+	bool after_earlier = rmr_io_watch_failing(&w);
+	rmr_io_sync(io, fd);
+	rmr_io_drain(io);
+	bool after_later = rmr_io_watch_failing(&w);
+	sync_reset(0);
+	rmr_io_close(io, fd);
+	rmr_io_destroy(io);
+	unlink(a);
+	ASSERTm("cleared by a sync queued before the failure", after_earlier);
+	ASSERTm("a later clean sync clears it", !after_later);
+	PASS();
+}
+
+/* A sync refused on a failed file counts as failed */
+TEST io_watch_refused_sync(void)
+{
+	char path[64];
+	int fd = tmp_fd(path, sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	fd = open(path, O_RDONLY);
+	ASSERT(fd >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w = {0};
+	ASSERT_EQ(0, rmr_io_watch(io, fd, &w));
+	ASSERT_EQ(0, rmr_io_write(io, fd, "x", 1));
+	rmr_io_drain(io);
+	rmr_io_sync(io, fd);
+	bool failing = rmr_io_watch_failing(&w);
+	uint32_t failed = w.failed;
+	rmr_io_close(io, fd);
+	rmr_io_drain(io);
+	rmr_io_destroy(io);
+	unlink(path);
+	ASSERT(failing);
+	ASSERT_EQ(1, (int)failed);
+	PASS();
+}
+
+/* Syncs that coalesce take the one flush's outcome, under the last
+ * number queued */
+TEST io_watch_coalesced(void)
+{
+	char a[64], b[64];
+	int fa = tmp_fd(a, sizeof(a)), fb = tmp_fd(b, sizeof(b));
+	ASSERT(fa >= 0 && fb >= 0);
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w = {0};
+	sync_reset(200);
+	rmr_io_sync(io, fa); /* occupies the sync thread */
+	usleep(20000);
+	ASSERT_EQ(0, rmr_io_watch(io, fb, &w));
+	for (int i = 0; i < 3; i++) {
+		ASSERT_EQ(0, rmr_io_write(io, fb, "x", 1));
+		rmr_io_sync(io, fb);
+	}
+	rmr_io_drain(io);
+	int nb = 0;
+	for (int i = 0; i < sync_log_n; i++)
+		nb += sync_log[i].fd == fb;
+	sync_reset(0);
+	uint32_t clean = w.clean;
+	rmr_io_close(io, fa);
+	rmr_io_close(io, fb);
+	rmr_io_destroy(io);
+	unlink(a);
+	unlink(b);
+	ASSERT_EQ(1, nb);
+	ASSERT_EQ(3, (int)clean);
+	PASS();
+}
+
+/* Eight open files at once report to watches; a closed file's slot is
+ * free for the next, and a number reused reports to its new watch */
+TEST io_watch_slots(void)
+{
+	char p[9][64];
+	int fd[9];
+	for (int i = 0; i < 9; i++) {
+		fd[i] = tmp_fd(p[i], sizeof(p[i]));
+		ASSERT(fd[i] >= 0);
+	}
+	rmr_io_t *io = rmr_io_create(64 * 1024);
+	ASSERT(io);
+	rmr_io_watch_t w[9] = {0}, again = {0};
+	sync_reset(0);
+	for (int i = 0; i < 8; i++)
+		ASSERT_EQ(0, rmr_io_watch(io, fd[i], &w[i]));
+	int ninth = rmr_io_watch(io, fd[8], &w[8]);
+	rmr_io_close(io, fd[0]);
+	rmr_io_drain(io);
+	int after_close = rmr_io_watch(io, fd[8], &w[8]);
+	/* the number fd[0] had, open again: its syncs go to the new watch */
+	int re = open(p[0], O_WRONLY);
+	ASSERT_EQ(fd[0], re);
+	ASSERT_EQ(-1, rmr_io_watch(io, re, &again)); /* full again */
+	rmr_io_close(io, fd[1]);
+	rmr_io_drain(io);
+	ASSERT_EQ(0, rmr_io_watch(io, re, &again));
+	rmr_io_sync(io, re);
+	rmr_io_drain(io);
+	uint32_t w0 = w[0].queued, w0_clean = w[0].clean, again_clean = again.clean;
+	rmr_io_close(io, re);
+	for (int i = 2; i < 9; i++)
+		rmr_io_close(io, fd[i]);
+	rmr_io_destroy(io);
+	for (int i = 0; i < 9; i++)
+		unlink(p[i]);
+	ASSERT_EQ(-1, ninth);
+	ASSERT_EQ(0, after_close);
+	ASSERT_EQ(1, (int)w0); /* its close only */
+	ASSERT_EQ(1, (int)w0_clean);
+	ASSERT_EQ(1, (int)again_clean);
+	PASS();
+}
+
 SUITE(io_suite)
 {
 	RUN_TEST(io_room_reports_free_space);
@@ -534,4 +762,11 @@ SUITE(io_suite)
 	RUN_TEST(io_sync_error_reported);
 	RUN_TEST(io_close_fsync_failure_still_closes);
 	RUN_TEST(io_close_clean_is_quiet);
+	RUN_TEST(io_sync_during_flush_runs_again);
+	RUN_TEST(io_watch_outlives_the_close);
+	RUN_TEST(io_watch_close_failure);
+	RUN_TEST(io_watch_needs_a_later_sync);
+	RUN_TEST(io_watch_refused_sync);
+	RUN_TEST(io_watch_coalesced);
+	RUN_TEST(io_watch_slots);
 }
