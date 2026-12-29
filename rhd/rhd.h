@@ -22,6 +22,8 @@
 #include <rss_tls.h>
 #endif
 
+#include "rhd_sendq.h"
+
 /* ── Constants ── */
 
 /* Audio codec IDs (same as RAD/RSD ring header values) */
@@ -44,32 +46,6 @@
 
 /* Index page — loaded from file on first request, cached */
 #define RHD_INDEX_PATH "/usr/share/raptor/index.html"
-
-/* ── Per-client send queue (decouples main loop from blocking writes) ── */
-
-#define RHD_SENDQ_SLOTS	  4
-#define RHD_FRAME_MJPEG	  0
-#define RHD_FRAME_AUDIO	  1
-#define RHD_SENDQ_OK	  0
-#define RHD_SENDQ_DROPPED 1
-
-typedef struct {
-	uint8_t *data;
-	uint32_t len;
-	uint8_t type;
-	uint32_t codec;
-	int sample_rate;
-} rhd_sendq_entry_t;
-
-typedef struct {
-	rhd_sendq_entry_t entries[RHD_SENDQ_SLOTS];
-	int head;
-	int tail;
-	int count;
-	pthread_mutex_t lock;
-	pthread_cond_t cond;
-	bool shutdown;
-} rhd_sendq_t;
 
 #define RHD_HS_RUNNING 0
 #define RHD_HS_OK      1

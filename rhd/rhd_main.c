@@ -202,99 +202,15 @@ static bool handle_snapshot(rhd_client_t *c, int stream, rss_ring_t *ring)
 
 /* ── Per-client send queue ── */
 
-static int rhd_sendq_init(rhd_sendq_t *q)
-{
-	memset(q, 0, sizeof(*q));
-	if (pthread_mutex_init(&q->lock, NULL) != 0)
-		return -1;
-	if (pthread_cond_init(&q->cond, NULL) != 0) {
-		pthread_mutex_destroy(&q->lock);
-		return -1;
-	}
-	return 0;
-}
-
-static void rhd_sendq_destroy(rhd_sendq_t *q)
-{
-	while (q->count > 0) {
-		free(q->entries[q->tail].data);
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-	}
-	pthread_cond_destroy(&q->cond);
-	pthread_mutex_destroy(&q->lock);
-}
-
-static void rhd_sendq_flush_locked(rhd_sendq_t *q)
-{
-	while (q->count > 0) {
-		free(q->entries[q->tail].data);
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-	}
-	q->head = 0;
-	q->tail = 0;
-}
-
-static int rhd_sendq_push(rhd_sendq_t *q, uint8_t type, const uint8_t *data, uint32_t len,
-			  int codec, int sample_rate)
-{
-	pthread_mutex_lock(&q->lock);
-	if (q->shutdown) {
-		pthread_mutex_unlock(&q->lock);
-		return -1;
-	}
-
-	if (q->count >= RHD_SENDQ_SLOTS) {
-		rhd_sendq_flush_locked(q);
-		/* For MJPEG, dropping is fine — each frame is independent */
-	}
-
-	uint8_t *copy = malloc(len);
-	if (!copy) {
-		pthread_mutex_unlock(&q->lock);
-		return -1;
-	}
-	memcpy(copy, data, len);
-
-	rhd_sendq_entry_t *slot = &q->entries[q->head];
-	slot->data = copy;
-	slot->len = len;
-	slot->type = type;
-	slot->codec = codec;
-	slot->sample_rate = sample_rate;
-
-	q->head = (q->head + 1) % RHD_SENDQ_SLOTS;
-	q->count++;
-
-	pthread_cond_signal(&q->cond);
-	pthread_mutex_unlock(&q->lock);
-	return RHD_SENDQ_OK;
-}
-
 /* Per-client send thread — drains sendq through blocking HTTP writes.
  * On send error, sets q->shutdown so the main loop removes the client. */
 static void *rhd_client_send_thread(void *arg)
 {
 	rhd_client_t *c = arg;
 	rhd_sendq_t *q = &c->sendq;
+	rhd_sendq_entry_t entry;
 
-	while (1) {
-		pthread_mutex_lock(&q->lock);
-		while (q->count == 0 && !q->shutdown)
-			pthread_cond_wait(&q->cond, &q->lock);
-
-		if (q->shutdown) {
-			pthread_mutex_unlock(&q->lock);
-			break;
-		}
-
-		rhd_sendq_entry_t entry = q->entries[q->tail];
-		q->entries[q->tail].data = NULL;
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-		pthread_mutex_unlock(&q->lock);
-
+	while (rhd_sendq_pop(q, &entry)) {
 		int ret = 0;
 		if (entry.type == RHD_FRAME_MJPEG) {
 			ret = http_send_mjpeg_frame(c, entry.data, entry.len);
