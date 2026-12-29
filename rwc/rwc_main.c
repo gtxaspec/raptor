@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <glob.h>
 
 #include <rss_ipc.h>
 #include <rss_common.h>
@@ -85,6 +86,39 @@ typedef struct {
 	rss_ctrl_t *ctrl;
 } rwc_state_t;
 
+/*
+ * A mainline UVC gadget streams isochronously: a payload is at most what the
+ * endpoint moves in one microframe, which configfs reports as
+ * streaming_maxpacket. The patched 3.10/4.4 gadgets stream bulk, 64 KiB.
+ */
+static bool uvc_isoc;
+
+static uint32_t uvc_payload_size(void)
+{
+	static uint32_t size;
+	glob_t g;
+	FILE *f;
+
+	if (size)
+		return size;
+	size = 64 * 1024;
+	if (glob("/sys/kernel/config/usb_gadget/*/functions/uvc.*/streaming_maxpacket", 0, NULL,
+		 &g))
+		return size;
+	f = fopen(g.gl_pathv[0], "r");
+	if (f) {
+		unsigned int mp;
+
+		if (fscanf(f, "%u", &mp) == 1 && mp) {
+			size = mp;
+			uvc_isoc = true;
+		}
+		fclose(f);
+	}
+	globfree(&g);
+	return size;
+}
+
 static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t format_idx,
 				   uint8_t frame_idx, uint32_t interval)
 {
@@ -99,6 +133,9 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 		frame_idx = RWC_FRAME_1080P;
 	ctrl->bFrameIndex = frame_idx;
 
+	/* H.264 frames cannot be left out, the pipe has to take the stream rate */
+	if (format_idx == RWC_FMT_H264)
+		interval = RWC_INTERVAL_30FPS;
 	if (interval <= RWC_INTERVAL_30FPS)
 		interval = RWC_INTERVAL_30FPS;
 	else if (interval <= RWC_INTERVAL_25FPS)
@@ -108,7 +145,7 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 	ctrl->dwFrameInterval = interval;
 
 	ctrl->dwMaxVideoFrameSize = rwc_frames[frame_idx].max_size;
-	ctrl->dwMaxPayloadTransferSize = 64 * 1024;
+	ctrl->dwMaxPayloadTransferSize = uvc_payload_size();
 	ctrl->bmFramingInfo = 3;
 	ctrl->bPreferedVersion = 1;
 	ctrl->bMinVersion = 1;
@@ -203,7 +240,8 @@ static void handle_data_event(rwc_state_t *st, const struct uvc_request_data *da
 		  target->bFrameIndex, target->dwFrameInterval);
 
 	/* Bulk mode: start/restart streaming after COMMIT (no STREAMON event) */
-	if (st->last_cs == UVC_VS_COMMIT_CONTROL) {
+	uvc_payload_size();
+	if (st->last_cs == UVC_VS_COMMIT_CONTROL && !uvc_isoc) {
 		if (st->streaming)
 			stop_streaming(st);
 		RSS_INFO("COMMIT received, starting streaming");
@@ -255,6 +293,13 @@ static int start_streaming(rwc_state_t *st)
 	else
 		RSS_DEBUG("V4L2 format: %ux%u sizeimage=%u", fmt.fmt.pix.width, fmt.fmt.pix.height,
 			  fmt.fmt.pix.sizeimage);
+
+	/* The gadget paces each frame over this interval, 15 fps unless told */
+	struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT};
+	parm.parm.output.timeperframe.numerator = st->cur_interval;
+	parm.parm.output.timeperframe.denominator = 10000000;
+	if (ioctl(st->uvc_fd, VIDIOC_S_PARM, &parm) < 0)
+		RSS_WARN("VIDIOC_S_PARM: %s", strerror(errno));
 
 	memset(&rb, 0, sizeof(rb));
 	rb.count = st->buf_count;
