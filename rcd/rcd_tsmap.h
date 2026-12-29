@@ -35,15 +35,39 @@ int64_t rcd_tsmap(rcd_tsmap_t *m, uint64_t cam_us, int64_t local_us);
  * shows up as a jump. A clock that goes back by more than a second means
  * the camera restarted: counted in resets, the sequence moves on.
  */
+#define RCD_SEQ_STEPS 4
 typedef struct {
 	bool init;
+	bool restart;  /* the next stamp is from a new clock */
 	uint64_t last; /* effective timestamp of the last frame */
 	uint32_t seq;
+	/* rcd_seq_paced() only */
+	uint64_t newest;	       /* the camera's newest stamp */
+	uint32_t steps[RCD_SEQ_STEPS]; /* the last intervals */
+	uint32_t nsteps;
 	_Atomic uint32_t resets; /* read by the status reply on another thread */
 } rcd_seq_t;
 
 /* Returns the frame's sequence number; *eff gets its effective timestamp. */
 uint32_t rcd_seq(rcd_seq_t *q, uint64_t cam_us, uint64_t period_us, uint64_t *eff);
+
+/*
+ * The same for a network camera, whose announced rate says little about the
+ * one it sends at. Gaps are measured against its usual interval: the second
+ * shortest of the last four, and at least the announced one (period_us). So
+ * a slow camera has lost nothing, a burst is no new rate, and a pause of
+ * more than three intervals is frames its server threw away on a slow link
+ * (no RTP packet is missing then), however often it comes, as long as two
+ * frames in four follow each other. A server that sends nothing but one
+ * frame per pause cannot be told from a slow camera. after_loss: packets
+ * before this frame are known to be missing, so any longer interval counts.
+ */
+uint32_t rcd_seq_paced(rcd_seq_t *q, uint64_t cam_us, uint64_t period_us, bool after_loss,
+		       uint64_t *eff);
+
+/* The camera's clock starts afresh with the next frame (a new RTSP session),
+ * whether or not its stamps show it: counted in resets once frames came. */
+void rcd_clock_restart(rcd_tsmap_t *m, rcd_seq_t *q);
 
 /*
  * Spacing between recovery power cycles of the shared camera supply. After

@@ -37,16 +37,22 @@
 #define RCD_SOCK	RSS_RUN_DIR "/rcd.sock"
 #define RCD_DHCP_CONF	RSS_RUN_DIR "/rcd-udhcpd.conf"
 #define RCD_DHCP_LEASES RSS_RUN_DIR "/rcd-udhcpd.leases"
-#define RCD_MAX_CAMS	4
-#define RCD_MAX_SLOT	2 /* consumers know s1_* and s2_* */
+/* Build-time limits; the defaults suit a camera with rear modules. */
+#ifndef RCD_MAX_CAMS
+#define RCD_MAX_CAMS 4
+#endif
+#ifndef RCD_MAX_SLOT
+#define RCD_MAX_SLOT 2 /* consumers know s1_* and s2_* */
+#endif
 #define RCD_STALL_US	3000000
 #define RCD_UTC_US	5000000
 #define RCD_RETRY_US	2000000
+#define RCD_REFUSED_WARN_US 5000000 /* at most one warning per stream in this time */
 #define RCD_POWER_AFTER 3 /* failed sessions in a row before a power cycle */
 
 extern char **environ;
 
-static const rcd_driver_t *const drivers[] = {&rcd_drv_ethcam};
+static const rcd_driver_t *const drivers[] = {&rcd_drv_ethcam, &rcd_drv_rtsp};
 
 enum { ST_IDLE, ST_CONNECTING, ST_STREAMING, ST_ERROR };
 static const char *const state_name[] = {"idle", "connecting", "streaming", "error"};
@@ -171,6 +177,8 @@ int rcd_stream_open(rcd_cam_t *c, int idx, int codec, int width, int height, int
 	s->fps = fps;
 	pthread_mutex_unlock(&c->info_lock);
 	s->info_set = false;
+	if (c->driver->session_clock)
+		rcd_clock_restart(&s->tsmap, &s->seq);
 	s->last_frame_us = rss_timestamp_us();
 	s->open = true;
 	RSS_INFO("camera%d: %s %dx%d@%d %s", c->index, stream_name[idx], width, height, s->fps,
@@ -209,6 +217,14 @@ static uint64_t period_us(const rcd_stream_t *s)
 	return 1000000u / (uint64_t)s->fps;
 }
 
+static uint32_t frame_seq(rcd_cam_t *c, rcd_stream_t *s, uint64_t cam_us, bool after_loss,
+			  uint64_t *eff)
+{
+	if (c->driver->session_clock)
+		return rcd_seq_paced(&s->seq, cam_us, period_us(s), after_loss, eff);
+	return rcd_seq(&s->seq, cam_us, period_us(s), eff);
+}
+
 void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64_t cam_ts_us,
 		 bool key)
 {
@@ -218,7 +234,7 @@ void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64
 	uint32_t seq = RSS_SRC_SEQ_NONE;
 	if (cam_ts_us != RCD_TS_LOCAL) {
 		uint64_t eff;
-		seq = rcd_seq(&s->seq, cam_ts_us, period_us(s), &eff);
+		seq = frame_seq(c, s, cam_ts_us, false, &eff);
 		ts = rcd_tsmap(&s->tsmap, eff, now);
 	}
 	bool h265 = s->codec == RSS_CODEC_H265;
@@ -233,12 +249,25 @@ void rcd_publish(rcd_cam_t *c, int idx, const rss_iov_t *iov, uint32_t n, uint64
 	}
 	uint16_t nal = h265 ? (key ? RSS_NAL_H265_IDR : RSS_NAL_H265_SLICE)
 			    : (key ? RSS_NAL_H264_IDR : RSS_NAL_H264_SLICE);
-	rss_ring_publish_iov(s->ring, iov, n, ts, nal, key ? 1 : 0, seq);
-
 	uint64_t bytes = 0;
 	for (uint32_t k = 0; k < n; k++)
 		bytes += iov[k].length;
-	s->last_frame_us = now;
+	s->last_frame_us = now; /* the camera is alive, whatever the ring says */
+
+	int ret = rss_ring_publish_iov(s->ring, iov, n, ts, nal, key ? 1 : 0, seq);
+	if (ret != 0) {
+		atomic_fetch_add(&s->dropped, 1);
+		rss_ring_report_drop(s->ring, seq);
+		if (s->last_refused_us == 0 || now - s->last_refused_us > RCD_REFUSED_WARN_US) {
+			s->last_refused_us = now;
+			RSS_WARN("camera%d: %s: %llu byte %s dropped, the ring refused it (%d, "
+				 "%s_data_mb = %d)",
+				 c->index, stream_name[idx], (unsigned long long)bytes,
+				 key ? "keyframe" : "frame", ret, stream_name[idx],
+				 c->data_mb[idx]);
+		}
+		return;
+	}
 	atomic_fetch_add(&s->frames, 1);
 	atomic_fetch_add(&s->bytes, bytes);
 	if (key)
@@ -253,7 +282,7 @@ void rcd_drop(rcd_cam_t *c, int idx, uint64_t cam_ts_us)
 	uint64_t eff;
 	rss_ring_report_drop(s->ring, cam_ts_us == RCD_TS_LOCAL
 					      ? RSS_SRC_SEQ_NONE
-					      : rcd_seq(&s->seq, cam_ts_us, period_us(s), &eff));
+					      : frame_seq(c, s, cam_ts_us, true, &eff));
 }
 
 bool rcd_keyframe_wanted(rcd_cam_t *c, int idx)
@@ -353,7 +382,7 @@ static void *cam_thread(void *arg)
 			if (rs.power_gpio < 0)
 				rcd_error(c, "needs a power cycle to stream again (no power_gpio)");
 			power_cycle("a camera needs a fresh boot to stream again", true);
-		} else if (failed >= RCD_POWER_AFTER) {
+		} else if (failed >= RCD_POWER_AFTER && !c->driver->network) {
 			power_cycle("a camera did not come up", true);
 			failed = 0;
 		}
@@ -430,7 +459,7 @@ static void dhcp_start(void)
 		start, end, RCD_DHCP_LEASES,
 		rss_config_get_str(rs.cfg, "cameras", "netmask", "255.255.255.0"));
 	for (int i = 0; i < rs.cam_count; i++) {
-		if (rs.cams[i].mac[0])
+		if (rs.cams[i].mac[0] && rs.cams[i].ip[0])
 			fprintf(f, "static_lease %s %s\n", rs.cams[i].mac, rs.cams[i].ip);
 	}
 	fclose(f);
@@ -515,7 +544,7 @@ static int load_camera(rcd_cam_t *c, int index)
 	}
 	rss_strlcpy(c->ip, rss_config_get_str(rs.cfg, sec, "ip", ""), sizeof(c->ip));
 	struct in_addr a;
-	if (inet_pton(AF_INET, c->ip, &a) != 1) {
+	if ((c->ip[0] || !c->driver->network) && inet_pton(AF_INET, c->ip, &a) != 1) {
 		RSS_ERROR("%s: bad ip '%s'", sec, c->ip);
 		return -1;
 	}
@@ -566,9 +595,9 @@ static cJSON *cam_json(rcd_cam_t *c)
 	cJSON_AddStringToObject(o, "mac", c->mac);
 	cJSON_AddNumberToObject(o, "slot", c->slot);
 	cJSON_AddStringToObject(o, "state", state_name[atomic_load(&c->state)]);
-	cJSON_AddStringToObject(o, "codec", c->codec == RSS_CODEC_H265 ? "h265" : "h264");
 	cJSON_AddNumberToObject(o, "sessions", atomic_load(&c->sessions));
 	pthread_mutex_lock(&c->info_lock);
+	cJSON_AddStringToObject(o, "codec", c->codec == RSS_CODEC_H265 ? "h265" : "h264");
 	cJSON_AddStringToObject(o, "fw", c->fw);
 	cJSON_AddStringToObject(o, "error", c->last_error);
 	pthread_mutex_unlock(&c->info_lock);

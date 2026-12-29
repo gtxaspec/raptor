@@ -13,7 +13,7 @@ COMMON_SRCS := ../../raptor-common/src/rss_util.c \
                ../../raptor-common/src/rss_http.c \
                ../../raptor-common/src/cJSON.c
 
-TARGETS := fuzz_sdp fuzz_stun fuzz_http_auth fuzz_wt_json
+TARGETS := fuzz_sdp fuzz_stun fuzz_http_auth fuzz_wt_json fuzz_rcd_rtsp
 
 all: $(TARGETS)
 
@@ -43,6 +43,11 @@ fuzz_http_auth: fuzz_http_auth.c $(COMMON_SRCS)
 # WebTorrent tracker ids: header-only, untrusted tracker messages
 fuzz_wt_json: fuzz_wt_json.c ../rwd/rwd_wt_proto.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+# rcd's RTSP client: responses, SDP, SPS, the depacketizer, URLs (what a
+# network camera sends); rcd_rtsp.c needs raptor-common's base64
+fuzz_rcd_rtsp: fuzz_rcd_rtsp.c ../rcd/rcd_rtp.c ../rcd/rcd_rtsp.c $(COMMON_SRCS)
+	$(CC) $(CFLAGS) -fsanitize=undefined -I../rcd -o $@ $^ $(LDFLAGS) -fsanitize=undefined
 
 clean:
 	rm -f $(TARGETS)
