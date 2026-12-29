@@ -228,7 +228,7 @@ void http_401(rhd_client_t *c);
 bool http_check_auth(const rhd_server_t *srv, const char *request);
 void http_send_mjpeg_header(rhd_client_t *c);
 int nb_write_all(rhd_client_t *c, const void *buf, size_t len);
-int http_send_mjpeg_frame(rhd_client_t *c, const uint8_t *data, uint32_t len);
+rhd_frame_t *http_mjpeg_part(const uint8_t *data, uint32_t len);
 
 /* ── Audio streaming (rhd_audio.c) ── */
 

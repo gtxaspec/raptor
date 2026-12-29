@@ -6,6 +6,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+rhd_frame_t *rhd_frame_new(uint32_t len)
+{
+	rhd_frame_t *f = malloc(sizeof(*f) + len);
+	if (!f)
+		return NULL;
+	atomic_init(&f->refs, 1);
+	f->len = len;
+	return f;
+}
+
+void rhd_frame_unref(rhd_frame_t *f)
+{
+	if (f && atomic_fetch_sub(&f->refs, 1) == 1)
+		free(f);
+}
+
 int rhd_sendq_init(rhd_sendq_t *q)
 {
 	memset(q, 0, sizeof(*q));
@@ -21,7 +37,7 @@ int rhd_sendq_init(rhd_sendq_t *q)
 static void rhd_sendq_flush_locked(rhd_sendq_t *q)
 {
 	while (q->count > 0) {
-		free(q->entries[q->tail].data);
+		rhd_frame_unref(q->entries[q->tail].frame);
 		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
 		q->count--;
 	}
@@ -36,30 +52,26 @@ void rhd_sendq_destroy(rhd_sendq_t *q)
 	pthread_mutex_destroy(&q->lock);
 }
 
-int rhd_sendq_push(rhd_sendq_t *q, uint8_t type, const uint8_t *data, uint32_t len, int codec,
-		   int sample_rate)
+int rhd_sendq_push(rhd_sendq_t *q, uint8_t type, rhd_frame_t *f, int codec, int sample_rate)
 {
 	pthread_mutex_lock(&q->lock);
 	if (q->shutdown) {
 		pthread_mutex_unlock(&q->lock);
 		return -1;
 	}
-
-	if (q->count >= RHD_SENDQ_SLOTS) {
-		rhd_sendq_flush_locked(q);
-		/* For MJPEG, dropping is fine — each frame is independent */
-	}
-
-	uint8_t *copy = malloc(len);
-	if (!copy) {
+	if (!f) {
 		pthread_mutex_unlock(&q->lock);
-		return -1;
+		return RHD_SENDQ_OK;
 	}
-	memcpy(copy, data, len);
 
+	/* A client has one kind of frame, so its queue is all pictures or all
+	 * audio. Each picture stands alone: only the newest is worth sending. */
+	if (type == RHD_FRAME_MJPEG || q->count >= RHD_SENDQ_SLOTS)
+		rhd_sendq_flush_locked(q);
+
+	atomic_fetch_add(&f->refs, 1);
 	rhd_sendq_entry_t *slot = &q->entries[q->head];
-	slot->data = copy;
-	slot->len = len;
+	slot->frame = f;
 	slot->type = type;
 	slot->codec = codec;
 	slot->sample_rate = sample_rate;
@@ -84,7 +96,7 @@ bool rhd_sendq_pop(rhd_sendq_t *q, rhd_sendq_entry_t *entry)
 	}
 
 	*entry = q->entries[q->tail];
-	q->entries[q->tail].data = NULL;
+	q->entries[q->tail].frame = NULL;
 	q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
 	q->count--;
 	pthread_mutex_unlock(&q->lock);
