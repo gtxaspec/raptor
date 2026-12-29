@@ -67,7 +67,9 @@ typedef struct {
 	uint32_t dropped;   /* frames larger than a UVC buffer */
 	uint32_t sent, overruns, tx_errors;
 	bool need_key;	    /* H.264: the chain broke, hold until an IDR */
+	int second_key;	    /* frames to go until the second start-up IDR */
 	uint32_t free_bufs; /* bitmap of buffers not queued to the driver */
+	rss_ring_t *held;   /* the ring we tell rvd we read */
 
 	/* Video ring idle tracking */
 	uint64_t jpeg_last_ws;
@@ -389,8 +391,21 @@ err_unmap:
 	return -1;
 }
 
+/* An idle-capable JPEG encoder runs only while its ring has a reader */
+static void hold_ring(rwc_state_t *st, rss_ring_t *ring)
+{
+	if (st->held == ring)
+		return;
+	if (st->held)
+		rss_ring_release(st->held);
+	if (ring)
+		rss_ring_acquire(ring);
+	st->held = ring;
+}
+
 static void stop_streaming(rwc_state_t *st)
 {
+	hold_ring(st, NULL);
 	if (!st->streaming)
 		return;
 
@@ -533,6 +548,7 @@ static void deliver_frame(rwc_state_t *st)
 		ring = use_sub ? st->video_sub_ring : st->video_ring;
 	else
 		ring = use_sub ? st->jpeg_sub_ring : st->jpeg_ring;
+	hold_ring(st, ring);
 	if (!ring)
 		return;
 
@@ -542,8 +558,11 @@ static void deliver_frame(rwc_state_t *st)
 	/* Start at the newest frame, also after the producer recreated the ring */
 	if (uvc_isoc && (!st->read_seq || st->read_seq > wseq + 1)) {
 		st->read_seq = wseq;
-		if (st->cur_format == RWC_FMT_H264)
+		if (st->cur_format == RWC_FMT_H264) {
 			rss_ring_request_idr(ring);
+			/* The host may not be listening for this one yet */
+			st->second_key = 10;
+		}
 	}
 	/* Stay a frame behind: an encoder library may still be writing the
 	 * newest frame's slice header. */
@@ -637,6 +656,9 @@ static void deliver_frame(rwc_state_t *st)
 	st->free_bufs &= ~(1u << index);
 	st->need_key = false;
 	st->sent++;
+	/* Not sooner: the encoder folds it into the first request */
+	if (st->second_key && !--st->second_key && st->cur_format == RWC_FMT_H264)
+		rss_ring_request_idr(ring);
 }
 
 /* --------------------------------------------------------------------------
@@ -784,7 +806,8 @@ static rss_ring_t *try_open_ring(const char *name)
 }
 
 /* Check ring for idle (no new writes) and close after threshold */
-static void check_ring_idle(rss_ring_t **ring, uint64_t *last_ws, int *idle_count, const char *name)
+static void check_ring_idle(rwc_state_t *st, rss_ring_t **ring, uint64_t *last_ws, int *idle_count,
+			    const char *name)
 {
 	if (!*ring)
 		return;
@@ -801,6 +824,9 @@ static void check_ring_idle(rss_ring_t **ring, uint64_t *last_ws, int *idle_coun
 
 	if (*idle_count >= 10) {
 		RSS_DEBUG("%s ring idle, closing", name);
+		/* Registered only while open; taken again with the next frame */
+		if (*ring == st->held)
+			hold_ring(st, NULL);
 		rss_ring_close(*ring);
 		*ring = NULL;
 		*idle_count = 0;
@@ -926,6 +952,9 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
  * Audio setup
  */
 
+/* rad's codec id for linear PCM in the ring header */
+#define RWC_RING_CODEC_L16 11
+
 static void audio_init(rwc_state_t *st, const char *ring_name)
 {
 	/* Check for /dev/uac_mic first — no point waiting for ring if
@@ -950,7 +979,12 @@ static void audio_init(rwc_state_t *st, const char *ring_name)
 	}
 
 	if (!st->audio_ring) {
-		RSS_WARN("audio ring not available (audio disabled)");
+		RSS_WARN("audio ring not available, microphone off: it needs [audio] codec = l16");
+		goto disable;
+	}
+	/* The host gets the ring's bytes as PCM samples */
+	if (rss_ring_get_header(st->audio_ring)->codec != RWC_RING_CODEC_L16) {
+		RSS_WARN("audio is compressed, microphone off: it needs [audio] codec = l16");
 		goto disable;
 	}
 
@@ -1128,15 +1162,17 @@ int main(int argc, char **argv)
 			if (st.audio_enabled && !st.audio_ring)
 				st.audio_ring = try_open_ring(audio_name);
 
-			check_ring_idle(&st.jpeg_ring, &st.jpeg_last_ws, &st.jpeg_idle, "jpeg");
-			check_ring_idle(&st.video_ring, &st.video_last_ws, &st.video_idle, "video");
-			check_ring_idle(&st.jpeg_sub_ring, &st.jpeg_sub_last_ws, &st.jpeg_sub_idle,
-					"jpeg_sub");
-			check_ring_idle(&st.video_sub_ring, &st.video_sub_last_ws,
+			check_ring_idle(&st, &st.jpeg_ring, &st.jpeg_last_ws, &st.jpeg_idle,
+					"jpeg");
+			check_ring_idle(&st, &st.video_ring, &st.video_last_ws, &st.video_idle,
+					"video");
+			check_ring_idle(&st, &st.jpeg_sub_ring, &st.jpeg_sub_last_ws,
+					&st.jpeg_sub_idle, "jpeg_sub");
+			check_ring_idle(&st, &st.video_sub_ring, &st.video_sub_last_ws,
 					&st.video_sub_idle, "video_sub");
 			if (st.audio_enabled)
-				check_ring_idle(&st.audio_ring, &st.audio_last_ws, &st.audio_idle,
-						"audio");
+				check_ring_idle(&st, &st.audio_ring, &st.audio_last_ws,
+						&st.audio_idle, "audio");
 		}
 	}
 
