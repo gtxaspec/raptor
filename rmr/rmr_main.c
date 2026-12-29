@@ -90,6 +90,36 @@ static int tl_write(const void *buf, uint32_t len, void *ctx)
 	return queue_write(st, st->tl_fd, buf, len, &st->tl_bytes, &st->sign_tl);
 }
 
+/* The same writers for bytes that are not the muxer's own (a GPS record, a
+ * signature box): the index must cover them, so they are noted after a
+ * successful write. */
+static int direct_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = direct_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->mux, len);
+	return ret;
+}
+
+static int clip_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = clip_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->clip_mux, len);
+	return ret;
+}
+
+static int tl_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_state_t *st = ctx;
+	int ret = tl_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(st->tl_mux, len);
+	return ret;
+}
+
 /* ── GPS records ── */
 
 #define TELE_RETRY_US 5000000
@@ -106,16 +136,62 @@ static void gps_write(rmr_mux_t *mux, rmr_write_fn fn, uint64_t *file_off, void 
 
 /* Fill the moov index, queued behind the records it names. Not hashed:
  * the signature chain covers the index as written (zeroed). Repeated at
- * every sync so a file cut by power loss keeps an index up to then. */
-static void gps_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
+ * every sync so a file cut by power loss keeps an index up to then. The
+ * mehd duration and the sidx references (the fragments so far) are patched
+ * the same way; rverify zeroes both before it checks the chain. */
+static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 {
 	uint8_t *buf;
 	uint32_t len;
 	uint64_t off;
-	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) < 0)
-		return;
-	rmr_io_pwrite(st->io, fd, buf, len, off);
-	free(buf);
+	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_mehd_index(mux, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_sidx_index(mux, &buf, &len, &off) == 0) {
+		/* References, then the count, then the rest of the header.
+		 * A short write cannot leave a track id in place with a
+		 * count that is still zero. */
+		if (len > 40) {
+			rmr_io_pwrite(st->io, fd, buf + 40, len - 40, off + 40);
+			rmr_io_pwrite(st->io, fd, buf + 38, 2, off + 38);
+			rmr_io_pwrite(st->io, fd, buf, 38, off);
+		}
+		free(buf);
+	}
+}
+
+/* The count box, then the signature that covers it, then the sidx patch.
+ * A count written after the signature does not set rverify's window. */
+static void sync_index(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+		       int (*extra)(const void *, uint32_t, void *), void *ctx)
+{
+	if (st->sign_enabled) {
+		int wrote = rmr_mux_write_sidx_count(mux);
+		if (wrote < 0)
+			return;
+		if (wrote > 0)
+			rmr_sign_stream_emit(ss, false, extra, ctx);
+	}
+	moov_patch_index(st, mux, fd);
+	rmr_io_sync(st->io, fd);
+}
+
+/* sidx references are about SIDX_GROUP_MS each (a keyframe at or after that),
+ * so a file of sec seconds needs about sec / 2 of them; sec + 64 leaves room
+ * for keyframes spaced closer than the group length. A file that outruns the
+ * reservation ends its index early; the frames past it are still readable,
+ * by walking. */
+#define SIDX_GROUP_MS 2000
+static uint32_t index_capacity(int sec)
+{
+	if (sec <= 0 || sec > 3600)
+		sec = 3600;
+	return (uint32_t)sec + 64;
 }
 
 static uint32_t gps_capacity(int sec)
@@ -166,9 +242,9 @@ static void telematics_poll(rmr_state_t *st)
 		for (int i = 0; i < st->track_count; i++) {
 			rmr_track_t *t = &st->tracks[i];
 			if (t->mux)
-				gps_write(t->mux, direct_write, &t->segment_bytes, t, &r);
+				gps_write(t->mux, direct_write_extra, &t->segment_bytes, t, &r);
 			if (t->clip_mux)
-				gps_write(t->clip_mux, clip_write, &t->clip_bytes, t, &r);
+				gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t, &r);
 		}
 	}
 }
@@ -308,6 +384,7 @@ static int start_segment(rmr_track_t *t)
 	}
 
 	setup_mux_tracks(t->mux, t);
+	rmr_mux_enable_index(t->mux, index_capacity(seg_len), SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
@@ -318,7 +395,7 @@ static int start_segment(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_seg, &st->sign_key);
 	rmr_mux_start(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	t->segment_start_rt_us = now_rt;
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
@@ -328,6 +405,29 @@ static int start_segment(rmr_track_t *t)
 	if (now_rt <= st->lock_until_rt_us)
 		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
 	return 0;
+}
+
+/* Hash mfra into the final signature, then write the signature and mfra.
+ * The signature box stays inside the index; mfra is the last box and is
+ * still covered by that signature. */
+static int close_recording(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+			   int (*extra)(const void *, uint32_t, void *), void *ctx, bool patch)
+{
+	if (rmr_mux_prepare_end(mux) < 0)
+		return -1;
+	uint8_t *mfra = NULL;
+	uint32_t mlen = 0;
+	if (rmr_mux_mfra_image(mux, &mfra, &mlen) < 0)
+		return -1;
+	if (st->sign_enabled && ss) {
+		rmr_sign_stream_update(ss, mfra, mlen);
+		rmr_sign_stream_emit(ss, true, extra, ctx);
+	}
+	int fin = rmr_mux_commit_mfra(mux, mfra, mlen);
+	free(mfra);
+	if (fin == 0 && patch && fd >= 0)
+		moov_patch_index(st, mux, fd);
+	return fin;
 }
 
 static void close_segment_inner(rmr_track_t *t);
@@ -343,11 +443,8 @@ static void close_segment_inner(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	if (t->mux) {
-		rmr_mux_finalize(t->mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_seg, true, direct_write, t);
-		if (t->segment_fd >= 0)
-			gps_patch_index(st, t->mux, t->segment_fd);
+		close_recording(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t,
+				true);
 		rmr_mux_destroy(t->mux);
 		t->mux = NULL;
 	}
@@ -399,6 +496,8 @@ static int open_clip(rmr_track_t *t)
 	t->clip_bytes = 0;
 
 	setup_mux_tracks(t->clip_mux, t);
+	rmr_mux_enable_index(t->clip_mux, index_capacity(st->clip_length_sec + st->prebuffer_sec),
+			     SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->clip_mux,
 				   gps_capacity(st->clip_length_sec + st->prebuffer_sec));
@@ -406,13 +505,13 @@ static int open_clip(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_clip, &st->sign_key);
 	rmr_mux_start(t->clip_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+		rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 
 	int64_t since = t->clip_start_us - ((int64_t)st->prebuffer_sec + 1) * 1000000;
 	unsigned n = st->tele_hist_n < 8 ? st->tele_hist_n : 8;
 	for (unsigned i = st->tele_hist_n - n; i < st->tele_hist_n; i++)
 		if (st->tele_hist[i % 8].ts_us >= since)
-			gps_write(t->clip_mux, clip_write, &t->clip_bytes, t,
+			gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t,
 				  &st->tele_hist[i % 8]);
 
 	RSS_INFO("motion clip started: %s", t->clip_path);
@@ -428,11 +527,8 @@ static void close_clip(rmr_track_t *t)
 		clip_replay_step(t, true);
 	t->replaying = false;
 	if (t->clip_mux) {
-		rmr_mux_finalize(t->clip_mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, true, clip_write, t);
-		if (t->clip_fd >= 0)
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
+		close_recording(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t,
+				true);
 		rmr_mux_destroy(t->clip_mux);
 		t->clip_mux = NULL;
 	}
@@ -461,9 +557,7 @@ static int32_t rmr_local_day(void)
 static void close_timelapse(rmr_state_t *st)
 {
 	if (st->tl_mux) {
-		rmr_mux_finalize(st->tl_mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&st->sign_tl, true, tl_write, st);
+		close_recording(st, st->tl_mux, -1, &st->sign_tl, tl_write_extra, st, false);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
 	}
@@ -510,7 +604,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		rmr_sign_stream_begin(&st->sign_tl, &st->sign_key);
 	rmr_mux_start(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	rmr_tl_file_opened(&st->tl, day);
 	RSS_INFO("timelapse file: %s (1 frame per %llds, %u fps playback)", st->tl_path,
@@ -536,7 +630,7 @@ static void timelapse_write_sample(rmr_state_t *st, const uint8_t *data, uint32_
 	 * sample, mirroring the per-GOP pattern of the other writers. */
 	rmr_mux_flush_fragment(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	int64_t dts = rmr_tl_sample_dts90(&st->tl);
 	rmr_video_sample_t vs = {
@@ -572,7 +666,7 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 	if (is_key) {
 		rmr_mux_flush_fragment(t->clip_mux);
 		if (t->st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+			rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 	}
 	rmr_mux_write_video(t->clip_mux, &vs);
 }
@@ -1042,17 +1136,13 @@ static void io_service(rmr_state_t *st)
 	 * cut must not take */
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->clip_mux && t->clip_fd >= 0) {
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
-			rmr_io_sync(st->io, t->clip_fd);
-		}
+		if (t->clip_mux && t->clip_fd >= 0)
+			sync_index(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t);
 	}
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux && t->segment_fd >= 0) {
-			gps_patch_index(st, t->mux, t->segment_fd);
-			rmr_io_sync(st->io, t->segment_fd);
-		}
+		if (t->mux && t->segment_fd >= 0)
+			sync_index(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t);
 	}
 }
 
@@ -1283,7 +1373,7 @@ static bool segment_flush(rmr_track_t *t)
 	t->last_frag_bytes = need;
 	rmr_mux_flush_fragment(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	return true;
 }
 
