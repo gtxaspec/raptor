@@ -10,6 +10,8 @@
  * Usage:
  *   create_rings              # all rings, L16 audio (default)
  *   create_rings --skip-video # audio/JPEG/speaker only (RVD owns video)
+ *   create_rings --only NAME   # the H.264 ring NAME and nothing else
+ *   create_rings --empty       # no video frame is ever published
  *   create_rings --hold-idr F # no SPS/PPS until file F exists and an IDR was requested
  *   create_rings --jpeg-kb N  # jpeg0 frames of N KB (COM padding after SOI)
  *   create_rings pcmu         # G.711 mu-law audio
@@ -160,9 +162,11 @@ int main(int argc, char **argv)
 
 	bool no_audio = false;
 	bool skip_video = false;
+	bool empty = false;
 	const char *codec_arg = NULL;
 	int jpeg_kb = 0;
 	const char *hold_idr = NULL;
+	const char *only = NULL;
 	bool idr_asked = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--no-audio") == 0)
@@ -171,6 +175,10 @@ int main(int argc, char **argv)
 			jpeg_kb = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hold-idr") == 0 && i + 1 < argc)
 			hold_idr = argv[++i];
+		else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc)
+			only = argv[++i];
+		else if (strcmp(argv[i], "--empty") == 0)
+			empty = true;
 		else if (strcmp(argv[i], "--skip-video") == 0)
 			skip_video = true;
 		else
@@ -186,27 +194,28 @@ int main(int argc, char **argv)
 	/* Create video rings (unless RVD owns them) */
 	rss_ring_t *main_ring = NULL, *sub_ring = NULL;
 	if (!skip_video) {
-		main_ring = rss_ring_create("main", 16, 2 * 1024 * 1024);
+		main_ring = rss_ring_create(only ? only : "main", 16, 2 * 1024 * 1024);
 		if (main_ring)
 			rss_ring_set_stream_info(main_ring, 0, 0, 1920, 1080, 25, 1, 100, 40);
 
-		sub_ring = rss_ring_create("sub", 16, 512 * 1024);
+		if (!only)
+			sub_ring = rss_ring_create("sub", 16, 512 * 1024);
 		if (sub_ring)
 			rss_ring_set_stream_info(sub_ring, 1, 0, 640, 360, 25, 1, 66, 30);
 	}
 
 	/* Create JPEG rings */
-	rss_ring_t *jpeg0 = rss_ring_create("jpeg0", 4, 512 * 1024);
+	rss_ring_t *jpeg0 = only ? NULL : rss_ring_create("jpeg0", 4, 512 * 1024);
 	if (jpeg0)
 		rss_ring_set_stream_info(jpeg0, 32, 2, 1920, 1080, 1, 1, 0, 0);
 
-	rss_ring_t *jpeg1 = rss_ring_create("jpeg1", 4, 64 * 1024);
+	rss_ring_t *jpeg1 = only ? NULL : rss_ring_create("jpeg1", 4, 64 * 1024);
 	if (jpeg1)
 		rss_ring_set_stream_info(jpeg1, 33, 2, 640, 360, 1, 1, 0, 0);
 
 	/* Create audio ring (skip if RAD handles audio) */
 	rss_ring_t *audio = NULL;
-	if (!no_audio) {
+	if (!no_audio && !only) {
 		audio = rss_ring_create("audio", 64, 256 * 1024);
 		if (audio)
 			rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate, 1, 0,
@@ -214,12 +223,16 @@ int main(int argc, char **argv)
 	}
 
 	/* Create speaker ring (for RAD output / backchannel) */
-	rss_ring_t *speaker = rss_ring_create("speaker", 32, 128 * 1024);
+	rss_ring_t *speaker = only ? NULL : rss_ring_create("speaker", 32, 128 * 1024);
 	if (speaker)
 		rss_ring_set_stream_info(speaker, 65, CODEC_L16, 0, 0, 16000, 1, 0, 0);
 
-	RSS_INFO("created rings: %s%sjpeg0 jpeg1 audio(codec=%d rate=%d) speaker",
-		 skip_video ? "" : "main sub ", skip_video ? "" : "", audio_codec, sample_rate);
+	if (only)
+		RSS_INFO("created ring: %s", only);
+	else
+		RSS_INFO("created rings: %s%sjpeg0 jpeg1 audio(codec=%d rate=%d) speaker",
+			 skip_video ? "" : "main sub ", skip_video ? "" : "", audio_codec,
+			 sample_rate);
 
 	/* Publish initial JPEG frames so RHD has data immediately */
 	if (jpeg0)
@@ -279,7 +292,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (!skip_video) {
+		if (!skip_video && !empty) {
 			const uint8_t *data = is_key ? idr_frame : p_frame;
 			uint32_t len =
 				is_key ? (uint32_t)sizeof(idr_frame) : (uint32_t)sizeof(p_frame);

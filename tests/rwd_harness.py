@@ -14,6 +14,7 @@ import json
 import os
 import re
 import select
+import signal
 import socket
 import ssl
 import struct
@@ -75,7 +76,7 @@ def offer(ufrag="atk1", fp=ZERO_FP, cands=""):
 
 
 class Daemon:
-    def __init__(self, name, maxc=2, auth="", extra="", https=False):
+    def __init__(self, name, maxc=2, auth="", extra="", https=False, rings=((),)):
         self.log = os.path.join(WORK, name + ".rwd.log")
         conf = os.path.join(WORK, name + ".conf")
         cert, key, _ = make_cert("rwd-" + name)
@@ -88,9 +89,10 @@ class Daemon:
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "abort_on_error=0:detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
-        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
-                                      env=env)
+        self.env = env
+        self.rings = []
+        for args in rings:
+            self.add_rings(*args)
         time.sleep(1.0)
         self.proc = subprocess.Popen([os.path.join(OUT, "rwd"), "-c", conf, "-f", "-d"],
                                      stdout=open(self.log, "w"), stderr=subprocess.STDOUT,
@@ -107,8 +109,18 @@ class Daemon:
             raise SystemExit("rwd did not start:\n" + self.logtext())
         time.sleep(0.5)
 
+    def add_rings(self, *args):
+        self.rings.append(subprocess.Popen(
+            [os.path.join(OUT, "create_rings"), *args],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, env=self.env))
+
     def alive(self):
         return self.proc.poll() is None
+
+    def cpu_seconds(self):
+        with open("/proc/%d/stat" % self.proc.pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
     def logtext(self):
         with open(self.log, errors="replace") as f:
@@ -120,8 +132,9 @@ class Daemon:
             self.proc.wait(10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        self.rings.terminate()
-        self.rings.wait()
+        for p in self.rings:
+            p.terminate()
+            p.wait()
         return self.proc.returncode
 
     def sanitizer_report(self):
@@ -146,8 +159,9 @@ def http_request(method, path, body=None, headers=None, tls=False):
 
 
 
-def whip(sdp, headers=None, tls=False):
-    st, hdrs, body = http_request("POST", "/whip", sdp, headers, tls)
+def whip(sdp, headers=None, tls=False, stream=None):
+    path = "/whip" if stream is None else "/whip?stream=%d" % stream
+    st, hdrs, body = http_request("POST", path, sdp, headers, tls)
     if st != 201:
         return st, None
     return st, {
@@ -182,9 +196,11 @@ def stun_ping(sock, info, timeout=1.0):
     return False
 
 
-def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False):
+def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False,
+              pt=None):
     """Run an openssl DTLS client behind a relay that owns the ICE address.
-    Returns the number of RTP/SRTCP packets the camera sent afterwards."""
+    Returns the number of RTP/SRTCP packets the camera sent afterwards, or
+    only those of RTP payload type `pt`."""
     cam = ("127.0.0.1", UDP_PORT)
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", port))
@@ -214,7 +230,7 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
             elif 20 <= data[0] <= 25:
                 if peer:
                     down.sendto(data, peer)
-            elif 128 <= data[0] <= 191:
+            elif 128 <= data[0] <= 191 and pt in (None, data[1] & 0x7F):
                 rtp += 1
         if until_rtp and rtp:
             break
@@ -447,6 +463,104 @@ def scenario_dtls():
     check("matching certificate: SRTP stack up", "SRTP stack ready" in log)
     check("matching certificate: media flows", rtp > 0, "rtp=%s" % rtp)
     d.stop()
+
+
+def scenario_late():
+    print("a video ring that appears after rwd started is served")
+    cert, key, fp = make_cert("peer-late")
+
+    def video(d, stream):
+        _, info = whip(offer(fp=fp), stream=stream)
+        if not info:
+            return 0
+        rtp = dtls_peer(info, cert, key, seconds=12, until_rtp=True, pt=96)
+        # The next peer has the same address: its packets must not be this session's
+        http_request("DELETE", "/whip/" + info["id"])
+        return rtp
+
+    d = Daemon("late-second")
+    check("main is read from the start", "video reader[0] started" in d.logtext())
+    check("s1_main is not there yet", "video reader[2]" not in d.logtext())
+    d.add_rings("--only", "s1_main")
+    check("s1_main created later: opened", wait_log(d, "video reader[2] started"))
+    rtp = video(d, 2)
+    check("s1_main created later: video flows", rtp > 0, "rtp=%s" % rtp)
+    rtp = video(d, 0)
+    check("main still flows", rtp > 0, "rtp=%s" % rtp)
+    check("late ring: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    d = Daemon("late-nomain", rings=(("--only", "s1_main"),))
+    check("no main ring: s1_main opened", wait_log(d, "video reader[2] started"))
+    rtp = video(d, 2)
+    check("no main ring: s1_main flows", rtp > 0, "rtp=%s" % rtp)
+    d.add_rings()
+    check("main created last: opened", wait_log(d, "video reader[0] started"))
+    rtp = video(d, 0)
+    check("main created last: video flows", rtp > 0, "rtp=%s" % rtp)
+    check("no main ring: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    # The ring has a keyframe only once one is requested
+    d = Daemon("late-viewer")
+    got = []
+    t = threading.Thread(target=lambda: got.append(video(d, 2)))
+    t.start()
+    check("viewer before the ring: connected", wait_log(d, "SRTP stack ready"))
+    d.add_rings("--only", "s1_main", "--hold-idr", "/dev/null")
+    t.join()
+    check("viewer before the ring: keyframe requested, video flows", got[0] > 0)
+    check("viewer before the ring: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    # The camera goes away and returns; a viewer connects in between
+    d = Daemon("late-back", rings=(("--only", "s1_main"),))
+    _, info = whip(offer(fp=fp), stream=2)
+    t = threading.Thread(target=dtls_peer, args=(info, cert, key, 12, 40011))
+    t.start()
+    wait_log(d, "client[2] keyframe, starting")
+    d.rings[0].terminate()
+    check("ring gone and back: closed", wait_log(d, "video[2] idle, closing ring"))
+    got = []
+    t2 = threading.Thread(target=lambda: got.append(video(d, 2)))
+    t2.start()
+    end = time.time() + 5
+    while d.logtext().count("SRTP stack ready") < 2 and time.time() < end:
+        time.sleep(0.1)
+    d.add_rings("--only", "s1_main", "--hold-idr", "/dev/null")
+    t2.join()
+    t.join()
+    check("ring gone and back: keyframe requested, video flows", got[0] > 0)
+    check("ring gone and back: no sanitizer report", d.alive() and not d.sanitizer_report())
+    d.stop()
+
+    d = Daemon("late-empty", rings=(("--only", "s1_main", "--empty"),))
+    _, info = whip(offer(fp=fp), stream=2)
+    dtls_peer(info, cert, key, seconds=4)
+    check("ring without a frame: viewer connected", "SRTP stack ready" in d.logtext())
+    before = d.cpu_seconds()
+    time.sleep(3)
+    used = d.cpu_seconds() - before
+    check("ring without a frame: rwd waits instead of spinning", used < 1, "%.1f s of 3" % used)
+    d.stop()
+
+    # One thread reads every ring: a silent one must not cost another viewer frames
+    for name, silent in (("a ring without a frame", ("--empty",)), ("a stopped producer", ())):
+        d = Daemon("late-two", rings=((), ("--only", "s1_main") + silent))
+        if not silent:
+            d.rings[1].send_signal(signal.SIGSTOP)
+        _, info = whip(offer(fp=fp), stream=2)
+        t = threading.Thread(target=dtls_peer, args=(info, cert, key, 12, 40011))
+        t.start()
+        _, info = whip(offer(fp=fp), stream=0)
+        rtp = dtls_peer(info, cert, key, seconds=9, pt=96)
+        t.join()
+        log = d.logtext()
+        check("%s: both viewers connected" % name, log.count("SRTP stack ready") == 2)
+        check("%s: main keeps its frames" % name,
+              rtp > 100 and "client[0] keyframe, resuming" not in log, "rtp=%s" % rtp)
+        d.rings[1].send_signal(signal.SIGCONT)
+        d.stop()
 
 
 def scenario_cors():
@@ -736,7 +850,7 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     cert, key, _ = make_cert("tracker")
     only = os.environ.get("RWD_ONLY", "").split(",")
-    for sc in (scenario_dtls, scenario_cors, scenario_wt_key, scenario_stall,
+    for sc in (scenario_dtls, scenario_late, scenario_cors, scenario_wt_key, scenario_stall,
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()

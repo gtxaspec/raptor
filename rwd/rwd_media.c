@@ -746,50 +746,26 @@ void *rwd_video_reader_thread(void *arg)
 	for (int s = 0; s < RWD_STREAM_COUNT; s++)
 		rss_media_clock_init(&video_clock[s]);
 
-	/* Wait for at least the main ring */
-	while (rss_running(srv->running) && !srv->video_rings[0]) {
-		for (int s = 0; s < RWD_STREAM_COUNT; s++) {
-			if (!srv->video_rings[s])
-				srv->video_rings[s] = rss_ring_open(ring_names[s]);
-		}
-		if (!srv->video_rings[0])
-			usleep(500000);
-	}
-	if (!srv->video_rings[0])
-		return NULL;
-
-	/* Initialize per-stream state */
-	for (int s = 0; s < RWD_STREAM_COUNT; s++) {
-		if (!srv->video_rings[s])
-			continue;
-		{
-			char vname[24];
-			snprintf(vname, sizeof(vname), "video[%d]", s);
-			rss_ring_check_version(srv->video_rings[s], vname);
-		}
-		const rss_ring_header_t *vhdr = rss_ring_get_header(srv->video_rings[s]);
-		srv->video_buf_sizes[s] = rss_ring_max_frame_size(srv->video_rings[s]);
-		if (srv->video_buf_sizes[s] < 256 * 1024)
-			srv->video_buf_sizes[s] = 256 * 1024;
-		srv->video_bufs[s] = malloc(srv->video_buf_sizes[s]);
-		if (!srv->video_bufs[s]) {
-			RSS_ERROR("media: failed to allocate video buffer[%d]", s);
-			continue;
-		}
-		srv->video_read_seq[s] = vhdr->write_seq;
-		srv->video_last_codec[s] = vhdr->codec;
-		RSS_DEBUG("media: video reader[%d] started", s);
-	}
-
 	uint64_t last_ws[RWD_STREAM_COUNT] = {0};
-	int idle[RWD_STREAM_COUNT] = {0};
+	int64_t quiet_since_us[RWD_STREAM_COUNT] = {0};
+	int64_t next_probe_us = 0;
 
 	while (rss_running(srv->running)) {
+		/* A ring's producer may start long after rwd (rcd creates a
+		 * camera's rings once it reaches it), and a board without a
+		 * sensor never has main: keep looking for each ring not seen
+		 * yet, twice a second at most. */
+		int64_t probe_now_us = rss_timestamp_us();
+		bool probe = probe_now_us >= next_probe_us;
+		if (probe)
+			next_probe_us = probe_now_us + 500000;
+
 		/* Poll all rings (short timeout so we alternate quickly) */
 		bool any_polled = false;
 		for (int s = 0; s < RWD_STREAM_COUNT; s++) {
-			/* Reconnect closed rings */
-			if (!srv->video_rings[s] && srv->video_bufs[s]) {
+			/* Open new rings, reconnect closed ones */
+			bool first_open = !srv->video_bufs[s];
+			if (!srv->video_rings[s] && (!first_open || probe)) {
 				srv->video_rings[s] = rss_ring_open(ring_names[s]);
 				if (srv->video_rings[s]) {
 					{
@@ -805,6 +781,11 @@ void *rwd_video_reader_thread(void *arg)
 					if (ds > srv->video_buf_sizes[s]) {
 						uint8_t *new_buf = malloc(ds);
 						if (!new_buf) {
+							if (first_open)
+								RSS_ERROR("media: failed to "
+									  "allocate video "
+									  "buffer[%d]",
+									  s);
 							rss_ring_close(srv->video_rings[s]);
 							srv->video_rings[s] = NULL;
 							srv->video_buf_sizes[s] = 0;
@@ -814,9 +795,11 @@ void *rwd_video_reader_thread(void *arg)
 						srv->video_bufs[s] = new_buf;
 						srv->video_buf_sizes[s] = ds;
 					}
+					if (first_open)
+						srv->video_last_codec[s] = h->codec;
 					srv->video_read_seq[s] = h->write_seq;
 					last_ws[s] = 0;
-					idle[s] = 0;
+					quiet_since_us[s] = 0;
 					video_ts_epoch[s] = 0;
 					rss_media_clock_init(&video_clock[s]);
 
@@ -841,10 +824,13 @@ void *rwd_video_reader_thread(void *arg)
 						pthread_mutex_unlock(&srv->clients_lock);
 					}
 
-					RSS_INFO("media: video reader[%d] reconnected "
-						 "(%s%s)",
-						 s, ring_names[s],
-						 codec_changed ? ", codec changed" : "");
+					if (first_open)
+						RSS_DEBUG("media: video reader[%d] started", s);
+					else
+						RSS_INFO("media: video reader[%d] reconnected "
+							 "(%s%s)",
+							 s, ring_names[s],
+							 codec_changed ? ", codec changed" : "");
 				}
 			}
 			if (!srv->video_rings[s] || !srv->video_bufs[s])
@@ -870,6 +856,10 @@ void *rwd_video_reader_thread(void *arg)
 			if (!stream_active[s]) {
 				rss_media_clock_init(&video_clock[s]);
 				stream_active[s] = true;
+				quiet_since_us[s] = 0;
+				/* A viewer that connected while the ring was
+				 * missing could not ask */
+				rwd_request_idr(srv, s);
 			}
 
 			any_polled = true;
@@ -880,28 +870,37 @@ void *rwd_video_reader_thread(void *arg)
 			/* write_seq itself is a complete readable frame. Wait only when
 			 * read_seq is already beyond it; otherwise drain queued frames.
 			 * Always waiting for the next publish makes transient scheduler or
-			 * send delay permanent until the ten-frame skip forces a freeze. */
-			if (wait_hdr->write_seq < read_seq)
-				ret = rss_ring_wait(srv->video_rings[s], 50);
+			 * send delay permanent until the ten-frame skip forces a freeze.
+			 * At 0 nothing was published yet. */
+			if (wait_hdr->write_seq == 0 || wait_hdr->write_seq < read_seq) {
+				/* One thread reads every ring: a ring without a new
+				 * frame must not hold up another viewer's stream, so
+				 * with others watched all waits together stay within
+				 * 20 ms. */
+				int others = 0;
+				for (int o = 0; o < RWD_STREAM_COUNT; o++)
+					if (o != s && stream_active[o] && srv->video_rings[o])
+						others++;
+				ret = rss_ring_wait(srv->video_rings[s], others ? 10 / others : 50);
+			}
 			if (ret != 0) {
 				const rss_ring_header_t *h =
 					rss_ring_get_header(srv->video_rings[s]);
 				uint64_t ws = h->write_seq;
-				if (ws == last_ws[s])
-					idle[s]++;
-				else
-					idle[s] = 0;
+				int64_t now_us = rss_timestamp_us();
+				if (ws != last_ws[s] || quiet_since_us[s] == 0)
+					quiet_since_us[s] = now_us;
 				last_ws[s] = ws;
-				if (idle[s] >= 40) { /* ~2s at 50ms timeout */
+				if (now_us - quiet_since_us[s] >= 2000000) {
 					RSS_DEBUG("media: video[%d] idle, closing ring (%s)", s,
 						  ring_names[s]);
 					rss_ring_close(srv->video_rings[s]);
 					srv->video_rings[s] = NULL;
-					idle[s] = 0;
+					stream_active[s] = false;
 				}
 				continue;
 			}
-			idle[s] = 0;
+			quiet_since_us[s] = 0;
 
 			uint32_t length;
 			rss_ring_slot_t meta;
