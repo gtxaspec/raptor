@@ -231,19 +231,35 @@ static void setup_mux_tracks(rmr_mux_t *mux, const rmr_track_t *t)
 
 /* ── Locking: protect recordings from loop deletion ── */
 
+#define RMR_LOCK_RETRY_US 60000000LL /* a wanted lock is given up after this */
+#define RMR_LOCK_TRY_US	  500000LL   /* and tried again this often */
+
 /* Moves one recording into the locked tree; *locked set when it is there.
- * An open segment keeps being written through its descriptor. */
-static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
+ * An open segment keeps being written through its descriptor. On a full
+ * card that the limit frees, a lock that could not move yet is *wanted:
+ * lock_retry() tries it again while the cleanup makes room. */
+static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked, bool *wanted)
 {
 	if (*locked || !path[0] || !st->lock_storage)
 		return false;
 	char dst[256];
-	int r = rmr_storage_lock_file(st->lock_storage, path, dst, sizeof(dst));
+	int r = rmr_storage_lock_file(st->lock_storage, st->storage, path, dst, sizeof(dst));
 	if (r < 0) {
+		if (errno == ENOSPC && rmr_storage_loops(st->storage)) {
+			/* each lock that starts waiting gets its full time */
+			if (!*wanted) {
+				RSS_WARN("lock %s: card full, trying again as room is freed", path);
+				st->lock_retry_until_us = rss_timestamp_us() + RMR_LOCK_RETRY_US;
+			}
+			*wanted = true;
+			return false;
+		}
 		if (errno != ENOENT)
 			RSS_WARN("lock %s: %m", path);
+		*wanted = false;
 		return false;
 	}
+	*wanted = false;
 	snprintf(path, size, "%s", dst);
 	*locked = true;
 	if (r == 0)
@@ -251,23 +267,134 @@ static bool lock_file(rmr_state_t *st, char *path, size_t size, bool *locked)
 	return r == 0;
 }
 
-/* The segment being written and the one before it, on every track */
-static int lock_now(rmr_state_t *st, int after_sec)
+/* The segment before the current one is closed: held open while its lock
+ * is wanted, since freeing room deletes no file rmr holds open. */
+static void prev_hold(rmr_track_t *t, bool want)
 {
+	if (want && t->prev_hold_fd < 0 && t->prev_path[0])
+		t->prev_hold_fd = open(t->prev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (!want && t->prev_hold_fd >= 0) {
+		close(t->prev_hold_fd);
+		t->prev_hold_fd = -1;
+	}
+}
+
+/* The segment before the current one leaves the window still waiting:
+ * it keeps waiting, held open, for the deadline like any other (a file
+ * closed for a failed write, one per keyframe while the card stays full,
+ * would otherwise push it out at once). When a track already has
+ * RMR_LOCK_WAITING waiting, the one arriving is given up: the first
+ * waiting are the recordings a lock was asked for, the later ones, on a
+ * card failing writes, the short files of each keyframe after them. */
+static void wait_keep(rmr_track_t *t)
+{
+	if (t->waiting_n == RMR_LOCK_WAITING) {
+		RSS_WARN("lock %s: too many waiting, not locked", t->prev_path);
+		prev_hold(t, false);
+		t->prev_lock_wanted = false;
+		return;
+	}
+	rss_strlcpy(t->waiting[t->waiting_n].path, t->prev_path, sizeof(t->waiting[0].path));
+	t->waiting[t->waiting_n].fd = t->prev_hold_fd;
+	t->waiting_n++;
+	t->prev_hold_fd = -1;
+	t->prev_lock_wanted = false;
+}
+
+static bool lock_prev(rmr_state_t *st, rmr_track_t *t)
+{
+	bool r = lock_file(st, t->prev_path, sizeof(t->prev_path), &t->prev_locked,
+			   &t->prev_lock_wanted);
+	prev_hold(t, t->prev_lock_wanted);
+	return r;
+}
+
+/* The segment being written and the one before it, on every track. The
+ * ones before are held open first: a lock on a full card frees room by the
+ * limit, which deletes no open file, and one track's lock must not delete
+ * another's before its turn. Returns how many moved; *pending, how many
+ * wait for room. */
+static int lock_now(rmr_state_t *st, int after_sec, int *pending)
+{
+	for (int i = 0; i < st->track_count; i++)
+		if (!st->tracks[i].prev_locked)
+			prev_hold(&st->tracks[i], true);
 	int n = 0;
+	*pending = 0;
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux &&
-		    lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked))
+		if (t->mux && lock_file(st, t->segment_path, sizeof(t->segment_path),
+					&t->segment_locked, &t->segment_lock_wanted))
 			n++;
-		if (lock_file(st, t->prev_path, sizeof(t->prev_path), &t->prev_locked))
+		if (lock_prev(st, t))
 			n++;
+		*pending += t->segment_lock_wanted + t->prev_lock_wanted + t->waiting_n;
 	}
 	if (after_sec > 0)
 		st->lock_until_rt_us = rss_wallclock_us() + (int64_t)after_sec * 1000000;
 	if (n)
 		rmr_storage_request_cleanup(st->lock_storage);
 	return n;
+}
+
+/* Locks that found the card full, tried again while the cleanup makes
+ * room, every RMR_LOCK_TRY_US, and given up, after one last try, once
+ * RMR_LOCK_RETRY_US have passed since the last one started waiting. With
+ * stop set (standby, shutdown) they are given up at once, for that
+ * reason: no file of a card that went away stays open. */
+static void lock_retry(rmr_state_t *st, const char *stop)
+{
+	if (!st->lock_retry_until_us)
+		return;
+	int64_t now = rss_timestamp_us();
+	if (!stop && now < st->lock_next_try_us)
+		return;
+	st->lock_next_try_us = now + RMR_LOCK_TRY_US;
+	bool give_up = stop || now >= st->lock_retry_until_us, any = false;
+	const char *why = stop ? stop : "card still full";
+	int n = 0;
+	for (int i = 0; i < st->track_count; i++) {
+		rmr_track_t *t = &st->tracks[i];
+		if (t->segment_lock_wanted && !stop &&
+		    lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked,
+			      &t->segment_lock_wanted))
+			n++;
+		if (t->segment_lock_wanted && give_up) {
+			RSS_WARN("lock %s: %s, not locked", t->segment_path, why);
+			t->segment_lock_wanted = false;
+		}
+		if (t->prev_lock_wanted && !stop && lock_prev(st, t))
+			n++;
+		if (t->prev_lock_wanted && give_up) {
+			RSS_WARN("lock %s: %s, not locked", t->prev_path, why);
+			t->prev_lock_wanted = false;
+			prev_hold(t, false);
+		}
+		for (int j = 0; j < t->waiting_n;) {
+			bool locked = false, wanted = true;
+			if (!stop && lock_file(st, t->waiting[j].path, sizeof(t->waiting[j].path),
+					       &locked, &wanted))
+				n++;
+			if (wanted && give_up) {
+				RSS_WARN("lock %s: %s, not locked", t->waiting[j].path, why);
+				wanted = false;
+			}
+			if (wanted) {
+				j++;
+				continue;
+			}
+			if (t->waiting[j].fd >= 0)
+				close(t->waiting[j].fd);
+			memmove(&t->waiting[j], &t->waiting[j + 1],
+				sizeof(t->waiting[0]) * (size_t)(t->waiting_n - j - 1));
+			t->waiting_n--;
+		}
+		any = any || t->segment_lock_wanted || t->prev_lock_wanted || t->waiting_n;
+	}
+	if (n)
+		rmr_storage_request_cleanup(st->lock_storage);
+	if (!any)
+		st->lock_retry_until_us = 0;
 }
 
 /* File names follow the local time of the zone in force when a segment opens. A
@@ -326,7 +453,8 @@ static int start_segment(rmr_track_t *t)
 
 	RSS_INFO("recording segment: %s", t->segment_path);
 	if (now_rt <= st->lock_until_rt_us)
-		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
+		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked,
+			  &t->segment_lock_wanted);
 	return 0;
 }
 
@@ -356,9 +484,15 @@ static void close_segment_inner(rmr_track_t *t)
 	t->segment_fd = -1;
 
 	if (fd >= 0) {
+		/* the one before this one leaves the window, still waiting */
+		if (t->prev_lock_wanted)
+			wait_keep(t);
 		snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
 		t->prev_locked = t->segment_locked;
 		t->segment_locked = false;
+		t->prev_lock_wanted = t->segment_lock_wanted;
+		t->segment_lock_wanted = false;
+		prev_hold(t, t->prev_lock_wanted);
 		rmr_io_close(st->io, fd);
 		RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
 			  t->segment_path, t->frames_written, t->bytes_written);
@@ -872,11 +1006,13 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		rss_json_get_int(cmd_json, "value", &after);
 		if (after < 0 || after > 3600)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "0..3600 seconds");
-		int n = lock_now(st, after);
+		int pending;
+		int n = lock_now(st, after, &pending);
 		cJSON *r = cJSON_CreateObject();
 		if (!r)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
 		cJSON_AddNumberToObject(r, "locked", n);
+		cJSON_AddNumberToObject(r, "pending", pending);
 		cJSON_AddNumberToObject(r, "after_sec", after);
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
@@ -1013,12 +1149,24 @@ static void io_service(rmr_state_t *st)
 		rmr_track_t *t = &st->tracks[i];
 		if (t->segment_fd >= 0 && (err = rmr_io_error(st->io, t->segment_fd)) != 0) {
 			RSS_ERROR("recording write failed: %s", strerror(err));
-			/* Looping, the next keyframe's open makes room or fails
-			 * on its own; stopping here would end recording for good. */
-			if (err == ENOSPC && rmr_storage_enforce_limit(st->storage) == 0 &&
-			    !rmr_storage_loops(st->storage)) {
+			/* Looping, free room now unless a cleanup is under way
+			 * (never waiting on it: a paced pass holds it for
+			 * minutes) or one freed nothing in the last 30 s, and
+			 * have the clean thread run otherwise: a new file in a
+			 * folder that exists opens on a full card, and only its
+			 * writes fail. With no limit nothing frees: stop, as
+			 * going on would end in the same failure; so too under
+			 * the default floor once nothing of rmr's is left to free
+			 * and the card is still short. */
+			bool ask_clean = false; /* make_room freed nothing, or a pass runs */
+			if (err == ENOSPC && rmr_storage_loops(st->storage))
+				ask_clean = rmr_storage_make_room(st->storage) <= 0;
+			/* full_stops() also holds the cleanup when it stops */
+			if (err == ENOSPC && rmr_storage_full_stops(st->storage)) {
 				RSS_ERROR("storage full, stopping recording");
 				atomic_store(&st->recording, false);
+			} else if (ask_clean) {
+				rmr_storage_request_cleanup(st->storage);
 			}
 			close_segment(t);
 		}
@@ -1761,6 +1909,8 @@ static void record_loop(rmr_state_t *st)
 				}
 				RSS_WARN("no writable storage: standing by, rings released");
 			}
+			/* a lock asked while standing by waits for nothing */
+			lock_retry(st, "no writable storage");
 			usleep(1000000);
 			iter_us = rss_timestamp_us(); /* a chosen wait, not a stall */
 			continue;
@@ -1772,6 +1922,7 @@ static void record_loop(rmr_state_t *st)
 
 		telematics_poll(st);
 		io_service(st);
+		lock_retry(st, NULL);
 
 		bool rec = segment_wanted(st);
 		bool clip_want = clip_wanted(st);
@@ -1794,6 +1945,7 @@ static void record_loop(rmr_state_t *st)
 	}
 
 	close_all_files(st);
+	lock_retry(st, "rmr stopping");
 }
 
 /* ── Entry point ── */
@@ -1811,6 +1963,7 @@ static void tracks_init(rmr_state_t *st)
 		rss_strlcpy(t->tag, specs[i].tag, sizeof(t->tag));
 		t->segment_fd = -1;
 		t->clip_fd = -1;
+		t->prev_hold_fd = -1;
 		t->v_ts_base = -1;
 		t->a_ts_base = -1;
 		t->last_src_seq = RSS_SRC_SEQ_NONE;
@@ -1954,13 +2107,26 @@ int main(int argc, char **argv)
 			RSS_WARN("audio pre-buffer alloc failed");
 	}
 
-	/* Storage */
+	/* Storage. With no limit set, recording loops on the picked card by
+	 * default: a full card stopped recording until someone emptied it. */
+	int max_mb = rss_config_get_int(dctx.cfg, "recording", "max_storage_mb", 0);
+	int free_mb = rss_config_get_int(dctx.cfg, "recording", "min_free_mb", 0);
+	const char *spath = rss_config_get_str(dctx.cfg, "recording", "storage_path", "");
+	const char *pct_key = rss_config_get_str(dctx.cfg, "recording", "min_free_pct", "");
+	bool pct_default, pct_clamped;
+	int free_pct =
+		rmr_storage_floor_pct(pct_key, free_mb, max_mb, spath, &pct_default, &pct_clamped);
+	if (pct_clamped)
+		RSS_WARN("min_free_pct %s is not a number from 0 to 90, using %d", pct_key,
+			 free_pct);
 	rmr_storage_config_t scfg = {
-		.base_path = rss_config_get_str(dctx.cfg, "recording", "storage_path", ""),
+		.base_path = spath,
 		.segment_minutes = rss_config_get_int(dctx.cfg, "recording", "segment_minutes", 5),
 		.segment_seconds = rss_config_get_int(dctx.cfg, "recording", "segment_seconds", 0),
-		.max_storage_mb = rss_config_get_int(dctx.cfg, "recording", "max_storage_mb", 0),
-		.min_free_mb = rss_config_get_int(dctx.cfg, "recording", "min_free_mb", 0),
+		.max_storage_mb = max_mb,
+		.min_free_mb = free_mb,
+		.min_free_pct = free_pct,
+		.floor_default = pct_default,
 		.cleanup_delay_ms = 15000,
 		.hour_dirs = rss_config_get_bool(dctx.cfg, "recording", "hour_dirs", true),
 	};
@@ -1969,7 +2135,13 @@ int main(int argc, char **argv)
 		RSS_FATAL("storage init failed");
 		goto cleanup;
 	}
-	RSS_INFO("storage: %s%s", rmr_storage_path(st.storage), scfg.base_path[0] ? "" : " (auto)");
+	if (free_pct > 0)
+		RSS_INFO("storage: %s%s, keeps %d%% free%s", rmr_storage_path(st.storage),
+			 scfg.base_path[0] ? "" : " (auto)", free_pct,
+			 pct_default ? " (default)" : "");
+	else
+		RSS_INFO("storage: %s%s", rmr_storage_path(st.storage),
+			 scfg.base_path[0] ? "" : " (auto)");
 	const char *root_cfg = scfg.base_path;
 
 	/* Control socket */
