@@ -669,6 +669,12 @@ static void load_stream_config(rss_config_t *cfg, const char *section, rvd_strea
 	if (s->nr_vbs_auto)
 		s->fs_cfg.nr_vbs = 2;
 
+	/* Encode only while the ring has a reader. Off unless asked: most
+	 * consumers expect the stream to run. Extra streams default to on. */
+	s->on_demand = rss_config_get_bool(cfg, section, "on_demand", false);
+	int linger = rss_config_get_int(cfg, section, "linger", 5);
+	s->linger_ms = linger > 0 ? (uint32_t)linger * 1000u : 0;
+
 	/* Encoder config */
 	s->enc_cfg = (rss_video_config_t){
 		.codec = parse_codec(rss_config_get_str(cfg, section, "codec", "h264")),
@@ -1522,11 +1528,6 @@ int rvd_pipeline_init(rvd_state_t *st)
 				x->is_extra = true;
 				x->extra_slot = st->extra_count;
 				x->on_demand = rss_config_get_bool(cfg, sect, "on_demand", true);
-				/* A viewer that reconnects or reconfigures comes back
-				 * within seconds; keeping the encoder warm that long
-				 * spares it a stop/start and a fresh IDR wait. */
-				int linger = rss_config_get_int(cfg, sect, "linger", 5);
-				x->linger_ms = linger > 0 ? (uint32_t)linger * 1000u : 0;
 				/* An OSD needs a group of its own. Past the SoC's last
 				 * one, creating it fails (T41: 4 groups), so extras go
 				 * without unless asked and a group is there. */
