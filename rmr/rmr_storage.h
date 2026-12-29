@@ -94,9 +94,11 @@ int64_t rmr_name_stamp_take(rmr_name_stamp_t *s, uint32_t *used, int64_t now, in
 			    int64_t until);
 
 /* Move the recording at path into the tree of the `locked` storage, which
- * has its own quota. Returns 0 (new path in out), 1 if already there, or -1
- * (errno; ENOENT when the file is gone). */
-int rmr_storage_lock_file(const rmr_storage_t *locked, const char *path, char *out, int out_size);
+ * has its own quota. On a full card, `room` (the recordings' storage, or
+ * NULL) frees space by its own limit, as an open does. Returns 0 (new path
+ * in out), 1 if already there, or -1 (errno; ENOENT when the file is gone). */
+int rmr_storage_lock_file(const rmr_storage_t *locked, rmr_storage_t *room, const char *path,
+			  char *out, int out_size);
 
 /* Close a segment file. */
 void rmr_storage_close_segment(int fd);
@@ -117,6 +119,17 @@ bool rmr_storage_should_rotate_at(rmr_storage_t *st, int64_t start_rt_us, int64_
 /* Delete oldest recordings until total size is under max_storage_mb.
  * Returns number of files deleted, or -1 on error. */
 int rmr_storage_enforce_limit(rmr_storage_t *st);
+
+/* The record loop, when a write or an open meets ENOSPC, frees until this
+ * much is freed (whole segments, so one segment group at least); the rest
+ * of the shortfall goes to the paced cleanup. */
+#define RMR_SYNC_FREE_MB 64
+
+/* On a full card: enforce the limit now, until RMR_SYNC_FREE_MB, and have
+ * the clean thread take the rest; unless a cleanup is under way (never
+ * waits for it: returns -1) or an enforce freed nothing in the last 30 s
+ * (returns 0). Returns the files deleted. */
+int rmr_storage_make_room(rmr_storage_t *st);
 
 /* Run the cleanup on a background thread (started on first use) */
 void rmr_storage_request_cleanup(rmr_storage_t *st);

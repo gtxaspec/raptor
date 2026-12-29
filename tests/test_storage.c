@@ -304,6 +304,174 @@ static bool file_exists(const char *dir, const char *day, const char *name)
 	return access(path, F_OK) == 0;
 }
 
+/* A card that is full until a file is deleted: mkdir() under full_root
+ * fails with ENOSPC while full_file exists (linked with --wrap=mkdir). */
+static char full_root[64];
+static char full_file[512];
+static int full_errno = ENOSPC;
+
+int __real_mkdir(const char *path, mode_t mode);
+int __wrap_mkdir(const char *path, mode_t mode)
+{
+	size_t n = strlen(full_root);
+	if (n && strncmp(path, full_root, n) == 0 && access(full_file, F_OK) == 0 &&
+	    access(path, F_OK) != 0) {
+		errno = full_errno;
+		return -1;
+	}
+	return __real_mkdir(path, mode);
+}
+
+/* With full_rename set, rename() fails with ENOSPC while full_file exists:
+ * a full card with no room for the locked folder's new entry. */
+static bool full_rename;
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to)
+{
+	if (full_rename && access(full_file, F_OK) == 0) {
+		errno = ENOSPC;
+		return -1;
+	}
+	return __real_rename(from, to);
+}
+
+/* The free space a fake full card reports to min_free_mb: 1 MB */
+static int full_statvfs(const char *path, struct statvfs *v)
+{
+	if (statvfs(path, v) != 0)
+		return -1;
+	v->f_frsize = 4096;
+	v->f_bavail = v->f_bfree = 256;
+	return 0;
+}
+
+static void rm_tree(const char *dir); /* below, with the lock tests */
+
+/* A card that arrives full: the new day's folder cannot be made until
+ * retention frees space, and the segment opens once it has. */
+TEST storage_full_card_frees_for_a_new_folder(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL; /* 2026-12-18 */
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	ASSERT(fd >= 0);
+	close(fd);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_EQ(0, access(path, F_OK));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* Only a full card frees space: a folder that fails for another reason
+ * (a read-only card) deletes nothing. */
+TEST storage_read_only_card_deletes_nothing(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	full_errno = EROFS;
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	full_errno = ENOSPC;
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd < 0);
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* A full card that the limit keeps (here under max_storage_mb) frees
+ * nothing, and is not sized again on the next try: a file that puts it
+ * over the limit right after waits for the retry interval. */
+TEST storage_full_card_under_limit_is_not_walked_each_try(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 4};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-58-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	int fd_under = fd, err_under = errno; /* the folder's error, not ENOENT */
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * 1024 * 1024);
+	fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	if (fd_under >= 0)
+		close(fd_under);
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd_under < 0);
+	ASSERT_EQ(ENOSPC, err_under);
+	ASSERT(fd < 0);
+	ASSERT(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* min_free_mb frees a full card too: the card reports 1 MB free against
+ * a 2 MB minimum. */
+TEST storage_full_card_frees_by_min_free(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_set_pick_source(NULL, NULL, full_statvfs, NULL);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 2};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+
+	char path[512];
+	int64_t rt = (int64_t)1797600000 * 1000000LL;
+	int fd = rmr_storage_open_file(st, rt, NULL, path, sizeof(path));
+	full_root[0] = '\0';
+	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	if (fd >= 0)
+		close(fd);
+	ASSERT(fd >= 0);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
 TEST storage_enforce_deletes_pairs_together(void)
 {
 	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
@@ -480,6 +648,8 @@ TEST storage_auto_root_without_card(void)
 /* A fake card: mount points under a temp dir, sized by name (p1 64 MB,
  * p2 1 GB, p3 4 GB) through the pick source hook. */
 static char fake_root[64];
+/* free space the fake card reports, in MB; -1 = all of it */
+static int64_t fake_avail_mb = -1;
 
 static int fake_statvfs(const char *path, struct statvfs *v)
 {
@@ -495,6 +665,8 @@ static int fake_statvfs(const char *path, struct statvfs *v)
 	memset(v, 0, sizeof(*v));
 	v->f_frsize = v->f_bsize = 4096;
 	v->f_blocks = v->f_bfree = v->f_bavail = mb * 256;
+	if (fake_avail_mb >= 0)
+		v->f_bfree = v->f_bavail = (uint64_t)fake_avail_mb * 256;
 	return 0;
 }
 
@@ -523,6 +695,7 @@ static void fake_mounts(const char *const *parts, int n)
 
 static void fake_card_setup(void)
 {
+	fake_avail_mb = -1;
 	snprintf(fake_root, sizeof(fake_root), "/tmp/rmr_pick_test_XXXXXX");
 	mkdtemp(fake_root);
 	char mounts[128], fallback[128];
@@ -538,6 +711,7 @@ static void fake_card_setup(void)
 static void fake_card_teardown(void)
 {
 	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	fake_avail_mb = -1;
 	char cmd[128];
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", fake_root);
 	if (system(cmd) != 0) {
@@ -1070,7 +1244,7 @@ TEST storage_lock_file_moves_and_is_idempotent(void)
 	ASSERT(fd >= 0);
 	ASSERT_EQ(5, write(fd, "video", 5));
 
-	ASSERT_EQ(0, rmr_storage_lock_file(lk, path, moved, sizeof(moved)));
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, NULL, path, moved, sizeof(moved)));
 	snprintf(want, sizeof(want), "%s/2026-12-04/13/13-02-00_R.mp4", lockdir);
 	ASSERT_STR_EQ(want, moved);
 	ASSERT_EQ(-1, access(path, F_OK));
@@ -1083,14 +1257,421 @@ TEST storage_lock_file_moves_and_is_idempotent(void)
 	ASSERT_EQ(8, (int)sb.st_size);
 
 	char again[256];
-	ASSERT_EQ(1, rmr_storage_lock_file(lk, moved, again, sizeof(again)));
+	ASSERT_EQ(1, rmr_storage_lock_file(lk, NULL, moved, again, sizeof(again)));
 	ASSERT_STR_EQ(moved, again);
-	ASSERT_EQ(-1, rmr_storage_lock_file(lk, path, again, sizeof(again)));
+	ASSERT_EQ(-1, rmr_storage_lock_file(lk, NULL, path, again, sizeof(again)));
 	ASSERT_EQ(ENOENT, errno);
 
 	rmr_storage_destroy(lk);
 	rmr_storage_destroy(st);
 	rm_tree(dir);
+	PASS();
+}
+
+/* A lock on a full card: the locked tree's folder cannot be made until the
+ * recordings' limit frees space; then the file moves. With no storage to
+ * free from, the lock fails with ENOSPC and the file stays where it was. */
+static int lock_on_full_card(bool with_room, char *moved, size_t moved_size, int *err)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	if (!mkdtemp(dir))
+		return -2;
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .hour_dirs = true, .max_storage_mb = 1};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	char path[256];
+	int fd = rmr_storage_open_file_at(st, 1796389320LL * 1000000, 0, "R", path, sizeof(path));
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	errno = 0;
+	int r = rmr_storage_lock_file(lk, with_room ? st : NULL, path, moved, (int)moved_size);
+	*err = errno;
+	full_root[0] = '\0';
+	if (fd >= 0)
+		close(fd);
+	/* -3: the file left its place without a lock; 1 when the old one went */
+	if (r < 0 && access(path, F_OK) != 0)
+		r = -3;
+	if (r == 0 && access(full_file, F_OK) != 0)
+		r = 1;
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	return r;
+}
+
+TEST storage_lock_on_full_card_frees_by_limit(void)
+{
+	char moved[256];
+	int err;
+	ASSERT_EQ(1, lock_on_full_card(true, moved, sizeof(moved), &err));
+	ASSERT(strstr(moved, "/locked/2026-12-04/13/13-02-00_R.mp4") != NULL);
+	PASS();
+}
+
+TEST storage_lock_on_full_card_reports_enospc(void)
+{
+	char moved[256];
+	int err;
+	ASSERT_EQ(-1, lock_on_full_card(false, moved, sizeof(moved), &err));
+	ASSERT_EQ(ENOSPC, err);
+	PASS();
+}
+
+/* A lock on a card that min_free_mb keeps short (filled by other files):
+ * freeing room deletes every recording it can, and must not take the one
+ * being locked, which is closed. */
+TEST storage_lock_on_full_card_keeps_the_file(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_set_pick_source(NULL, NULL, full_statvfs, NULL);
+	/* 63 MB short: more than every recording here */
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 64};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	make_file(dir, "2026-12-04", "13-01-00.mp4", 1024 * 1024);
+	char path[300], moved[400], want[400];
+	snprintf(path, sizeof(path), "%s/2026-12-04/13-01-00.mp4", dir);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	int r = rmr_storage_lock_file(lk, st, path, moved, sizeof(moved));
+	full_root[0] = '\0';
+	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	ASSERT_EQ(0, r);
+	snprintf(want, sizeof(want), "%s/2026-12-04/13-01-00.mp4", lockdir);
+	ASSERT_STR_EQ(want, moved);
+	ASSERT_EQ(0, access(moved, F_OK));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* A full card the limit keeps: the lock frees nothing and reports the card
+ * full, not what the cleanup it ran left in errno (a day folder it cannot
+ * read fails its opendir() with EACCES). */
+/* A recording gone before its lock (deleted by hand) reports ENOENT, even
+ * on a full card: the lock does not wait for room for a file that is not
+ * there. */
+TEST storage_lock_of_a_gone_file_on_full_card_reports_enoent(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 64};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	char path[300], moved[400];
+	snprintf(path, sizeof(path), "%s/2026-12-04/13-01-00.mp4", dir);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	errno = 0;
+	int r = rmr_storage_lock_file(lk, st, path, moved, sizeof(moved));
+	int err = errno;
+	full_root[0] = '\0';
+	ASSERT_EQ(-1, r);
+	ASSERT_EQ(ENOENT, err);
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+TEST storage_lock_on_full_card_under_limit_reports_enospc(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 64};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	make_file(dir, "2026-12-04", "13-01-00.mp4", 1024);
+	char path[300], moved[400], shut[320];
+	snprintf(shut, sizeof(shut), "%s/2026-11-20", dir);
+	ASSERT_EQ(0, mkdir(shut, 0));
+	snprintf(path, sizeof(path), "%s/2026-12-04/13-01-00.mp4", dir);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	errno = 0;
+	int r = rmr_storage_lock_file(lk, st, path, moved, sizeof(moved));
+	int err = errno;
+	full_root[0] = '\0';
+	chmod(shut, 0755);
+	ASSERT_EQ(-1, r);
+	ASSERT_EQ(ENOSPC, err);
+	ASSERT_EQ(0, access(path, F_OK));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* A lock on a read-only card frees nothing, even over its limit: only a
+ * full card is freed, as for the open. */
+TEST storage_lock_on_read_only_card_deletes_nothing(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	make_file(dir, "2026-12-04", "13-01-00.mp4", 1024);
+	char path[300], moved[400];
+	snprintf(path, sizeof(path), "%s/2026-12-04/13-01-00.mp4", dir);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	full_errno = EROFS;
+	int r = rmr_storage_lock_file(lk, st, path, moved, sizeof(moved));
+	int err = errno;
+	full_root[0] = '\0';
+	full_errno = ENOSPC;
+	ASSERT_EQ(-1, r);
+	ASSERT_EQ(EROFS, err);
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_EQ(0, access(path, F_OK));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* The folder exists but the rename has no room: freed by the limit, it moves */
+TEST storage_lock_rename_on_full_card_frees_by_limit(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300], lockday[320];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 2 * 1024 * 1024);
+	make_file(dir, "2026-12-04", "13-01-00.mp4", 1024);
+	snprintf(lockday, sizeof(lockday), "%s/2026-12-04", lockdir);
+	ASSERT_EQ(0, rss_mkdir_p(lockday));
+	char path[300], moved[300];
+	snprintf(path, sizeof(path), "%s/2026-12-04/13-01-00.mp4", dir);
+	snprintf(full_file, sizeof(full_file), "%s/2026-11-21/23-59-00.mp4", dir);
+	full_rename = true;
+	int r = rmr_storage_lock_file(lk, st, path, moved, sizeof(moved));
+	full_rename = false;
+	ASSERT_EQ(0, r);
+	ASSERT_EQ(0, access(moved, F_OK));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* A card found full while the background cleanup is in a paced pass (it
+ * holds the cleanup lock, deleting a file each 500 ms): the open does not
+ * wait for that pass, which is already making room. */
+TEST storage_full_card_does_not_wait_on_paced_cleanup(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 8; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	/* full while a file that is no recording exists: the pass never ends it */
+	snprintf(full_file, sizeof(full_file), "%s/other.bin", dir);
+	FILE *f = fopen(full_file, "w");
+	ASSERT(f);
+	fclose(f);
+	rmr_storage_request_cleanup(st);
+	usleep(200000); /* the pass has started and holds the lock */
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+
+	snprintf(full_root, sizeof(full_root), "%s/", dir);
+	char path[512];
+	int64_t t0 = rss_timestamp_us();
+	int fd = rmr_storage_open_file(st, (int64_t)1797600000 * 1000000LL, NULL, path,
+				       sizeof(path));
+	int64_t took = rss_timestamp_us() - t0;
+	full_root[0] = '\0';
+	if (fd >= 0)
+		close(fd);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT(took < 300000);
+	PASS();
+}
+
+/* A floor raised on a full card: the record loop frees RMR_SYNC_FREE_MB,
+ * whole files, and the clean thread takes the rest */
+TEST storage_make_room_is_bounded(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p3"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p3/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 410};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-56-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-57-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 40 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 40 * mb);
+
+	/* a full card 410 MB short of its floor: the record loop frees
+	 * RMR_SYNC_FREE_MB (two 40 MB files), not all four */
+	fake_avail_mb = 0;
+	ASSERT_EQ(2, rmr_storage_make_room(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-56-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-57-00.mp4"));
+	/* the cap cut it short: the clean thread takes the rest */
+	for (int i = 0; i < 100 && file_exists(dir, "2026-11-21", "23-59-00.mp4"); i++)
+		usleep(20000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* A cleanup under way: make_room neither waits for it nor reads as
+ * "nothing to free" (-1, not 0) */
+TEST storage_make_room_while_a_pass_runs(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	rmr_storage_request_cleanup(st);
+	/* the pass has started and is pacing: the first file is gone */
+	for (int i = 0; i < 100 && file_exists(dir, "2026-11-21", "23-50-00.mp4"); i++)
+		usleep(20000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-54-00.mp4")); /* still pacing */
+	ASSERT_EQ(-1, rmr_storage_make_room(st));
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* Right after a free, an enforce that finds nothing over budget (another
+ * track's failed write) holds the next one back 1 s, not 30 s. */
+TEST storage_make_room_after_a_free_is_not_held_back(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 2};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	make_file_aged(dir, "2026-11-21", "23-50-00.mp4", 2 * 1024 * 1024, 3600);
+	make_file_aged(dir, "2026-11-21", "23-51-00.mp4", 1024 * 1024, 3500);
+	int first = rmr_storage_make_room(st);	/* 3 MB over a 2 MB cap */
+	int second = rmr_storage_make_room(st); /* nothing over now */
+	make_file_aged(dir, "2026-11-21", "23-52-00.mp4", 2 * 1024 * 1024, 3400);
+	int held = rmr_storage_make_room(st); /* over again, within the floor */
+	usleep(1100000);
+	int third = rmr_storage_make_room(st); /* after the floor */
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT(first > 0);
+	ASSERT_EQ(0, second);
+	ASSERT_EQ(0, held);
+	ASSERT(third > 0);
+	PASS();
+}
+
+/* A paced pass reads the open files once, then deletes over seconds: a
+ * file opened after that (a lock holds the one it moves) is kept. */
+TEST storage_paced_cleanup_keeps_a_file_opened_since(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .cleanup_delay_ms = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	for (int i = 0; i < 6; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "23-5%d-00.mp4", i);
+		make_file_aged(dir, "2026-11-21", name, 1024 * 1024, 3600 - i);
+	}
+	char third[512];
+	snprintf(third, sizeof(third), "%s/2026-11-21/23-52-00.mp4", dir);
+	rmr_storage_request_cleanup(st);
+	usleep(200000); /* the first file is gone, the pass is pacing */
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-50-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-52-00.mp4"));
+	int hold = open(third, O_RDONLY);
+	ASSERT(hold >= 0);
+	/* the pass frees 5 of the 6: wait until one is left */
+	int left = 6;
+	for (int i = 0; i < 100 && left > 1; i++) {
+		usleep(100000);
+		left = 0;
+		for (int k = 0; k < 6; k++) {
+			char name[32];
+			snprintf(name, sizeof(name), "23-5%d-00.mp4", k);
+			left += file_exists(dir, "2026-11-21", name);
+		}
+	}
+	bool kept = access(third, F_OK) == 0;
+	close(hold);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	ASSERT_EQ(1, left);
+	ASSERT(kept);
 	PASS();
 }
 
@@ -1110,7 +1691,7 @@ TEST storage_enforce_leaves_locked_tree(void)
 
 	char locked[256], moved[256], a[256], b[256];
 	open_written(st, local_rt_us(10, 0, 0, 22), NULL, 2 << 20, locked, sizeof(locked));
-	ASSERT_EQ(0, rmr_storage_lock_file(lk, locked, moved, sizeof(moved)));
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, NULL, locked, moved, sizeof(moved)));
 	open_written(st, local_rt_us(10, 1, 0, 22), NULL, 2 << 20, a, sizeof(a));
 	open_written(st, local_rt_us(10, 2, 0, 22), NULL, 2 << 20, b, sizeof(b));
 
@@ -1203,6 +1784,18 @@ SUITE(storage_suite)
 	RUN_TEST(storage_name_stamp_holds_zone);
 	RUN_TEST(storage_open_file_at_names_local_time);
 	RUN_TEST(storage_lock_file_moves_and_is_idempotent);
+	RUN_TEST(storage_lock_on_full_card_frees_by_limit);
+	RUN_TEST(storage_lock_on_full_card_reports_enospc);
+	RUN_TEST(storage_lock_on_full_card_keeps_the_file);
+	RUN_TEST(storage_lock_on_full_card_under_limit_reports_enospc);
+	RUN_TEST(storage_lock_of_a_gone_file_on_full_card_reports_enoent);
+	RUN_TEST(storage_lock_on_read_only_card_deletes_nothing);
+	RUN_TEST(storage_full_card_does_not_wait_on_paced_cleanup);
+	RUN_TEST(storage_paced_cleanup_keeps_a_file_opened_since);
+	RUN_TEST(storage_make_room_after_a_free_is_not_held_back);
+	RUN_TEST(storage_make_room_is_bounded);
+	RUN_TEST(storage_make_room_while_a_pass_runs);
+	RUN_TEST(storage_lock_rename_on_full_card_frees_by_limit);
 	RUN_TEST(storage_enforce_leaves_locked_tree);
 	RUN_TEST(storage_enforce_deletes_pairs_together);
 	RUN_TEST(storage_enforce_keeps_open_segments);
@@ -1225,4 +1818,8 @@ SUITE(storage_suite)
 	RUN_TEST(storage_auto_root_small_not_created);
 	RUN_TEST(storage_auto_root_no_card_no_small_warning);
 	RUN_TEST(storage_enforce_touches_only_our_names);
+	RUN_TEST(storage_full_card_frees_for_a_new_folder);
+	RUN_TEST(storage_read_only_card_deletes_nothing);
+	RUN_TEST(storage_full_card_under_limit_is_not_walked_each_try);
+	RUN_TEST(storage_full_card_frees_by_min_free);
 }
