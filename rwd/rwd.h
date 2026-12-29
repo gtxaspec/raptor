@@ -160,6 +160,7 @@ struct rwd_client {
 	mbedtls_timing_delay_context timer;
 	uint8_t dtls_buf[RWD_UDP_BUF_SIZE]; /* buffered incoming DTLS record */
 	size_t dtls_buf_len;
+	bool dtls_read_stopped; /* fatal error after the handshake: no more reads */
 
 	/* Exported TLS key material (filled by callback during handshake) */
 	uint8_t master_secret[48];

@@ -259,6 +259,7 @@ int rwd_dtls_client_init(rwd_client_t *c, rwd_dtls_ctx_t *ctx)
 
 	c->dtls_state = RWD_DTLS_NEW;
 	c->dtls_buf_len = 0;
+	c->dtls_read_stopped = false;
 
 	return 0;
 }
@@ -269,12 +270,37 @@ void rwd_dtls_client_free(rwd_client_t *c)
 	c->dtls_state = RWD_DTLS_FAILED;
 }
 
+/* The peer repeats its last flight until ours has reached it (RFC 6347
+ * section 4.2.4). Reading the repeat makes mbedTLS send ours again; anything
+ * else that arrives after the handshake is dropped. mbedTLS allows no read
+ * after a fatal error. A spoofed datagram can cause one, so that does not end
+ * the session: media does not need the DTLS connection any more. */
+static void rwd_dtls_read_established(rwd_client_t *c)
+{
+	unsigned char buf[256];
+	int ret = 0;
+
+	if (!c->dtls_read_stopped) {
+		do {
+			ret = mbedtls_ssl_read(&c->ssl, buf, sizeof(buf));
+		} while (ret > 0);
+		c->dtls_read_stopped =
+			ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE;
+	}
+	if (c->dtls_read_stopped)
+		c->dtls_buf_len = 0;
+}
+
 /* ── Drive one step of the DTLS handshake ── */
 
 int rwd_dtls_handshake_step(rwd_client_t *c)
 {
-	if (c->dtls_state == RWD_DTLS_ESTABLISHED || c->dtls_state == RWD_DTLS_FAILED)
-		return c->dtls_state == RWD_DTLS_ESTABLISHED ? 0 : -1;
+	if (c->dtls_state == RWD_DTLS_FAILED)
+		return -1;
+	if (c->dtls_state == RWD_DTLS_ESTABLISHED) {
+		rwd_dtls_read_established(c);
+		return 0;
+	}
 
 	/* Set client transport ID for cookie verification */
 	if (c->dtls_state == RWD_DTLS_NEW) {
@@ -296,7 +322,13 @@ int rwd_dtls_handshake_step(rwd_client_t *c)
 		c->dtls_state = RWD_DTLS_HANDSHAKING;
 	}
 
-	int ret = mbedtls_ssl_handshake(&c->ssl);
+	/* mbedTLS looks at its retransmission timer before it reads. When that
+	 * has expired, the call only repeats our flight and leaves the datagram
+	 * in dtls_buf: call again to read it. */
+	int ret;
+	do {
+		ret = mbedtls_ssl_handshake(&c->ssl);
+	} while (ret == MBEDTLS_ERR_SSL_WANT_READ && c->dtls_buf_len > 0);
 
 	if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
 		return 1; /* in progress, need more data */
