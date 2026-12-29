@@ -61,6 +61,11 @@ typedef struct {
 	uint64_t read_seq;
 	uint8_t *frame_buf;
 	uint32_t frame_buf_size;
+	uint32_t max_frame; /* largest frame seen */
+	uint32_t dropped;   /* frames larger than a UVC buffer */
+	uint32_t sent, overruns, tx_errors;
+	bool need_key;	    /* H.264: the chain broke, hold until an IDR */
+	uint32_t free_bufs; /* bitmap of buffers not queued to the driver */
 
 	/* Video ring idle tracking */
 	uint64_t jpeg_last_ws;
@@ -153,6 +158,7 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 }
 
 static int start_streaming(rwc_state_t *st);
+static void queue_placeholder(rwc_state_t *st, int index);
 static void stop_streaming(rwc_state_t *st);
 static int uvc_open(rwc_state_t *st);
 
@@ -285,7 +291,13 @@ static int start_streaming(rwc_state_t *st)
 	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
 	fmt.fmt.pix.width = rwc_frames[st->cur_frame].width;
 	fmt.fmt.pix.height = rwc_frames[st->cur_frame].height;
-	fmt.fmt.pix.sizeimage = st->frame_buf_size;
+	/* Compressed frames stay far below one byte per pixel: half of it is
+	 * well above the largest 1080p JPEG seen, and a frame that still does
+	 * not fit is dropped and counted. */
+	uint32_t vb_size = rwc_frames[st->cur_frame].width * rwc_frames[st->cur_frame].height / 2;
+	if (vb_size < 256 * 1024)
+		vb_size = 256 * 1024;
+	fmt.fmt.pix.sizeimage = vb_size;
 	fmt.fmt.pix.field = V4L2_FIELD_NONE;
 
 	if (ioctl(st->uvc_fd, VIDIOC_S_FMT, &fmt) < 0)
@@ -333,14 +345,6 @@ static int start_streaming(rwc_state_t *st)
 			RSS_ERROR("mmap buffer %d: %s", i, strerror(errno));
 			goto err_unmap;
 		}
-
-		/* Queue with bytesused=1 to avoid vb2 zero-bytesused warning.
-		 * The actual payload is set when deliver_frame fills the buffer. */
-		buf.bytesused = 1;
-		if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0) {
-			RSS_ERROR("VIDIOC_QBUF %d: %s", i, strerror(errno));
-			goto err_unmap;
-		}
 	}
 
 	int type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -349,7 +353,13 @@ static int start_streaming(rwc_state_t *st)
 		goto err_unmap;
 	}
 
+	/* Isochronous: every buffer starts out ours, only real frames are queued.
+	 * Bulk: all are queued with one byte and stay in flight. */
+	st->free_bufs = (1u << st->buf_count) - 1;
+	for (int i = 0; !uvc_isoc && i < st->buf_count; i++)
+		queue_placeholder(st, i);
 	st->read_seq = 0;
+	st->need_key = uvc_isoc;
 	st->eagain_count = 0;
 	st->streaming = true;
 
@@ -452,14 +462,68 @@ static void process_events(rwc_state_t *st)
  * Video frame delivery
  */
 
+/* Bulk only: give a buffer back to the driver without a frame in it */
+static void queue_placeholder(rwc_state_t *st, int index)
+{
+	struct v4l2_buffer buf = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+				  .memory = V4L2_MEMORY_MMAP,
+				  .index = index,
+				  .bytesused = 1};
+
+	if (!uvc_isoc && ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) == 0)
+		st->free_bufs &= ~(1u << index);
+}
+
+/* A frame the host will not get: H.264 cannot go on before the next IDR.
+ * Bulk gadgets (the patched g_webcam kernels) keep sending every frame. */
+static void video_gap(rwc_state_t *st, rss_ring_t *ring)
+{
+	if (st->cur_format != RWC_FMT_H264 || st->need_key)
+		return;
+	st->need_key = uvc_isoc;
+	rss_ring_request_idr(ring);
+}
+
+/* Index of a buffer we own, taking a finished one back from the driver */
+static int free_buffer(rwc_state_t *st, rss_ring_t *ring)
+{
+	struct v4l2_buffer buf;
+
+	if (!st->free_bufs) {
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(st->uvc_fd, VIDIOC_DQBUF, &buf) < 0) {
+			if (errno != EAGAIN) {
+				RSS_DEBUG("VIDIOC_DQBUF: %s", strerror(errno));
+			} else if (++st->eagain_count >= 100) {
+				RSS_INFO("no host consumer, stopping streaming");
+				stop_streaming(st);
+			}
+			return -1;
+		}
+		st->eagain_count = 0;
+		if (buf.index >= (unsigned)st->buf_count) {
+			RSS_ERROR("DQBUF index %u out of range", buf.index);
+			return -1;
+		}
+		if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+			st->tx_errors++;
+			video_gap(st, ring);
+		}
+		st->free_bufs |= 1u << buf.index;
+	}
+	return __builtin_ctz(st->free_bufs);
+}
+
 static void deliver_frame(rwc_state_t *st)
 {
 	rss_ring_t *ring;
 	uint32_t length = 0;
 	rss_ring_slot_t meta;
 	struct v4l2_buffer buf;
-	uint32_t copy_len;
-	int ret;
+	const uint8_t *frame_data;
+	int index, ret;
 
 	bool use_sub = (st->cur_frame == RWC_FRAME_360P);
 	if (st->cur_format == RWC_FMT_H264)
@@ -472,53 +536,40 @@ static void deliver_frame(rwc_state_t *st)
 	const rss_ring_header_t *rhdr = rss_ring_get_header(ring);
 	uint64_t wseq =
 		atomic_load_explicit((_Atomic uint64_t *)&rhdr->write_seq, memory_order_acquire);
-	if (st->read_seq >= wseq)
-		return;
-
-	memset(&buf, 0, sizeof(buf));
-	buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	buf.memory = V4L2_MEMORY_MMAP;
-
-	if (ioctl(st->uvc_fd, VIDIOC_DQBUF, &buf) < 0) {
-		if (errno == EAGAIN) {
-			if (++st->eagain_count >= 100) {
-				RSS_INFO("no host consumer, stopping streaming");
-				stop_streaming(st);
-			}
-		} else {
-			RSS_DEBUG("VIDIOC_DQBUF: %s", strerror(errno));
-		}
-		return;
+	/* Start at the newest frame, also after the producer recreated the ring */
+	if (uvc_isoc && (!st->read_seq || st->read_seq > wseq + 1)) {
+		st->read_seq = wseq;
+		if (st->cur_format == RWC_FMT_H264)
+			rss_ring_request_idr(ring);
 	}
-	st->eagain_count = 0;
-
-	if (buf.index >= (unsigned)st->buf_count) {
-		RSS_ERROR("DQBUF index %u out of range", buf.index);
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+	/* Stay a frame behind: an encoder library may still be writing the
+	 * newest frame's slice header. */
+	if (!wseq || st->read_seq >= wseq)
 		return;
-	}
+
+	index = free_buffer(st, ring);
+	if (index < 0)
+		return;
 
 	/* Peek (zero-copy) for refmode rings, copy for embedded rings */
-	const uint8_t *frame_data;
 	bool use_peek = (rhdr->flags & RSS_RING_FLAG_REFMODE);
-	bool peeked = false;
 
 	if (use_peek) {
 		ret = rss_ring_peek(ring, &st->read_seq, &frame_data, &length, &meta);
-		peeked = (ret == 0);
 	} else {
 		ret = rss_ring_read(ring, &st->read_seq, st->frame_buf, st->frame_buf_size, &length,
 				    &meta);
 		frame_data = st->frame_buf;
 	}
-	if (ret == RSS_EOVERFLOW && st->read_seq > 0) {
+	/* Bulk: an overrun takes the frame before the newest one instead */
+	if (ret == RSS_EOVERFLOW && !uvc_isoc && st->read_seq > 0) {
 		st->read_seq--;
 		if (use_peek) {
 			ret = rss_ring_peek(ring, &st->read_seq, &frame_data, &length, &meta);
-			peeked = (ret == 0);
 		} else {
 			ret = rss_ring_read(ring, &st->read_seq, st->frame_buf, st->frame_buf_size,
 					    &length, &meta);
+			frame_data = st->frame_buf;
 		}
 	}
 	if (ret == -ENOSPC) {
@@ -533,41 +584,56 @@ static void deliver_frame(rwc_state_t *st)
 		}
 	}
 	if (ret != 0 || length == 0) {
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+		if (ret == RSS_EOVERFLOW || ret == -ENOSPC) {
+			st->overruns++;
+			video_gap(st, ring);
+		}
+		queue_placeholder(st, index);
 		return;
 	}
 
-	if (st->cur_format == RWC_FMT_MJPEG &&
-	    (length < 2 || frame_data[0] != 0xFF || frame_data[1] != 0xD8)) {
-		RSS_DEBUG("bad JPEG (len=%u hdr=%02x%02x)", length, length > 0 ? frame_data[0] : 0,
-			  length > 1 ? frame_data[1] : 0);
-		if (peeked)
-			rss_ring_peek_done(ring, &meta);
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+	bool wanted = true;
+	if (st->cur_format == RWC_FMT_MJPEG)
+		wanted = length >= 2 && frame_data[0] == 0xFF && frame_data[1] == 0xD8;
+	else if (st->need_key)
+		wanted = meta.is_key;
+
+	if (length > st->max_frame)
+		st->max_frame = length;
+	if (wanted && length > st->buffers[index].length) {
+		if (!(st->dropped++ % 100))
+			RSS_WARN("frame dropped: %u > %zu (%u so far, largest %u)", length,
+				 st->buffers[index].length, st->dropped, st->max_frame);
+		video_gap(st, ring);
+		wanted = false;
+	}
+
+	if (wanted)
+		memcpy(st->buffers[index].start, frame_data, length);
+	if (use_peek && rss_ring_peek_done(ring, &meta) == RSS_EOVERFLOW && wanted) {
+		/* The writer lapped the peek mid-copy: the copy is torn */
+		st->overruns++;
+		video_gap(st, ring);
+		wanted = false;
+	}
+	if (!wanted) {
+		queue_placeholder(st, index);
 		return;
 	}
 
-	copy_len = length;
-	if (copy_len > st->buffers[buf.index].length) {
-		RSS_WARN("frame truncated: %u > %zu", length, st->buffers[buf.index].length);
-		copy_len = st->buffers[buf.index].length;
-	}
-
-	memcpy(st->buffers[buf.index].start, frame_data, copy_len);
-	if (peeked && rss_ring_peek_done(ring, &meta) == RSS_EOVERFLOW) {
-		/* The writer lapped the peek mid-copy: the copy is torn.
-		 * Hand the host a placeholder and recover on a fresh IDR. */
-		rss_ring_request_idr(ring);
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
-		return;
-	}
-	buf.bytesused = copy_len;
-
-	if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0)
+	memset(&buf, 0, sizeof(buf));
+	buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	buf.memory = V4L2_MEMORY_MMAP;
+	buf.index = index;
+	buf.bytesused = length;
+	if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0) {
 		RSS_WARN("VIDIOC_QBUF: %s", strerror(errno));
+		video_gap(st, ring);
+		return;
+	}
+	st->free_bufs &= ~(1u << index);
+	st->need_key = false;
+	st->sent++;
 }
 
 /* --------------------------------------------------------------------------
@@ -685,6 +751,22 @@ static int uvc_open(rwc_state_t *st)
  * Control socket handler
  */
 
+/* Two buffers where the SoC has less than 64 MB of memory, else four */
+static int default_buffers(void)
+{
+	char line[128];
+	FILE *f = fopen("/proc/meminfo", "r");
+	unsigned long kb = 0;
+
+	if (!f)
+		return 4;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "MemTotal: %lu kB", &kb) == 1)
+			break;
+	fclose(f);
+	return kb && kb < 64 * 1024 ? 2 : 4;
+}
+
 static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *ud)
 {
 	rwc_state_t *st = ud;
@@ -707,6 +789,11 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
 	cJSON_AddStringToObject(r, "resolution", res_str);
 	cJSON_AddNumberToObject(r, "fps", st->cur_interval ? 10000000 / st->cur_interval : 0);
 	cJSON_AddBoolToObject(r, "audio", st->audio_enabled);
+	cJSON_AddNumberToObject(r, "max_frame", st->max_frame);
+	cJSON_AddNumberToObject(r, "dropped", st->dropped);
+	cJSON_AddNumberToObject(r, "sent", st->sent);
+	cJSON_AddNumberToObject(r, "overruns", st->overruns);
+	cJSON_AddNumberToObject(r, "tx_errors", st->tx_errors);
 	return rss_ctrl_resp_json(resp, resp_size, r);
 }
 
@@ -790,7 +877,7 @@ int main(int argc, char **argv)
 	const char *dev = rss_config_get_str(ctx.cfg, "webcam", "device", "/dev/video0");
 	rss_strlcpy(st.uvc_device, dev, sizeof(st.uvc_device));
 
-	st.buf_count = rss_config_get_int(ctx.cfg, "webcam", "buffers", 4);
+	st.buf_count = rss_config_get_int(ctx.cfg, "webcam", "buffers", default_buffers());
 	if (st.buf_count < 2)
 		st.buf_count = 2;
 	if (st.buf_count > RWC_MAX_BUFFERS)
