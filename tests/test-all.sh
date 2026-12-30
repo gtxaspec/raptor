@@ -51,6 +51,7 @@ core      unit          unit tests
 core      integration   integration tests
 ric       ric           ric behavior suite
 media     rac           rac beep suite
+media     rad           rad speaker playback
 media     rcd           rcd external cameras
 media     rmr           rmr front + rear recording
 security  rsd           rsd security suite
@@ -162,6 +163,7 @@ run_suite() {
 
 stage_ric() { run_suite test-ric.sh "ric behavior suite"; }
 stage_rac() { run_suite test-rac.sh "rac beep suite"; }
+stage_rad() { run_suite test-rad.sh "rad speaker playback"; }
 stage_rcd() { run_suite test-rcd.sh "rcd external cameras"; }
 stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
 stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
