@@ -530,7 +530,7 @@ else
     check_contains "rvd not up yet: the overlay can be hidden" '"status":"ok"' \
         "$OUT/raptorctl" rod hide-element detect
     det_rvd late
-    det_wait test -e "$DET_SHM"
+    det_wait grep -q "osd shm osd_1_detect" "$LOG_DIR/rod-detect-late.log"
     check "IVS runs: rod makes the overlay's buffers" test -e "$DET_SHM"
     check "IVS runs: the overlay is the sub stream's" \
         grep -q "osd shm osd_1_detect: 640x360" "$LOG_DIR/rod-detect-late.log"
