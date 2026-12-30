@@ -49,6 +49,7 @@ STAGE_GROUPS="
 core      siblings      sibling repo tests (raptor-ipc, raptor-common, raptor-hal)
 core      unit          unit tests
 core      integration   integration tests
+core      rvd_recovery  rvd wedged-encoder recovery
 ric       ric           ric behavior suite
 media     rac           rac beep suite
 media     rcd           rcd external cameras
@@ -170,6 +171,7 @@ stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }
 stage_s31raptor() { run_suite test-s31raptor.sh "S31raptor hooks"; }
 stage_fuzz() { run_suite test-fuzz.sh "fuzz (pre-auth parsers)"; }
 stage_net_fallback() { run_suite test-net-fallback.sh "net fallback (IPv6-first, IPv4 fallback)"; }
+stage_rvd_recovery() { run_suite test-rvd-enc-recovery.sh "rvd wedged-encoder recovery"; }
 
 # ── Stage 5: Leak / race detection ──
 
