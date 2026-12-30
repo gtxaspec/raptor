@@ -427,6 +427,16 @@ def audio_legs():
     d.rings.wait()
     start_producer()
     check("one who stayed while the producer restarted has sound again", plays(heard))
+
+    # SIGKILL leaves the ring file, and the next producer recreates the ring in it
+    d.rings.kill()
+    d.rings.wait()
+    check("the ring file of a killed producer stays", os.path.exists("/dev/shm/rss_ring_audio"))
+    start_producer()
+    check("the listener has sound again after its producer was killed", plays(heard))
+    late, heard = listen()
+    check("so has a new one", plays(heard))
+    leave(late)
     leave(s)
 
     rc = d.stop()
