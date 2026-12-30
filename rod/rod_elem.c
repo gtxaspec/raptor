@@ -239,17 +239,34 @@ void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 	RSS_INFO("osd shm %s: %ux%u", name, w, h);
 }
 
+void create_elem_shms(rod_state_t *st, rod_element_t *e)
+{
+	for (int s = 0; s < st->stream_count; s++) {
+		if (e->sub_streams_only && s == 0)
+			continue;
+		create_elem_shm(st, e, s);
+	}
+}
+
+/* What a rod that was killed left: rvd would go on showing it */
+static void unlink_elem_shms(rod_state_t *st, const rod_element_t *e)
+{
+	for (int s = 0; s < st->stream_count; s++) {
+		char path[96];
+		snprintf(path, sizeof(path), RSS_SHM_DIR "/rss_osd_osd_%d_%s", s, e->name);
+		unlink(path);
+	}
+}
+
 void create_all_shms(rod_state_t *st)
 {
 	for (int i = 0; i < st->elem_count; i++) {
 		rod_element_t *e = &st->elements[i];
 		if (!e->active)
 			continue;
-
-		for (int s = 0; s < st->stream_count; s++) {
-			if (e->sub_streams_only && s == 0)
-				continue;
-			create_elem_shm(st, e, s);
-		}
+		if (e->wait_for_ivs)
+			unlink_elem_shms(st, e);
+		else
+			create_elem_shms(st, e);
 	}
 }

@@ -457,6 +457,106 @@ wait "$dual_rhd" 2>/dev/null || true
 kill "$dual_pid" 2>/dev/null || true
 wait "$dual_pid" 2>/dev/null || true
 
+# ── The detection overlay ──
+# With [motion] enabled rod draws the boxes on an overlay as large as the sub
+# stream. rvd goes on without detection where IVS cannot start, and then
+# nothing is ever drawn there: rod must not make its buffers.
+echo "=== Detection overlay ==="
+DET_FONT=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | sort | head -1)
+DET_SHM=/dev/shm/rss_osd_osd_1_detect
+DET_CONF="$LOG_DIR/detect.conf"
+sed -e '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' \
+    -e "/^\[osd\]/a font = $DET_FONT" \
+    -e '/^\[motion\]/,/^$/ s/^enabled = false/enabled = true/' "$CONFIG" > "$DET_CONF"
+{
+    cat "$DET_CONF"
+    printf '\n[osd.detect]\ntype = overlay\nposition = 0,0\nsub_only = true\n'
+} > "$LOG_DIR/detect-declared.conf"
+# det_rvd <label> [env...], det_rod <label> [config], det_stop
+det_rvd() {
+    det_label="$1"
+    shift
+    env "$@" "$OUT/rvd" -c "$DET_CONF" -f -d > "$LOG_DIR/rvd-detect-$det_label.log" 2>&1 &
+    DAEMON_PIDS="$DAEMON_PIDS $!"
+}
+det_rod() {
+    "$OUT/rod" -c "${2:-$DET_CONF}" -f -d > "$LOG_DIR/rod-detect-$1.log" 2>&1 &
+    det_rod_pid=$!
+    DAEMON_PIDS="$DAEMON_PIDS $det_rod_pid"
+}
+det_stop() {
+    for pid in $DAEMON_PIDS; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    DAEMON_PIDS=""
+}
+# det_wait <command...>: until it succeeds, 10 s at most. What it waited for is
+# checked by the next check, so a timeout is no error here.
+det_wait() {
+    for i in $(seq 1 100); do
+        "$@" > /dev/null 2>&1 && return 0
+        sleep 0.1
+    done
+    return 0
+}
+if [ -z "$DET_FONT" ]; then
+    skip "detection overlay" "no font on this host"
+else
+    det_rvd none RSS_MOCK_NO_IVS=1
+    det_wait "$OUT/raptorctl" rvd ivs-status
+    : > "$DET_SHM" # as a rod that was killed leaves one
+    det_rod none
+    det_wait "$OUT/raptorctl" rod status
+    sleep 1.5 # rod asks every 0.5 s
+    check_contains "no IVS: rvd says so" '"active":false' "$OUT/raptorctl" rvd ivs-status
+    check "no IVS: the other elements are there" test -e /dev/shm/rss_osd_osd_1_privacy
+    check "no IVS: the detection overlay has no buffers" test ! -e "$DET_SHM"
+    kill "$det_rod_pid" 2>/dev/null || true
+    wait "$det_rod_pid" 2>/dev/null || true
+    det_rod declared "$LOG_DIR/detect-declared.conf"
+    det_wait "$OUT/raptorctl" rod status
+    sleep 1.5
+    check_contains "no IVS: [osd.detect] is taken" '"name":"detect"' \
+        "$OUT/raptorctl" rod elements
+    check "no IVS: nor has one declared as [osd.detect]" test ! -e "$DET_SHM"
+    det_stop
+
+    # rod first: it has to find detection whenever rvd comes to it
+    det_rod late
+    det_wait "$OUT/raptorctl" rod status
+    sleep 1
+    check "rvd not up yet: the overlay has no buffers" test ! -e "$DET_SHM"
+    check_contains "rvd not up yet: the overlay can be hidden" '"status":"ok"' \
+        "$OUT/raptorctl" rod hide-element detect
+    det_rvd late
+    det_wait grep -q "osd shm osd_1_detect" "$LOG_DIR/rod-detect-late.log"
+    check "IVS runs: rod makes the overlay's buffers" test -e "$DET_SHM"
+    check "IVS runs: the overlay is the sub stream's" \
+        grep -q "osd shm osd_1_detect: 640x360" "$LOG_DIR/rod-detect-late.log"
+    check "IVS runs: the main stream has none" test ! -e /dev/shm/rss_osd_osd_0_detect
+    check_contains "IVS runs: the overlay is still hidden" \
+        '"name":"detect"[^}]*"visible":false' "$OUT/raptorctl" rod elements
+    det_wait grep -q "discovered new element 'detect'" "$LOG_DIR/rvd-detect-late.log"
+    check "IVS runs: rvd finds the overlay" \
+        grep -q "discovered new element 'detect'" "$LOG_DIR/rvd-detect-late.log"
+    check "IVS runs: the buffers are made once" \
+        test "$(grep -c "osd shm osd_1_detect" "$LOG_DIR/rod-detect-late.log")" = 1
+    det_inode=$(stat -c %i "$DET_SHM" 2>/dev/null || true)
+    kill -9 "$det_rod_pid" 2>/dev/null || true
+    wait "$det_rod_pid" 2>/dev/null || true
+    det_rod again
+    det_wait grep -q "osd shm osd_1_detect" "$LOG_DIR/rod-detect-again.log"
+    det_wait "$OUT/raptorctl" rod status
+    check "IVS runs: a rod that was killed goes on with the same buffers" \
+        test "$(stat -c %i "$DET_SHM")" = "$det_inode"
+    check_contains "IVS runs: the overlay can be removed" '"status":"ok"' \
+        "$OUT/raptorctl" rod remove-element detect
+    sleep 1.5
+    check "IVS runs: a removed overlay stays away" test ! -e "$DET_SHM"
+    det_stop
+fi
+
 echo "=== Starting daemons ==="
 
 start_daemon() {

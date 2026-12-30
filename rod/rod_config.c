@@ -226,4 +226,13 @@ void init_elements_from_config(rod_state_t *st)
 		if (e)
 			e->sub_streams_only = true;
 	}
+
+	/*
+	 * The overlay is a whole frame, twice here and again in rvd. [motion]
+	 * enabled does not say that detection runs: rvd goes on without it
+	 * where IVS cannot start. So its buffers wait until it does.
+	 */
+	rod_element_t *det = rod_find_element(st, "detect");
+	if (st->detect_enabled && det && det->type == ROD_ELEM_OVERLAY)
+		det->wait_for_ivs = true;
 }

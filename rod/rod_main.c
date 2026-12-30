@@ -68,6 +68,18 @@ static void render_image_element(rod_state_t *st, rod_element_t *e, int s)
 	es->needs_update = false;
 }
 
+static bool detection_active(void)
+{
+	char resp[256];
+	if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 500) < 0)
+		return false;
+
+	cJSON *root = cJSON_Parse(resp);
+	bool active = cJSON_IsTrue(cJSON_GetObjectItem(root, "active"));
+	cJSON_Delete(root);
+	return active;
+}
+
 static void render_detections(rod_state_t *st, rod_element_t *e)
 {
 	char resp[2048];
@@ -278,6 +290,11 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* Restarted under a running detection: rvd goes on with the same buffers */
+	rod_element_t *overlay = rod_find_element(&st, "detect");
+	if (overlay && overlay->wait_for_ivs && detection_active())
+		overlay->wait_for_ivs = false;
+
 	create_all_shms(&st);
 
 	/* Push all element positions to RVD */
@@ -340,7 +357,11 @@ int main(int argc, char **argv)
 
 		if (st.detect_enabled && now - last_detect >= 500000) {
 			rod_element_t *det = rod_find_element(&st, "detect");
-			if (det && det->active && det->visible)
+			if (det && det->wait_for_ivs && detection_active()) {
+				det->wait_for_ivs = false;
+				create_elem_shms(&st, det);
+			}
+			if (det && det->visible && !det->wait_for_ivs)
 				render_detections(&st, det);
 			last_detect = now;
 		}

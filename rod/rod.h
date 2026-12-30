@@ -100,6 +100,7 @@ typedef struct {
 
 	rod_update_mode_t update_mode;
 	bool sub_streams_only;
+	bool wait_for_ivs; /* no buffers until rvd runs detection */
 
 	/* Receipt element state */
 	struct {
@@ -203,6 +204,7 @@ uint32_t parse_color(const char *s);
 void mark_all_dirty(rod_state_t *st);
 void mark_element_dirty(rod_element_t *e, int stream_count);
 void create_elem_shm(rod_state_t *st, rod_element_t *e, int s);
+void create_elem_shms(rod_state_t *st, rod_element_t *e);
 void create_all_shms(rod_state_t *st);
 
 /* rod_template.c -- template variable expansion */
