@@ -901,6 +901,11 @@ static void server_run(rhd_server_t *srv)
 				audio_idle_count = 0;
 			}
 
+			/* A position more than one past the newest frame is from an
+			 * older ring: the request handler can open one too */
+			if (audio_read_seq > audio_last_write_seq + 1)
+				audio_read_seq = audio_last_write_seq;
+
 			/* Drain all available audio frames */
 			for (int af = 0; af < 20 && srv->audio_ring; af++) {
 				uint32_t alen;
