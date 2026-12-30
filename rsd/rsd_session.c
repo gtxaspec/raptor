@@ -1057,16 +1057,16 @@ static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *re
 		rsd_rtp_info_track_t video = {0}, audio = {0};
 
 		if (self->video.rtp) {
-			self->video_ts_rand = (uint32_t)rand();
+			self->play_video_ts_rand = (uint32_t)rand();
 			video = (rsd_rtp_info_track_t){true,
 						       Compy_RtpTransport_get_seq(self->video.rtp),
-						       self->video_ts_rand};
+						       self->play_video_ts_rand};
 		}
 		if (self->audio.rtp) {
-			self->audio_ts_rand = (uint32_t)rand();
+			self->play_audio_ts_rand = (uint32_t)rand();
 			audio = (rsd_rtp_info_track_t){true,
 						       Compy_RtpTransport_get_seq(self->audio.rtp),
-						       self->audio_ts_rand};
+						       self->play_audio_ts_rand};
 		}
 		int n = rsd_rtp_info_build(rtp_info, sizeof(rtp_info), req->start_line.uri.ptr,
 					   req->start_line.uri.len, &video, &audio);
@@ -1612,11 +1612,13 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 				client->waiting_keyframe = (client->video.jpeg == NULL);
 				client->video_ts_base_set = false;
 				client->audio_ts_base_set = false;
+				client->video_ts_rand = client->play_video_ts_rand;
 				atomic_store(&client->video.playing, true);
 				client->video.last_rtcp = sr_base;
 				client->video_read_seq = 0;
 			}
 			if (client->audio.rtp) {
+				client->audio_ts_rand = client->play_audio_ts_rand;
 				atomic_store(&client->audio.playing, true);
 				client->audio.last_rtcp = sr_base;
 			}

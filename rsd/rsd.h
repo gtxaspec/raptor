@@ -161,6 +161,10 @@ typedef struct rsd_client {
 	 * write_lock is released to avoid lock-order inversion with
 	 * clients_lock (reader threads take clients_lock → write_lock). */
 	bool play_pending;
+	/* The RTP-Info rtptimes that PLAY declared: video_ts_rand and
+	 * audio_ts_rand, which the reader threads use, once it is applied. */
+	uint32_t play_video_ts_rand;
+	uint32_t play_audio_ts_rand;
 
 	/* DESCRIBE parked until the stream's parameter sets are cached: the
 	 * time it gives up (0 = not waiting), and the request to dispatch
