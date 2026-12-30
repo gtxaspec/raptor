@@ -808,7 +808,9 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 	sdp_answer[0] = '\0';
 
 	char session_id[RWD_SESSION_ID_LEN * 2 + 1];
-	if (!rwd_client_from_offer(srv, sdp, stream_idx, sdp_answer, RWD_SDP_BUF_SIZE, NULL,
+	/* No accepted connection here (offer arrived over the tracker): no
+	 * socket address to trust, use the interface heuristic. */
+	if (!rwd_client_from_offer(srv, sdp, stream_idx, NULL, sdp_answer, RWD_SDP_BUF_SIZE, NULL,
 				   session_id)) {
 		RSS_WARN("webtorrent: failed to create client from offer");
 		free(sdp_answer);

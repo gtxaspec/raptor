@@ -192,7 +192,8 @@ static void generate_session_id(char *out, size_t out_size)
 
 /* ── Create client from SDP offer (shared by WHIP and WebTorrent) ── */
 
-bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx, char *sdp_answer,
+bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx,
+			   const struct sockaddr_storage *local_addr, char *sdp_answer,
 			   size_t sdp_answer_size, rwd_sdp_reject_t *reject,
 			   char session_id_out[RWD_SESSION_ID_LEN * 2 + 1])
 {
@@ -274,10 +275,16 @@ bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx, c
 		return false;
 	}
 
-	/* Re-detect local IP per session (handles late DHCP / IP change) */
+	/* Address for this answer: the address the client itself reached us
+	 * on is the one it can route media back to, so prefer it. Otherwise
+	 * re-detect from the interface list per session (handles late DHCP /
+	 * IP change). An explicit local_ip config still wins over both —
+	 * that is the escape hatch for boxes reachable only under an address
+	 * no probe would pick (#2312). */
 	if (!srv->local_ip_configured) {
 		char ip[64];
-		if (rwd_get_local_ip(ip, sizeof(ip)) == 0)
+		if (rwd_conn_local_ip(local_addr, ip, sizeof(ip)) == 0 ||
+		    rwd_get_local_ip(ip, sizeof(ip)) == 0)
 			rss_strlcpy(srv->local_ip, ip, sizeof(srv->local_ip));
 	}
 
@@ -336,13 +343,12 @@ static void handle_whip_post(rwd_server_t *srv, int fd, const char *body, size_t
 			     const struct sockaddr_storage *local_addr, int stream_idx)
 {
 	(void)body_len;
-	(void)local_addr;
 
 	char sdp_answer[RWD_SDP_BUF_SIZE];
 	rwd_sdp_reject_t reject = RWD_SDP_ERR_UNKNOWN;
 	char session_id[RWD_SESSION_ID_LEN * 2 + 1];
-	if (!rwd_client_from_offer(srv, body, stream_idx, sdp_answer, sizeof(sdp_answer), &reject,
-				   session_id)) {
+	if (!rwd_client_from_offer(srv, body, stream_idx, local_addr, sdp_answer, sizeof(sdp_answer),
+				   &reject, session_id)) {
 		/*
 		 * Distinguish our failure from the caller's. Having no local
 		 * address to put in the answer is a server fault even when the
