@@ -102,6 +102,8 @@ typedef struct {
 	 * has room beyond what the segments need, never waiting for it */
 	bool replaying;
 	uint32_t replay_v;	  /* next video pre-buffer index */
+	uint32_t replay_a;	  /* next audio pre-buffer index */
+	int64_t replay_a_us;	  /* where that frame sits, from replay_first_ts */
 	int64_t replay_first_ts;  /* the pre-roll's first keyframe */
 	int64_t replay_last_ts;	  /* the newest frame replayed */
 	uint32_t last_frag_bytes; /* the segment's last fragment */

@@ -634,26 +634,9 @@ static void clip_write_audio(rmr_track_t *t, const uint8_t *data, uint32_t len, 
 
 /* ── Pre-buffer replay ── */
 
-typedef struct {
-	rmr_track_t *t;
-	int max_frames; /* limit replay count, -1 = unlimited */
-	int count;	/* frames replayed so far */
-} replay_ctx_t;
-
 static uint32_t audio_frame_samples(const rmr_state_t *st, uint32_t len)
 {
 	return st->audio_samples_per_frame ? st->audio_samples_per_frame : len / st->audio_bps;
-}
-
-static int replay_audio_frame(const rmr_prebuf_slot_t *slot, const uint8_t *data, void *ctx)
-{
-	replay_ctx_t *rc = ctx;
-	if (rc->max_frames >= 0 && rc->count >= rc->max_frames)
-		return 1; /* stop iteration */
-	clip_write_audio(rc->t, data, slot->data_length,
-			 audio_frame_samples(rc->t->st, slot->data_length), slot->timestamp);
-	rc->count++;
-	return 0;
 }
 
 /* Writer room the continuous segments may need before the next pre-roll
@@ -677,29 +660,52 @@ static int64_t audio_frame_us(const rmr_state_t *st)
 	return 20000;
 }
 
-/* Audio for the replayed video: the newest frames covering its span */
-static void clip_replay_audio(rmr_track_t *t)
+/* The replayed video's audio goes in beside it, so that every fragment of the
+ * pre-roll carries its own sound: a player reading the file as a stream cannot
+ * use sound that arrives seconds after its picture. Timestamp matching is
+ * unreliable across rings: count frames back from the newest one, which
+ * belongs to the newest picture. */
+static void clip_replay_audio_begin(rmr_track_t *t, int64_t v_span_us)
 {
 	rmr_state_t *st = t->st;
-	int64_t v_duration_us = t->replay_last_ts - t->replay_first_ts;
-	if (!st->audio_pb || v_duration_us <= 0)
+	if (!st->audio_pb)
 		return;
-	/* Timestamp matching is unreliable across rings: count frames */
 	int64_t frame_us = audio_frame_us(st);
 	int have = (int)rmr_prebuf_count(st->audio_pb);
-	int n = (int)(v_duration_us / frame_us);
-	if (n < 1)
-		n = 1;
+	int n = v_span_us > 0 ? (int)(v_span_us / frame_us) : 0;
+	t->replay_a_us = 0;
 	if (n > have) {
 		/* Less sound than picture (the ring attached a moment ago): the
 		 * clip's audio starts that much after its video */
-		if (t->clip_a_ts_base < 0)
-			t->clip_a_dts = (n - have) * frame_us * st->audio_sample_rate / 1000000;
+		t->replay_a_us = (n - have) * frame_us;
+		t->clip_a_dts = t->replay_a_us * st->audio_sample_rate / 1000000;
 		n = have;
 	}
-	replay_ctx_t rc = {.t = t, .max_frames = n};
-	rmr_prebuf_iterate(st->audio_pb, rmr_prebuf_write_idx(st->audio_pb) - (uint32_t)n,
-			   replay_audio_frame, &rc);
+	t->replay_a = rmr_prebuf_write_idx(st->audio_pb) - (uint32_t)n;
+}
+
+/* Write the pre-buffered audio that belongs before upto_us of the replay */
+static void clip_replay_audio_upto(rmr_track_t *t, int64_t upto_us)
+{
+	rmr_state_t *st = t->st;
+	rmr_prebuf_t *pb = st->audio_pb;
+	if (!pb)
+		return;
+	int64_t frame_us = audio_frame_us(st);
+	uint32_t head = rmr_prebuf_write_idx(pb);
+	uint32_t oldest = head - rmr_prebuf_count(pb);
+	if ((int32_t)(t->replay_a - oldest) < 0) {
+		/* the replay fell a whole audio pre-buffer behind */
+		t->replay_a_us += (int64_t)(oldest - t->replay_a) * frame_us;
+		t->replay_a = oldest;
+	}
+	while (t->replay_a != head && t->replay_a_us <= upto_us) {
+		const rmr_prebuf_slot_t *sl = &pb->slots[t->replay_a & pb->mask];
+		clip_write_audio(t, pb->data + sl->data_offset, sl->data_length,
+				 audio_frame_samples(st, sl->data_length), sl->timestamp);
+		t->replay_a++;
+		t->replay_a_us += frame_us;
+	}
 }
 
 /* Replay pre-roll video while the writer has room to spare; force writes
@@ -723,7 +729,7 @@ static void clip_replay_step(rmr_track_t *t, bool force)
 			if (!force && rmr_io_room(st->io) < need)
 				return;
 			t->replaying = false;
-			clip_replay_audio(t);
+			clip_replay_audio_upto(t, INT64_MAX);
 			/* the seconds before the event are on the medium first */
 			rmr_io_sync(st->io, t->clip_fd);
 			RSS_DEBUG("%s: clip caught up (%.1f s replayed)", t->ring_name,
@@ -747,6 +753,7 @@ static void clip_replay_step(rmr_track_t *t, bool force)
 			return;
 		clip_write_video(t, pb->data + sl->data_offset, sl->data_length, sl->timestamp,
 				 sl->is_key);
+		clip_replay_audio_upto(t, sl->timestamp - t->replay_first_ts);
 		t->replay_last_ts = sl->timestamp;
 		t->replay_v++;
 	}
@@ -781,6 +788,8 @@ static int open_clip_with_prebuffer(rmr_track_t *t)
 	t->replay_first_ts = rmr_prebuf_timestamp(t->video_pb, vstart);
 	t->replay_last_ts = t->replay_first_ts;
 	t->replaying = true;
+	uint32_t vlast = rmr_prebuf_write_idx(t->video_pb) - 1;
+	clip_replay_audio_begin(t, rmr_prebuf_timestamp(t->video_pb, vlast) - t->replay_first_ts);
 	return 0;
 }
 
@@ -1410,6 +1419,10 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 		t->replay_first_ts = meta->timestamp;
 		t->replay_last_ts = meta->timestamp;
 		t->replaying = true;
+		/* the sound up to here is in the clip: go on from the next frame */
+		if (st->audio_pb)
+			t->replay_a = rmr_prebuf_write_idx(st->audio_pb);
+		t->replay_a_us = 0;
 	}
 	if (t->replaying)
 		clip_replay_step(t, false);

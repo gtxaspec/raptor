@@ -8,8 +8,8 @@
 # stream parameters are. Checks: the first segment has sound, one opened
 # without it ends at the next keyframe with no frame lost, a camera with
 # [audio] off does not wait, and a motion clip has the sound of its
-# pre-roll, never from before the ring went away. A clip already open when
-# the ring comes is replaced by one with the track.
+# pre-roll, beside its picture and never from before the ring went away. A
+# clip already open when the ring comes is replaced by one with the track.
 #
 # Runs in a private user, mount and network namespace (own /dev/shm, /run).
 # Requires: asan-out (./build-asan.sh), python3, ffprobe.
@@ -133,10 +133,11 @@ wait_log() { # seconds pattern
 	return 1
 }
 
-# "v_start v_end a_start a_end" of a file, or "video only"
+# "v_start v_end a_start a_end behind" of a file, or "video only". behind is
+# how far, reading the file from its start, the picture gets ahead of the sound.
 probe() {
 	ffprobe -v quiet -show_entries stream=index,codec_type \
-		-show_entries packet=stream_index,pts_time,duration_time -of json "$1" |
+		-show_entries packet=stream_index,pts_time,duration_time,pos -of json "$1" |
 		python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -144,22 +145,28 @@ kind = {s["index"]: s["codec_type"] for s in d["streams"]}
 pk = {"video": [], "audio": []}
 for p in d["packets"]:
     t = float(p["pts_time"])
-    pk[kind[p["stream_index"]]].append((t, t + float(p.get("duration_time", 0))))
+    pk[kind[p["stream_index"]]].append((int(p["pos"]), t, t + float(p.get("duration_time", 0))))
 v, a = pk["video"], pk["audio"]
 if "audio" not in kind.values() or not a:
     print("video only")
     sys.exit()
-print("%.2f %.2f %.2f %.2f" % (min(x[0] for x in v), max(x[1] for x in v),
-                               min(x[0] for x in a), max(x[1] for x in a)))'
+seen, behind = 0.0, 0.0
+for pos, start, end, video in sorted([x + (True,) for x in v] + [x + (False,) for x in a]):
+    if video:
+        behind = max(behind, end - seen)
+    else:
+        seen = max(seen, end)
+print("%.2f %.2f %.2f %.2f %.2f" % (min(x[1] for x in v), max(x[2] for x in v),
+                                    min(x[1] for x in a), max(x[2] for x in a), behind))'
 }
 
-# holds "file" "python condition over vs ve as_ ae"
+# holds "file" "python condition over vs ve as_ ae behind"
 holds() {
 	[ -n "$1" ] || return 1
 	probe "$1" | python3 -c "
 import sys
 try:
-    vs, ve, as_, ae = map(float, sys.stdin.read().split())
+    vs, ve, as_, ae, behind = map(float, sys.stdin.read().split())
 except ValueError:
     sys.exit(1)
 sys.exit(0 if $2 else 1)"
@@ -204,6 +211,8 @@ holds "$(segments | tail -1)" "as_ < 0.2 and abs(ve - ae) < 0.5" &&
 CLIP=$(newest_clip)
 holds "$CLIP" "ve > 5 and as_ < 0.2 and abs(ve - ae) < 0.5" &&
 	pass "the clip has sound from its first picture" || fail "clip: $(probe "$CLIP")"
+holds "$CLIP" "behind < 3" && pass "the pre-roll's sound is beside its picture" ||
+	fail "clip, picture ahead of the sound: $(probe "$CLIP")"
 
 leg rad-restarts both true
 touch "$AUDIO"
