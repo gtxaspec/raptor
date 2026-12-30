@@ -89,8 +89,37 @@ TEST ivs_rate_large_interval(void)
 	PASS();
 }
 
+/* [motion] algorithm = ring: nothing goes out without a reader */
+TEST ivs_ring_no_reader_publishes_nothing(void)
+{
+	rvd_ivs_rate_t r;
+	rvd_ivs_rate_init(&r, 0);
+
+	for (int64_t t = 0; t < 1000000; t += 40000)
+		ASSERT_FALSE(rvd_ivs_ring_due(&r, 0, t));
+	PASS();
+}
+
+/* frames skipped for want of a reader don't use the interval up: the first
+ * frame after a reader arrives goes out at once, then one per interval */
+TEST ivs_ring_reader_gets_a_frame_at_once_then_the_interval(void)
+{
+	rvd_ivs_rate_t r;
+	rvd_ivs_rate_init(&r, 500);
+
+	for (int64_t t = 0; t < 2000000; t += 40000)
+		ASSERT_FALSE(rvd_ivs_ring_due(&r, 0, t));
+	ASSERT(rvd_ivs_ring_due(&r, 1, 2000000));
+	ASSERT_FALSE(rvd_ivs_ring_due(&r, 1, 2040000));
+	ASSERT_FALSE(rvd_ivs_ring_due(&r, 2, 2499999));
+	ASSERT(rvd_ivs_ring_due(&r, 1, 2500000));
+	PASS();
+}
+
 SUITE(ivs_rate_suite)
 {
+	RUN_TEST(ivs_ring_no_reader_publishes_nothing);
+	RUN_TEST(ivs_ring_reader_gets_a_frame_at_once_then_the_interval);
 	RUN_TEST(ivs_rate_zero_infers_every_frame);
 	RUN_TEST(ivs_rate_negative_is_every_frame);
 	RUN_TEST(ivs_rate_first_frame_is_due);
