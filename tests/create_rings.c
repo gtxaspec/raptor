@@ -11,6 +11,7 @@
  *   create_rings              # all rings, L16 audio (default)
  *   create_rings --skip-video # audio/JPEG/speaker only (RVD owns video)
  *   create_rings --hold-idr F # no SPS/PPS until file F exists and an IDR was requested
+ *   create_rings --hold-audio F # audio ring exists only while file F does
  *   create_rings --jpeg-kb N  # jpeg0 frames of N KB (COM padding after SOI)
  *   create_rings pcmu         # G.711 mu-law audio
  *   create_rings pcma         # G.711 A-law audio
@@ -25,6 +26,9 @@
 #include <stdbool.h>
 #include <rss_ipc.h>
 #include <rss_common.h>
+
+/* Video frames between the audio ring and its stream parameters (0.5 s) */
+#define AUDIO_INFO_DELAY 12
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -163,6 +167,7 @@ int main(int argc, char **argv)
 	const char *codec_arg = NULL;
 	int jpeg_kb = 0;
 	const char *hold_idr = NULL;
+	const char *hold_audio = NULL;
 	bool idr_asked = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--no-audio") == 0)
@@ -171,6 +176,8 @@ int main(int argc, char **argv)
 			jpeg_kb = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hold-idr") == 0 && i + 1 < argc)
 			hold_idr = argv[++i];
+		else if (strcmp(argv[i], "--hold-audio") == 0 && i + 1 < argc)
+			hold_audio = argv[++i];
 		else if (strcmp(argv[i], "--skip-video") == 0)
 			skip_video = true;
 		else
@@ -206,7 +213,9 @@ int main(int argc, char **argv)
 
 	/* Create audio ring (skip if RAD handles audio) */
 	rss_ring_t *audio = NULL;
-	if (!no_audio) {
+	bool audio_ready = !hold_audio;
+	uint32_t audio_info_at = 0;
+	if (!no_audio && !hold_audio) {
 		audio = rss_ring_create("audio", 64, 256 * 1024);
 		if (audio)
 			rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate, 1, 0,
@@ -307,11 +316,30 @@ int main(int argc, char **argv)
 						     RSS_SRC_SEQ_NONE);
 		}
 
+		/* The ring exists while the file does. As with rad, it is there
+		 * before its stream parameters are, only for longer. */
+		if (hold_audio && !no_audio) {
+			bool want = access(hold_audio, F_OK) == 0;
+			if (want && !audio) {
+				audio = rss_ring_create("audio", 64, 256 * 1024);
+				audio_info_at = frame_num + AUDIO_INFO_DELAY;
+			} else if (!want && audio) {
+				rss_ring_destroy(audio);
+				audio = NULL;
+				audio_ready = false;
+			}
+			if (audio && !audio_ready && frame_num >= audio_info_at) {
+				rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate,
+							 1, 0, 0);
+				audio_ready = true;
+			}
+		}
+
 		/* 2 audio frames per video frame (20ms audio x 2 = 40ms = 1 video frame) */
 		for (int a = 0; a < 2; a++) {
 			int alen = make_audio_frame(audio_frame, sizeof(audio_frame), audio_codec,
 						    frame_num * 2 + a);
-			if (alen > 0 && audio) {
+			if (alen > 0 && audio && audio_ready) {
 				rss_iov_t aiov = {.data = audio_frame, .length = (uint32_t)alen};
 				rss_ring_publish_iov(audio, &aiov, 1, ats, audio_codec, 0,
 						     RSS_SRC_SEQ_NONE);
