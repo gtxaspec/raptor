@@ -16,7 +16,7 @@ static uint32_t calc_osd_pool_kb(rod_state_t *st)
 		if (!e->active)
 			continue;
 		for (int s = 0; s < st->stream_count; s++) {
-			if (e->streams[s].shm)
+			if (e->streams[s].shm || e->streams[s].retries)
 				total += e->streams[s].width * e->streams[s].height * 4;
 			else if (e->on_show && !(e->sub_streams_only && s == 0))
 				total += st->stream_w[s] * st->stream_h[s] * 4; /* once shown */
@@ -119,6 +119,7 @@ static int handle_font_size_change(rod_state_t *st, const char *cmd_json, char *
 					fs = 12;
 			}
 
+			e->streams[s].retries = 0; /* another size, asked anew */
 			release_font(st, s, e->streams[s].font_idx);
 			int fi = rod_alloc_font(st, s, fs);
 			if (fi < 0) {
@@ -346,6 +347,7 @@ static int handle_set_element(rod_state_t *st, const char *cmd_json, char *resp,
 				if (fs < 12)
 					fs = 12;
 			}
+			e->streams[s].retries = 0; /* another size, asked anew */
 			release_font(st, s, e->streams[s].font_idx);
 			int fi = rod_alloc_font(st, s, fs);
 			if (fi < 0) {
@@ -440,25 +442,33 @@ static int handle_receipt_clear(rod_state_t *st, const char *cmd_json, char *res
 	return rss_ctrl_resp_ok(resp, resp_size);
 }
 
-/* An overlay hidden by the config gets its buffers here; false when one cannot
- * be had, and then it keeps none of the new ones. Hiding an overlay blanks it:
- * rvd takes a new buffer up to two of its rescans later, shown, and knows
- * nothing of a hide in between. */
+/* An overlay gets its buffers here when it was hidden by the config or had no
+ * room. False when one cannot be had. An overlay that was hidden then keeps
+ * none of the new ones. Hiding an overlay blanks it: rvd takes a new buffer up
+ * to two of its rescans later, shown, and knows nothing of a hide in between. */
 static bool show_hide_overlay(rod_state_t *st, rod_element_t *e, bool show)
 {
 	bool made[ROD_MAX_STREAMS] = {false};
+	bool all = true;
 
 	for (int s = 0; s < st->stream_count; s++) {
 		rod_elem_stream_t *es = &e->streams[s];
 		uint8_t *buf;
 
 		if (show) {
-			if (es->shm || !e->on_show || (e->sub_streams_only && s == 0))
+			if (es->shm || !(e->on_show || es->retries) ||
+			    (e->sub_streams_only && s == 0))
 				continue;
+			es->retries = 0; /* asked anew */
 			create_elem_shm(st, e, s);
 			made[s] = es->shm != NULL;
 			if (made[s])
 				continue;
+			if (e->visible) { /* wanted all along: tried again */
+				all = false;
+				continue;
+			}
+			es->retries = 0; /* it stays hidden: the caller may ask again */
 			while (--s >= 0) {
 				if (made[s]) {
 					rss_osd_destroy(e->streams[s].shm);
@@ -466,12 +476,15 @@ static bool show_hide_overlay(rod_state_t *st, rod_element_t *e, bool show)
 				}
 			}
 			return false;
-		} else if (es->shm && (buf = rss_osd_get_draw_buffer(es->shm))) {
+		} else if (es->retries) {
+			es->retries = 0;
+			e->on_show = true;
+		} else if ((buf = rss_osd_get_draw_buffer(es->shm))) {
 			memset(buf, 0, (size_t)es->width * es->height * 4);
 			rss_osd_publish(es->shm);
 		}
 	}
-	return true;
+	return all;
 }
 
 static int handle_show_hide(rod_state_t *st, const char *cmd_json, char *resp, int resp_size,

@@ -528,6 +528,274 @@ if grep -q "AddressSanitizer\|runtime error" "$LOG_DIR/rod-overlay.log"; then
 else
     pass "overlay: rod stops cleanly"
 fi
+
+# ── No room for a buffer ──
+# A rod that was killed leaves its buffers, and rvd holds one that is replaced
+# for some seconds more. rod must not take that memory for free, and must make
+# the buffer once it is. The free room is the shim's: /dev/shm is the host's.
+echo "=== OSD buffers without room ==="
+ROOM_SHIM="$OUT/shm_room_shim.so"
+ROOM_LOG="$LOG_DIR/rod-room.log"
+room_shm=/dev/shm/rss_osd_osd_0_room
+if ! cc -shared -fPIC -O2 -o "$ROOM_SHIM" "$RAPTOR_DIR/tests/shm_room_shim.c" -ldl; then
+    fail "osd room: the shim builds" "cc failed"
+else
+room_rt=$(ldd "$OUT/rod" 2>/dev/null | awk '/libasan|libtsan/{print $3; exit}')
+# without a detector: what matters is an overlay's memory, not its boxes
+for size in 24 48; do
+    { sed -e "/^\[osd\]/a font_size = $size" \
+          -e '/^\[motion\]/,/^$/ s/^enabled = true/enabled = false/' "$LOG_DIR/overlay.conf"
+      printf '\n[osd.room]\ntemplate = room\nupdate = change\n'
+      printf '\n[osd.slip]\ntype = receipt\nmax_lines = 4\nmax_line_length = 20\nposition = bottom_right\n'
+    } > "$LOG_DIR/room-$size.conf"
+done
+# the overlay not hidden
+sed 's/^visible = false/visible = true/' "$LOG_DIR/room-24.conf" > "$LOG_DIR/room-shown.conf"
+# the rings of the sections above are filled, so that they have nothing still to take
+python3 -I - <<'ROOM_EOF'
+import glob, os
+for f in glob.glob("/dev/shm/rss_*"):
+    try:
+        fd = os.open(f, os.O_RDWR)
+        os.posix_fallocate(fd, 0, os.fstat(fd).st_size)
+        os.close(fd)
+    except OSError as e:
+        print(f, e)
+ROOM_EOF
+# room_free <KB> [seconds]: what /dev/shm has left, and how far ahead rod's clock is
+room_free() { echo "$1 ${2:-0}" > "$LOG_DIR/room-free.new"; mv "$LOG_DIR/room-free.new" "$LOG_DIR/room-free"; }
+# room_tries <KB> <from> <to>: a second passes for rod at each step, and it tries once
+room_tries() { for ahead in $(seq "$2" "$3"); do room_free "$1" "$ahead"; sleep 0.2; done; }
+# room_rod <config>: rod with room-<config>.conf, up when its socket answers
+room_rod() {
+    rm -f /run/rss/rod.sock
+    : > "$ROOM_LOG"
+    LD_PRELOAD="$room_rt $ROOM_SHIM" SHM_ROOM_FILE="$LOG_DIR/room-free" \
+        "$OUT/rod" -c "$LOG_DIR/room-$1.conf" -f -d >> "$ROOM_LOG" 2>&1 &
+    rod_pid=$!
+    for _ in $(seq 1 50); do
+        "$OUT/raptorctl" rod status > /dev/null 2>&1 && return 0
+        sleep 0.1
+    done
+    return 1
+}
+room_kill() {
+    kill -9 "$rod_pid" 2>/dev/null || true
+    wait "$rod_pid" 2>/dev/null || true
+    cat "$ROOM_LOG" >> "$LOG_DIR/rod-room-all.log"
+}
+# room_drawn [buffer]: up to 5 s for a buffer with something in it
+room_drawn() {
+    for _ in $(seq 1 25); do
+        python3 -I - "${1:-$room_shm}" 2>/dev/null <<'ROOM_EOF' && return 0
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+size, active = struct.unpack_from("II", d, 12)
+at = 4096 + (active & 1) * size
+sys.exit(not any(d[at:at + size]))
+ROOM_EOF
+        sleep 0.2
+    done
+    return 1
+}
+: > "$LOG_DIR/rod-room-all.log"
+room_free 100000
+room_rod 24 || true
+room_drawn || true
+room_old=$(stat -c %s "$room_shm" 2>/dev/null || echo 0)
+room_ino=$(stat -c %i "$room_shm" 2>/dev/null || echo 0)
+room_kill
+# the same sizes: every buffer is reused, and needs no free room
+room_free 0
+room_rod 24 || true
+if room_drawn && [ "$(stat -c %i "$room_shm")" = "$room_ino" ] && ! grep -q "no room" "$ROOM_LOG"; then
+    pass "osd room: a buffer of the same size is reused with none free"
+else
+    fail "osd room: a buffer of the same size is reused with none free" "$(grep "no room" "$ROOM_LOG" | head -2)"
+fi
+room_kill
+# another size: the new one needs more than is free, less than that and the old one
+room_free 100000
+room_rod 48 || true
+room_drawn || true
+room_new=$(stat -c %s "$room_shm" 2>/dev/null || echo 0)
+kill "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+room_rod 24 || true
+room_drawn || true
+room_kill
+room_free $((room_new / 1024 - 8))
+room_rod 48 || true
+"$OUT/raptorctl" rod receipt slip "a late line" > /dev/null 2>&1 || true
+sleep 2.5
+if [ "$room_old" -gt 8192 ] && [ "$room_new" -gt "$room_old" ] && [ ! -e "$room_shm" ] &&
+    "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "osd room: the memory of a buffer to be replaced is not taken for free"
+else
+    fail "osd room: the memory of a buffer to be replaced is not taken for free" "sizes $room_old $room_new, $(ls -l "$room_shm" 2>&1)"
+fi
+if [ "$(grep -c "no room in /dev/shm for osd_0_room" "$ROOM_LOG")" = 1 ]; then
+    pass "osd room: it is reported once"
+else
+    fail "osd room: it is reported once" "$(grep -c "no room" "$ROOM_LOG") lines"
+fi
+room_free 0
+if "$OUT/raptorctl" rod show-element detect 2>&1 | grep -q "no memory for the overlay"; then
+    pass "osd room: show-element says that there is none"
+else
+    fail "osd room: show-element says that there is none" "no error"
+fi
+"$OUT/raptorctl" rod set-font-size 48 > /dev/null 2>&1 || true
+room_free 100000
+if room_drawn && [ "$(stat -c %s "$room_shm")" = "$room_new" ]; then
+    pass "osd room: the buffer is made and drawn once there is room"
+else
+    fail "osd room: the buffer is made and drawn once there is room" "$(tail -3 "$ROOM_LOG")"
+fi
+if room_drawn /dev/shm/rss_osd_osd_0_slip; then
+    pass "osd room: a late receipt has the lines it was given"
+else
+    fail "osd room: a late receipt has the lines it was given" "$(ls -l /dev/shm/rss_osd_osd_0_slip 2>&1)"
+fi
+if [ ! -e "$overlay_shm" ] && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "osd room: an overlay that could not be shown stays hidden"
+else
+    fail "osd room: an overlay that could not be shown stays hidden" "$(ls -l "$overlay_shm" 2>&1)"
+fi
+"$OUT/raptorctl" rod set-font-size 48 > /dev/null 2>&1 || true
+room_pool=$(sed -n 's/.*osd-restart: pool_kb=//p' "$ROOM_LOG" | sort -u | wc -l)
+if [ "$(grep -c "osd-restart: pool_kb=" "$ROOM_LOG")" = 2 ] && [ "$room_pool" = 1 ]; then
+    pass "osd room: the OSD pool counts a buffer that is still to come"
+else
+    fail "osd room: the OSD pool counts a buffer that is still to come" "$(grep "pool_kb=" "$ROOM_LOG" | tr '\n' ' ')"
+fi
+# a buffer that is not written yet: tmpfs calls its memory free, rvd needs it
+room_ring=/dev/shm/rss_enc_room_test
+truncate -s 8M "$room_ring"
+room_free $((room_new / 1024 + 1024))
+"$OUT/raptorctl" rod set-font-size 48 > /dev/null 2>&1 || true
+sleep 1.5
+room_owed=$(ls "$room_shm" 2>/dev/null || true)
+rm -f "$room_ring"
+if [ -z "$room_owed" ] && room_drawn; then
+    pass "osd room: what a ring has still to take is left for it"
+else
+    fail "osd room: what a ring has still to take is left for it" "$room_owed $(tail -3 "$ROOM_LOG")"
+fi
+# they take whole pages: one page less than that is not enough, and that is
+room_pages=$(((room_new + 4095) / 4096 + 2 * 1025))
+truncate -s $((4 * 1024 * 1024 + 1024)) "$room_ring" "$room_ring.2"
+room_free $((room_pages * 4 - 4))
+"$OUT/raptorctl" rod set-font-size 48 > /dev/null 2>&1 || true
+sleep 1.5
+room_owed=$(ls "$room_shm" 2>/dev/null || true)
+room_free $((room_pages * 4))
+if [ -z "$room_owed" ] && room_drawn; then
+    pass "osd room: what is left for a ring is right to the page"
+else
+    fail "osd room: what is left for a ring is right to the page" "$room_owed $(tail -3 "$ROOM_LOG")"
+fi
+rm -f "$room_ring" "$room_ring.2"
+# a buffer is tried again ten times after the last command that asked for it
+room_free 0
+"$OUT/raptorctl" rod set-font-size 24 > /dev/null 2>&1 || true
+room_tries 0 1 7
+"$OUT/raptorctl" rod set-font-size 48 > /dev/null 2>&1 || true
+room_tries 0 8 14
+"$OUT/raptorctl" rod set-element room font_size=40 > /dev/null 2>&1 || true
+room_tries 0 15 21
+if ! grep -q "still no room for osd_0_room" "$ROOM_LOG" && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "osd room: another size has the whole time again"
+else
+    fail "osd room: another size has the whole time again" "$(grep "still no room" "$ROOM_LOG" | head -2)"
+fi
+# rod waits for an rvd that does not answer: the time is gone, the tries are not
+room_free 0 61
+sleep 0.5
+if ! grep -q "still no room for osd_0_room" "$ROOM_LOG" && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "osd room: a rod that was held up has its tries left"
+else
+    fail "osd room: a rod that was held up has its tries left" "$(grep "still no room" "$ROOM_LOG" | head -2)"
+fi
+room_tries 0 62 74
+room_free 100000 74
+sleep 1.5
+if grep -q "still no room for osd_0_room: left out" "$ROOM_LOG" && [ ! -e "$room_shm" ]; then
+    pass "osd room: after a time it is left out"
+else
+    fail "osd room: after a time it is left out" "$(ls -l "$room_shm" 2>&1)"
+fi
+"$OUT/raptorctl" rod set-element room font_size=48 > /dev/null 2>&1 || true
+"$OUT/raptorctl" rod set-element slip font_size=30 > /dev/null 2>&1 || true
+if room_drawn && room_drawn /dev/shm/rss_osd_osd_0_slip; then
+    pass "osd room: another size asks for it again, a receipt with its lines"
+else
+    fail "osd room: another size asks for it again, a receipt with its lines" "$(ls -l /dev/shm/rss_osd_osd_0_* 2>&1) $(tail -3 "$ROOM_LOG")"
+fi
+# an overlay added at runtime has no buffer, and a show or a hide does not make one
+room_pool=$(sed -n 's/.*osd-restart: pool_kb=//p' "$ROOM_LOG" | tail -1)
+"$OUT/raptorctl" rod add-element box type=overlay > /dev/null 2>&1 || true
+"$OUT/raptorctl" rod show-element box > /dev/null 2>&1 || true
+room_box=$(ls /dev/shm/rss_osd_osd_*_box 2>/dev/null || true)
+"$OUT/raptorctl" rod hide-element box > /dev/null 2>&1 || true
+"$OUT/raptorctl" rod set-element room font_size=47 > /dev/null 2>&1 || true
+"$OUT/raptorctl" rod set-element room font_size=48 > /dev/null 2>&1 || true
+if "$OUT/raptorctl" rod elements 2>/dev/null | grep -q '"box"' && [ -z "$room_box" ] && [ -n "$room_pool" ] &&
+    [ "$(sed -n 's/.*osd-restart: pool_kb=//p' "$ROOM_LOG" | tail -1)" = "$room_pool" ]; then
+    pass "osd room: an overlay added at runtime takes none"
+else
+    fail "osd room: an overlay added at runtime takes none" "$room_box $(grep "pool_kb=" "$ROOM_LOG" | tail -3 | tr '\n' ' ')"
+fi
+kill "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+cat "$ROOM_LOG" >> "$LOG_DIR/rod-room-all.log"
+room_wait() { for _ in $(seq 1 25); do [ -e "$1" ] && return 0; sleep 0.2; done; return 1; }
+# an overlay that waits for room, hidden meanwhile
+rm -f "$overlay_shm"
+room_free 0
+room_rod shown || true
+"$OUT/raptorctl" rod hide-element detect > /dev/null 2>&1 || true
+room_free 100000
+sleep 2.5
+room_hid=$(ls "$overlay_shm" 2>/dev/null || true)
+"$OUT/raptorctl" rod show-element detect > /dev/null 2>&1 || true
+if grep -q "no room in /dev/shm for osd_1_detect" "$ROOM_LOG" && [ -z "$room_hid" ] && [ -e "$overlay_shm" ]; then
+    pass "osd room: an overlay hidden while it waits has no buffer until it is shown"
+else
+    fail "osd room: an overlay hidden while it waits has no buffer until it is shown" "$room_hid $(tail -3 "$ROOM_LOG")"
+fi
+room_kill
+# one that was left out, asked for again with room only a little later
+rm -f "$overlay_shm"
+room_free 1000 # for the texts, not for the overlay
+room_rod shown || true
+"$OUT/raptorctl" rod set-element room font_size=30 > /dev/null 2>&1 || true
+room_tries 1000 1 13
+"$OUT/raptorctl" rod set-element room font_size=31 > /dev/null 2>&1 || true
+"$OUT/raptorctl" rod set-element room font_size=30 > /dev/null 2>&1 || true
+room_pool=$(sed -n 's/.*osd-restart: pool_kb=//p' "$ROOM_LOG" | sed -n '1p;$p' | sort -u | wc -l)
+if [ "$(grep -c "osd-restart: pool_kb=" "$ROOM_LOG")" = 3 ] && [ "$room_pool" = 1 ]; then
+    pass "osd room: the OSD pool counts an overlay that was left out"
+else
+    fail "osd room: the OSD pool counts an overlay that was left out" "$(grep "pool_kb=" "$ROOM_LOG" | tr '\n' ' ')"
+fi
+room_said=$("$OUT/raptorctl" rod show-element detect 2>&1 || true)
+room_free 100000 13
+if grep -q "still no room for osd_1_detect: left out" "$ROOM_LOG" &&
+    echo "$room_said" | grep -q "no memory for the overlay" && room_wait "$overlay_shm"; then
+    pass "osd room: show-element asks again for an overlay that was left out"
+else
+    fail "osd room: show-element asks again for an overlay that was left out" "$room_said $(tail -3 "$ROOM_LOG")"
+fi
+kill "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+cat "$ROOM_LOG" >> "$LOG_DIR/rod-room-all.log"
+if grep -q "Sanitizer\|runtime error" "$LOG_DIR/rod-room-all.log"; then
+    fail "osd room: rod stops cleanly" "see $LOG_DIR/rod-room-all.log"
+else
+    pass "osd room: rod stops cleanly"
+fi
+fi
 fi
 
 # ── Snapshots on a second sensor ──
