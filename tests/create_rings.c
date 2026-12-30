@@ -16,6 +16,8 @@
  *   create_rings pcma         # G.711 A-law audio
  *   create_rings aac          # fake AAC frames
  *   create_rings opus         # fake Opus packets
+ *
+ * SIGUSR1 replaces the audio ring with a new one, as RAD does when it restarts.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +29,18 @@
 #include <rss_common.h>
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_new_audio;
 
 static void sighandler(int sig)
 {
 	(void)sig;
 	g_running = 0;
+}
+
+static void new_audio_handler(int sig)
+{
+	(void)sig;
+	g_new_audio = 1;
 }
 
 /* Audio codec IDs (match RAD/RSD) */
@@ -153,6 +162,7 @@ static int make_audio_frame(uint8_t *buf, int buf_size, int codec, uint32_t fram
 
 int main(int argc, char **argv)
 {
+	signal(SIGUSR1, new_audio_handler);
 	signal(SIGINT, sighandler);
 	signal(SIGTERM, sighandler);
 
@@ -195,8 +205,8 @@ int main(int argc, char **argv)
 			rss_ring_set_stream_info(sub_ring, 1, 0, 640, 360, 25, 1, 66, 30);
 	}
 
-	/* Create JPEG rings */
-	rss_ring_t *jpeg0 = rss_ring_create("jpeg0", 4, 512 * 1024);
+	/* Create JPEG rings, jpeg0 with room for four of the frames asked for */
+	rss_ring_t *jpeg0 = rss_ring_create("jpeg0", 4, (512 + 4 * jpeg_kb) * 1024);
 	if (jpeg0)
 		rss_ring_set_stream_info(jpeg0, 32, 2, 1920, 1080, 1, 1, 0, 0);
 
@@ -305,6 +315,15 @@ int main(int argc, char **argv)
 			if (jpeg1)
 				rss_ring_publish_iov(jpeg1, &jiov, 1, vts, 0x30, 1,
 						     RSS_SRC_SEQ_NONE);
+		}
+
+		if (g_new_audio && audio) {
+			g_new_audio = 0;
+			rss_ring_destroy(audio);
+			audio = rss_ring_create("audio", 64, 256 * 1024);
+			if (audio)
+				rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate,
+							 1, 0, 0);
 		}
 
 		/* 2 audio frames per video frame (20ms audio x 2 = 40ms = 1 video frame) */
