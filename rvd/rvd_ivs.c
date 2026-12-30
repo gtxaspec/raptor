@@ -124,11 +124,23 @@ int rvd_ivs_start(rvd_state_t *st)
 			    sizeof(jp.model_path));
 		jp.width = w;
 		jp.height = h;
-		jp.num_classes = rss_config_get_int(cfg, "motion", "num_classes", 4);
-		jp.conf_threshold =
-			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
-		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
+		/* model keys from raptor.conf and the model's own conf (raptor-common) */
+		rss_model_keys_t mk;
+		if (rss_model_keys_load(&mk, cfg, jp.model_path) != 0)
+			return RSS_ERR;
+		_Static_assert(RSS_MODEL_MAX_CLASSES == RSS_IVS_MAX_CLASSES, "class count");
+		_Static_assert(sizeof(mk.anchors) == sizeof(jp.anchors), "anchor layout");
+		jp.num_classes = mk.num_classes;
+		jp.conf_threshold = mk.conf_threshold;
+		jp.nms_threshold = mk.nms_threshold;
+		memcpy(jp.class_threshold, mk.class_threshold, sizeof(jp.class_threshold));
+		memcpy(jp.anchors, mk.anchors, sizeof(jp.anchors));
+		jp.preprocess = mk.preprocess == RSS_MODEL_LETTERBOX ? RSS_IVS_PREPROCESS_LETTERBOX
+								     : RSS_IVS_PREPROCESS_STRETCH;
+		st->jzdl_keys = mk; /* class names for ivs-detections */
 		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
+		if (st->jzdl_interval_ms < 0)
+			st->jzdl_interval_ms = 0;
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
