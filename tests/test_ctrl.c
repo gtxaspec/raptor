@@ -337,7 +337,7 @@ rvd_osd_region_t *rvd_osd_find_region(rvd_state_t *st, int s, const char *n)
 {
 	(void)st;
 	(void)s;
-	if (n && strcmp(n, "logo") == 0)
+	if (n && (strcmp(n, "logo") == 0 || strcmp(n, "detect") == 0))
 		return &test_region;
 	return NULL;
 }
@@ -1192,6 +1192,29 @@ TEST osd_show_clears_the_wanted_hidden_mark(void)
 	PASS();
 }
 
+/* Privacy hides the detection boxes, which are drawn over its cover. Asked for under
+ * it, they come when it ends (test_osd_detect.c); every other region shows at once. */
+TEST osd_show_under_privacy_leaves_the_boxes_hidden(void)
+{
+	setup();
+	st.privacy[1] = true;
+	test_region = (rvd_osd_region_t){.active = true, .hal_handle = 1, .want_hidden = true};
+	call("{\"cmd\":\"osd-show\",\"stream\":1,\"region\":\"detect\",\"show\":1}");
+	ASSERT(strstr(resp, "\"ok\"") != NULL);
+	ASSERT_EQm("the boxes are over the cover", false, test_region.shown);
+	ASSERT_EQm("they would not come back", false, test_region.want_hidden);
+	call("{\"cmd\":\"osd-show\",\"stream\":1,\"region\":\"detect\",\"show\":0}");
+	ASSERT_EQm("hide was forgotten", true, test_region.want_hidden);
+
+	call("{\"cmd\":\"osd-show\",\"stream\":1,\"region\":\"logo\",\"show\":1}");
+	ASSERT_EQ(true, test_region.shown);
+	test_region.shown = false;
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"detect\",\"show\":1}");
+	ASSERT_EQm("stream 0 is not under privacy", true, test_region.shown);
+	teardown();
+	PASS();
+}
+
 TEST osd_show_on_an_unknown_region_says_so(void)
 {
 	setup();
@@ -1729,6 +1752,7 @@ SUITE(ctrl_suite)
 	/* osd-show intent */
 	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);
 	RUN_TEST(osd_show_clears_the_wanted_hidden_mark);
+	RUN_TEST(osd_show_under_privacy_leaves_the_boxes_hidden);
 	RUN_TEST(osd_show_on_an_unknown_region_says_so);
 
 	/* ISP roundtrip */

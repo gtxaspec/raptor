@@ -526,6 +526,8 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		return;
 
 	reg->no_update_ticks = 0;
+	if (rvd_osd_privacy_hides(st, s, reg->name))
+		return;
 	read_shm_and_push(st, s, reg);
 	rss_osd_clear_dirty(reg->shm);
 
@@ -713,6 +715,10 @@ push_updates:
 			if (!reg->active || !reg->shm)
 				continue;
 
+			/* Its newest boxes are drawn when privacy ends */
+			if (rvd_osd_privacy_hides(st, s, reg->name))
+				continue;
+
 			/* Virtual region (merged into another) */
 			if (reg->hal_handle < 0) {
 				if (rss_osd_check_dirty(reg->shm))
@@ -804,6 +810,16 @@ push_updates:
 
 /* ── Privacy ── */
 
+static void show_region(rvd_state_t *st, int s, const rvd_osd_region_t *reg, bool show)
+{
+	if (STREAM_ISP_OSD(st, s))
+		RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, st->streams[s].sensor_idx,
+			     reg->hal_handle, show ? 1 : 0);
+	else
+		RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle,
+			     st->streams[s].chn, show ? 1 : 0, reg->layer + 1);
+}
+
 static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 {
 	if (st->streams[s].is_jpeg)
@@ -832,19 +848,23 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 
 	/* Show/hide privacy text region */
 	rvd_osd_region_t *preg = rvd_osd_find_region(st, s, "privacy");
-	if (preg && preg->active && preg->hal_handle >= 0) {
-		if (STREAM_ISP_OSD(st, s)) {
-			int sensor = st->streams[s].sensor_idx;
-			RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, sensor,
-				     preg->hal_handle, enable ? 1 : 0);
-		} else {
-			int grp = st->streams[s].chn;
-			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, preg->hal_handle, grp,
-				     enable ? 1 : 0, preg->layer + 1);
-		}
-	}
+	if (preg && preg->active && preg->hal_handle >= 0)
+		show_region(st, s, preg, enable);
 
 	__atomic_store_n(&st->privacy[s], enable, __ATOMIC_RELAXED);
+
+	/* The detection boxes go with the picture, and come back with it */
+	rvd_osd_region_t *dreg = rvd_osd_find_region(st, s, "detect");
+	if (dreg && dreg->hal_handle >= 0) {
+		if (enable && dreg->shown) {
+			show_region(st, s, dreg, false);
+			dreg->shown = false;
+		} else if (!enable && !dreg->shown && !dreg->want_hidden && dreg->shm) {
+			read_shm_and_push(st, s, dreg);
+			show_region(st, s, dreg, true);
+			dreg->shown = true;
+		}
+	}
 }
 
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
@@ -880,7 +900,8 @@ void *rvd_osd_thread(void *arg)
 			rvd_osd_region_t *reg = &st->osd_regions[s][r];
 			if (!reg->active || reg->hal_handle < 0)
 				continue;
-			if (strcmp(reg->name, "privacy") == 0)
+			if (strcmp(reg->name, "privacy") == 0 ||
+			    rvd_osd_privacy_hides(st, s, reg->name))
 				continue;
 			if (STREAM_ISP_OSD(st, s)) {
 				int sensor = st->streams[s].sensor_idx;

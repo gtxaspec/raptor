@@ -284,6 +284,13 @@ void rvd_osd_check(rvd_state_t *st);
 void *rvd_osd_thread(void *arg);
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
 
+/* ROD's detection boxes, on a stream under privacy: every overlay is drawn over
+ * the cover, and these show where people move. Call with osd_lock held. */
+static inline bool rvd_osd_privacy_hides(const rvd_state_t *st, int s, const char *name)
+{
+	return st->privacy[s] && strcmp(name, "detect") == 0;
+}
+
 /* rvd_ctrl.c */
 int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
 
