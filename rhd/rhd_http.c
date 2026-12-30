@@ -324,7 +324,8 @@ int nb_write_all(rhd_client_t *c, const void *buf, size_t len)
 	return 0;
 }
 
-int http_send_mjpeg_frame(rhd_client_t *c, const uint8_t *data, uint32_t len)
+/* One picture as a part of the multipart stream */
+rhd_frame_t *http_mjpeg_part(const uint8_t *data, uint32_t len)
 {
 	char part_hdr[128];
 	int hlen = snprintf(part_hdr, sizeof(part_hdr),
@@ -334,19 +335,17 @@ int http_send_mjpeg_frame(rhd_client_t *c, const uint8_t *data, uint32_t len)
 			    "\r\n",
 			    len);
 
-	/* Combine header + JPEG + CRLF into a single write to avoid
-	 * TLS record fragmentation that causes render flicker in browsers. */
 	if (hlen < 0)
-		return -1;
-	size_t total = (size_t)hlen + len + 2;
-	uint8_t *frame = malloc(total);
-	if (!frame)
-		return -1;
-	memcpy(frame, part_hdr, (size_t)hlen);
-	memcpy(frame + hlen, data, len);
-	frame[hlen + len] = '\r';
-	frame[hlen + len + 1] = '\n';
-	int ret = nb_write_all(c, frame, total);
-	free(frame);
-	return ret;
+		return NULL;
+
+	/* Header + JPEG + CRLF in one buffer, for a single write: that avoids
+	 * TLS record fragmentation that causes render flicker in browsers. */
+	rhd_frame_t *part = rhd_frame_new((uint32_t)hlen + len + 2);
+	if (!part)
+		return NULL;
+	memcpy(part->data, part_hdr, (size_t)hlen);
+	memcpy(part->data + hlen, data, len);
+	part->data[hlen + len] = '\r';
+	part->data[hlen + len + 1] = '\n';
+	return part;
 }

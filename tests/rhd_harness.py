@@ -6,13 +6,15 @@ Legs, in the order they run:
   https: a handshake that never finishes, a TLS client that stops reading
          a stream, one that stops reading a snapshot, and one that sends
          data while frames are being written to it
-  http:  connections that never send a request while real clients arrive
+  http:  what an MJPEG viewer and an audio listener receive, byte for byte,
+         and connections that never send a request while real clients arrive
 """
 import json
 import os
 import re
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -56,13 +58,13 @@ def make_cert():
 
 
 class Rhd:
-    def __init__(self, name, http_extra="", jpeg_kb=0):
+    def __init__(self, name, http_extra="", jpeg_kb=0, codec="l16"):
         self.log = os.path.join(WORK, name + ".rhd.log")
         conf = os.path.join(WORK, name + ".conf")
         with open(conf, "w") as f:
             f.write("[log]\nlevel = debug\n\n[http]\nport = %d\nexif_timestamp = false\n"
                     "sign_snapshots = false\n%s\n" % (PORT, http_extra))
-        rings = [os.path.join(OUT, "create_rings"), "--skip-video"]
+        rings = [os.path.join(OUT, "create_rings"), "--skip-video", codec]
         if jpeg_kb:
             rings += ["--jpeg-kb", str(jpeg_kb)]
         self.rings = subprocess.Popen(rings, stdout=subprocess.DEVNULL,
@@ -174,6 +176,51 @@ def count_frames(stamps, stop, s):
 
 def frames_between(stamps, t0, t1):
     return sum(n for t, n in list(stamps) if t0 <= t <= t1)
+
+
+def mjpeg_parts(s, n, jpeg):
+    """Read n parts of a multipart stream; returns what is wrong with them, or None."""
+    f = s.makefile("rb")
+    status = f.readline()
+    if not status.startswith(b"HTTP/1.1 200"):
+        return "status %r" % status
+    ctype = b""
+    for line in iter(f.readline, b"\r\n"):
+        if not line:
+            return "no end of the header"
+        if line.lower().startswith(b"content-type:"):
+            ctype = line
+    if b"multipart/x-mixed-replace;boundary=raptorframe" not in ctype:
+        return "type %r" % ctype
+    want = b"--raptorframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%s\r\n" \
+        % (len(jpeg), jpeg)
+    for i in range(n):
+        got = f.read(len(want))
+        if got != want:
+            return "part %d is %d bytes, %r..." % (i, len(got), got[:80])
+    return None
+
+
+def wav_sound(s, n, samples):
+    """Read n samples of a WAV stream, all the same one of samples; returns what
+    is wrong with them, or None."""
+    f = s.makefile("rb")
+    status = f.readline()
+    if not status.startswith(b"HTTP/1.1 200"):
+        return "status %r" % status
+    for line in iter(f.readline, b"\r\n"):
+        if not line:
+            return "no end of the header"
+    endless = 0xFFFFFFFF
+    want = struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", endless, b"WAVEfmt ", 16, 1, 1, 16000,
+                       32000, 2, 16, b"data", endless)
+    got = f.read(len(want))
+    if got != want:
+        return "WAV header %r" % got
+    got = f.read(2 * n)
+    if got not in [struct.pack("<h", v) * n for v in samples]:
+        return "%d bytes of sound, %r..." % (len(got), got[:16])
+    return None
 
 
 def wait_for(fn, timeout, step=0.25):
@@ -317,7 +364,45 @@ def failclosed_legs():
 
 def http_legs():
     print("-- http", flush=True)
-    d = Rhd("http")
+    d = Rhd("http", codec="pcma")
+
+    # The feeder's picture never changes, so a snapshot says what each part holds
+    s = raw_conn()
+    s.sendall(b"GET /snap HTTP/1.0\r\n\r\n")
+    jpeg = s.makefile("rb").read().partition(b"\r\n\r\n")[2]
+    s.close()
+    check("a snapshot is one JPEG (%d bytes)" % len(jpeg),
+          jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"))
+    viewers = [raw_conn() for _ in range(2)]
+    for v in viewers:
+        v.sendall(b"GET /mjpeg HTTP/1.0\r\n\r\n")
+    wrong = []
+    for v in viewers:
+        try:
+            wrong.append(mjpeg_parts(v, 5, jpeg))
+        except OSError as e:
+            wrong.append(str(e))
+    check("two MJPEG viewers each get whole parts", wrong == [None, None], str(wrong))
+    for v in viewers:
+        v.close()
+    check("the viewers' slots come back", wait_for(lambda: client_count() == 0, 8))
+
+    # The feeder's A-law is 0x7f throughout: -848 in G.711, and 848 in rhd,
+    # whose decoder has the sign the other way round, as rad's encoder has
+    listeners = [raw_conn() for _ in range(2)]
+    for c in listeners:
+        c.sendall(b"GET /audio HTTP/1.0\r\n\r\n")
+    wrong = []
+    for c in listeners:
+        try:
+            wrong.append(wav_sound(c, 16000, (848, -848)))
+        except OSError as e:
+            wrong.append(str(e))
+    check("two listeners each get a second of the sound", wrong == [None, None], str(wrong))
+    for c in listeners:
+        c.close()
+    check("the listeners' slots come back", wait_for(lambda: client_count() == 0, 8))
+
     idle = [raw_conn() for _ in range(8)]
     time.sleep(1.5)
     check("8 idle connections hold every slot", client_count() == 8)

@@ -202,105 +202,22 @@ static bool handle_snapshot(rhd_client_t *c, int stream, rss_ring_t *ring)
 
 /* ── Per-client send queue ── */
 
-static int rhd_sendq_init(rhd_sendq_t *q)
-{
-	memset(q, 0, sizeof(*q));
-	if (pthread_mutex_init(&q->lock, NULL) != 0)
-		return -1;
-	if (pthread_cond_init(&q->cond, NULL) != 0) {
-		pthread_mutex_destroy(&q->lock);
-		return -1;
-	}
-	return 0;
-}
-
-static void rhd_sendq_destroy(rhd_sendq_t *q)
-{
-	while (q->count > 0) {
-		free(q->entries[q->tail].data);
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-	}
-	pthread_cond_destroy(&q->cond);
-	pthread_mutex_destroy(&q->lock);
-}
-
-static void rhd_sendq_flush_locked(rhd_sendq_t *q)
-{
-	while (q->count > 0) {
-		free(q->entries[q->tail].data);
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-	}
-	q->head = 0;
-	q->tail = 0;
-}
-
-static int rhd_sendq_push(rhd_sendq_t *q, uint8_t type, const uint8_t *data, uint32_t len,
-			  int codec, int sample_rate)
-{
-	pthread_mutex_lock(&q->lock);
-	if (q->shutdown) {
-		pthread_mutex_unlock(&q->lock);
-		return -1;
-	}
-
-	if (q->count >= RHD_SENDQ_SLOTS) {
-		rhd_sendq_flush_locked(q);
-		/* For MJPEG, dropping is fine — each frame is independent */
-	}
-
-	uint8_t *copy = malloc(len);
-	if (!copy) {
-		pthread_mutex_unlock(&q->lock);
-		return -1;
-	}
-	memcpy(copy, data, len);
-
-	rhd_sendq_entry_t *slot = &q->entries[q->head];
-	slot->data = copy;
-	slot->len = len;
-	slot->type = type;
-	slot->codec = codec;
-	slot->sample_rate = sample_rate;
-
-	q->head = (q->head + 1) % RHD_SENDQ_SLOTS;
-	q->count++;
-
-	pthread_cond_signal(&q->cond);
-	pthread_mutex_unlock(&q->lock);
-	return RHD_SENDQ_OK;
-}
-
 /* Per-client send thread — drains sendq through blocking HTTP writes.
  * On send error, sets q->shutdown so the main loop removes the client. */
 static void *rhd_client_send_thread(void *arg)
 {
 	rhd_client_t *c = arg;
 	rhd_sendq_t *q = &c->sendq;
+	rhd_sendq_entry_t entry;
 
-	while (1) {
-		pthread_mutex_lock(&q->lock);
-		while (q->count == 0 && !q->shutdown)
-			pthread_cond_wait(&q->cond, &q->lock);
-
-		if (q->shutdown) {
-			pthread_mutex_unlock(&q->lock);
-			break;
-		}
-
-		rhd_sendq_entry_t entry = q->entries[q->tail];
-		q->entries[q->tail].data = NULL;
-		q->tail = (q->tail + 1) % RHD_SENDQ_SLOTS;
-		q->count--;
-		pthread_mutex_unlock(&q->lock);
-
+	while (rhd_sendq_pop(q, &entry)) {
 		int ret = 0;
 		if (entry.type == RHD_FRAME_MJPEG) {
-			ret = http_send_mjpeg_frame(c, entry.data, entry.len);
+			ret = nb_write_all(c, entry.frame->data, entry.frame->len);
 		} else {
-			ret = rhd_audio_send_frame(c, entry.codec, entry.sample_rate, entry.data,
-						   entry.len, c->audio_page_seq, c->audio_granule);
+			ret = rhd_audio_send_frame(c, entry.codec, entry.sample_rate,
+						   entry.frame->data, entry.frame->len,
+						   c->audio_page_seq, c->audio_granule);
 			if (ret >= 0) {
 				c->audio_page_seq++;
 				if (entry.codec == RHD_CODEC_OPUS)
@@ -308,11 +225,11 @@ static void *rhd_client_send_thread(void *arg)
 				else if (entry.codec == RHD_CODEC_AAC)
 					c->audio_granule += 1024;
 				else
-					c->audio_granule += entry.len / 2;
+					c->audio_granule += entry.frame->len / 2;
 			}
 		}
 
-		free(entry.data);
+		rhd_frame_unref(entry.frame);
 
 		if (ret < 0) {
 			/* Send failed — mark for shutdown, main loop will remove.
@@ -604,6 +521,11 @@ static void handle_request(rhd_server_t *srv, rhd_client_t *c)
 
 static void stream_mjpeg_frame(rhd_server_t *srv, int stream, const uint8_t *data, uint32_t len)
 {
+	/* One for all the viewers of the stream, built once there is one. Without
+	 * memory for it they miss this picture and keep their connection. */
+	rhd_frame_t *part = NULL;
+	bool built = false;
+
 	for (int i = srv->client_count - 1; i >= 0; i--) {
 		rhd_client_t *c = srv->clients[i];
 		if (!c->is_mjpeg || c->mjpeg_stream != stream)
@@ -612,10 +534,15 @@ static void stream_mjpeg_frame(rhd_server_t *srv, int stream, const uint8_t *dat
 			remove_client(srv, i);
 			continue;
 		}
+		if (!built) {
+			part = http_mjpeg_part(data, len);
+			built = true;
+		}
 		/* Push returns -1 if shutdown — send thread flagged an error */
-		if (rhd_sendq_push(&c->sendq, RHD_FRAME_MJPEG, data, len, 0, 0) < 0)
+		if (rhd_sendq_push(&c->sendq, RHD_FRAME_MJPEG, part, 0, 0) < 0)
 			remove_client(srv, i);
 	}
+	rhd_frame_unref(part);
 }
 
 /* ── Server init ── */
@@ -902,7 +829,7 @@ static void server_run(rhd_server_t *srv)
 			}
 
 			/* Drain all available audio frames */
-			for (int af = 0; af < 20 && srv->audio_ring; af++) {
+			for (int af = 0; af < RHD_AUDIO_BURST && srv->audio_ring; af++) {
 				uint32_t alen;
 				rss_ring_slot_t meta;
 				int ret = rss_ring_read(srv->audio_ring, &audio_read_seq, audio_buf,
@@ -914,18 +841,23 @@ static void server_run(rhd_server_t *srv)
 				if (ret != 0 || alen == 0)
 					break;
 
+				rhd_frame_t *af_frame = rhd_frame_new(alen);
+				if (af_frame)
+					memcpy(af_frame->data, audio_buf, alen);
+
 				for (int i = srv->client_count - 1; i >= 0; i--) {
 					rhd_client_t *ac = srv->clients[i];
 					if (!ac->is_audio)
 						continue;
 					if (!ac->send_thread_running ||
-					    rhd_sendq_push(&ac->sendq, RHD_FRAME_AUDIO, audio_buf,
-							   alen, srv->audio_codec,
+					    rhd_sendq_push(&ac->sendq, RHD_FRAME_AUDIO, af_frame,
+							   srv->audio_codec,
 							   srv->audio_codec == RHD_CODEC_AAC
 								   ? srv->audio_adts_rate
 								   : srv->audio_sample_rate) < 0)
 						remove_client(srv, i);
 				}
+				rhd_frame_unref(af_frame);
 			}
 		}
 
