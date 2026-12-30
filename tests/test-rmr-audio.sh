@@ -6,8 +6,10 @@
 # restart of its own. create_rings --hold-audio stands in for it: the ring
 # exists only while a file does, and like rad's it is there before its
 # stream parameters are. Checks: the first segment has sound, one opened
-# without it ends at the next keyframe with no frame lost, and a camera
-# with [audio] off does not wait.
+# without it ends at the next keyframe with no frame lost, a camera with
+# [audio] off does not wait, and a motion clip has the sound of its
+# pre-roll, never from before the ring went away. A clip already open when
+# the ring comes is replaced by one with the track.
 #
 # Runs in a private user, mount and network namespace (own /dev/shm, /run).
 # Requires: asan-out (./build-asan.sh), python3, ffprobe.
@@ -123,6 +125,14 @@ wait_for() { # seconds python-condition
 	return 1
 }
 
+wait_log() { # seconds pattern
+	for _ in $(seq $(($1 * 10))); do
+		grep -q "$2" "$WORK/rmr-$LEG.log" && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 # "v_start v_end a_start a_end" of a file, or "video only"
 probe() {
 	ffprobe -v quiet -show_entries stream=index,codec_type \
@@ -156,6 +166,16 @@ sys.exit(0 if $2 else 1)"
 }
 
 segments() { find "$WORK/$LEG" -path '*/clips' -prune -o -name '*.mp4' -print | sort; }
+newest_clip() { find "$WORK/$LEG/clips" -name '*.mp4' | sort | tail -1; }
+
+make_clip() { # seconds: records one and waits until it is closed
+	ctl start > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
+	sleep "$1"
+	ctl stop > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+	sleep 0.5
+}
 
 leg started-before-rad continuous true
 sleep 1
@@ -167,19 +187,60 @@ holds "$FIRST" "as_ < 0.2 and abs(ve - ae) < 0.5" &&
 	pass "the first segment has its sound" ||
 	fail "first segment: $(probe "$FIRST")"
 
-leg rad-comes-later continuous true
+leg rad-comes-later both true
 wait_for 15 "d['frames'] > 0" && pass "recording starts without the ring" || fail "$LEG: not recording"
 touch "$AUDIO"
 wait_for 10 "len(d['file']) > 0 and d['frames'] > 0 and '$(st_get "d['file']")' != d['file']" &&
 	pass "the silent segment gives way to a new one" || fail "still in the silent segment"
-sleep 3
+sleep 7 # a full pre-roll
 [ "$(st_get "[d['dropped'], d['frames_lost']]")" = "[0, 0]" ] &&
 	pass "no frame lost at the change" || fail "frames lost: $(ctl status)"
+make_clip 2
 leg_end
 [ "$(probe "$(segments | head -1)")" = "video only" ] && pass "the first segment is video only" ||
 	fail "first segment: $(probe "$(segments | head -1)")"
 holds "$(segments | tail -1)" "as_ < 0.2 and abs(ve - ae) < 0.5" &&
 	pass "the next segment has its sound" || fail "next segment: $(probe "$(segments | tail -1)")"
+CLIP=$(newest_clip)
+holds "$CLIP" "ve > 5 and as_ < 0.2 and abs(ve - ae) < 0.5" &&
+	pass "the clip has sound from its first picture" || fail "clip: $(probe "$CLIP")"
+
+leg rad-restarts both true
+touch "$AUDIO"
+wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+sleep 7
+rm "$AUDIO"
+wait_log 6 "audio ring idle" || fail "$LEG: rmr kept the dead ring"
+sleep 1
+touch "$AUDIO"
+wait_log 6 "audio ring attached (late)" || fail "$LEG: rmr did not find the new ring"
+make_clip 3
+leg_end
+CLIP=$(newest_clip)
+holds "$CLIP" "as_ > 2 and abs(ve - ae) < 0.5" &&
+	pass "no sound from before the restart in the pre-roll" || fail "clip: $(probe "$CLIP")"
+
+leg clip-before-rad both true
+wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+sleep 4
+ctl start > /dev/null
+wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
+CLIP=$(st_get "d['tracks'][0]['clip']")
+sleep 2
+touch "$AUDIO"
+wait_for 10 "d['tracks'][0]['clip'] not in ('', '$CLIP')" &&
+	pass "the silent clip gives way to a new one" || fail "still in the silent clip"
+sleep 3
+ctl stop > /dev/null
+wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+sleep 0.5
+leg_end
+[ "$(probe "$CLIP")" = "video only" ] && pass "the first clip is video only" ||
+	fail "first clip: $(probe "$CLIP")"
+CLIP=$(newest_clip)
+holds "$CLIP" "ve > 5 and as_ > 2 and abs(ve - ae) < 0.5" &&
+	pass "the new clip has the pre-roll again, and sound from when it came" ||
+	fail "new clip: $(probe "$CLIP")"
 
 leg audio-off continuous false
 T0=$(date +%s%N)

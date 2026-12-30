@@ -670,23 +670,33 @@ static uint32_t segment_reserve(const rmr_state_t *st, uint32_t io_size)
 	return r < io_size / 2 ? r : io_size / 2;
 }
 
+static int64_t audio_frame_us(const rmr_state_t *st)
+{
+	if (st->audio_samples_per_frame > 0 && st->audio_sample_rate > 0)
+		return (int64_t)st->audio_samples_per_frame * 1000000 / st->audio_sample_rate;
+	return 20000;
+}
+
 /* Audio for the replayed video: the newest frames covering its span */
 static void clip_replay_audio(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	int64_t v_duration_us = t->replay_last_ts - t->replay_first_ts;
-	if (!st->audio_pb || rmr_prebuf_count(st->audio_pb) == 0 || v_duration_us <= 0)
+	if (!st->audio_pb || v_duration_us <= 0)
 		return;
 	/* Timestamp matching is unreliable across rings: count frames */
-	int64_t audio_frame_us = 20000;
-	if (st->audio_samples_per_frame > 0 && st->audio_sample_rate > 0)
-		audio_frame_us =
-			(int64_t)st->audio_samples_per_frame * 1000000 / st->audio_sample_rate;
-	int n = (int)(v_duration_us / audio_frame_us);
+	int64_t frame_us = audio_frame_us(st);
+	int have = (int)rmr_prebuf_count(st->audio_pb);
+	int n = (int)(v_duration_us / frame_us);
 	if (n < 1)
 		n = 1;
-	if ((uint32_t)n > rmr_prebuf_count(st->audio_pb))
-		n = (int)rmr_prebuf_count(st->audio_pb);
+	if (n > have) {
+		/* Less sound than picture (the ring attached a moment ago): the
+		 * clip's audio starts that much after its video */
+		if (t->clip_a_ts_base < 0)
+			t->clip_a_dts = (n - have) * frame_us * st->audio_sample_rate / 1000000;
+		n = have;
+	}
 	replay_ctx_t rc = {.t = t, .max_frames = n};
 	rmr_prebuf_iterate(st->audio_pb, rmr_prebuf_write_idx(st->audio_pb) - (uint32_t)n,
 			   replay_audio_frame, &rc);
@@ -1690,6 +1700,14 @@ static void audio_write_tracks(rmr_state_t *st, const uint8_t *data, uint32_t le
 	}
 }
 
+/* What the audio pre-buffer holds is from before the ring went away: as
+ * pre-roll it would put old sound under new picture. */
+static void audio_prebuf_drop(rmr_state_t *st)
+{
+	if (st->audio_pb)
+		st->audio_pb->count = 0;
+}
+
 /* One audio ring feeds every track's files. Returns frames consumed. */
 static int audio_service(rmr_state_t *st)
 {
@@ -1739,6 +1757,7 @@ static int audio_service(rmr_state_t *st)
 		RSS_DEBUG("audio ring idle, closing");
 		rss_ring_close(st->audio_ring);
 		st->audio_ring = NULL;
+		audio_prebuf_drop(st);
 		st->audio_retry_us = now + AUDIO_RETRY_US;
 	}
 	return n;
@@ -1797,6 +1816,7 @@ static void record_loop(rmr_state_t *st)
 					rss_ring_close(st->audio_ring);
 					st->audio_ring = NULL;
 				}
+				audio_prebuf_drop(st);
 				RSS_WARN("no writable storage: standing by, rings released");
 			}
 			usleep(1000000);
@@ -1944,7 +1964,9 @@ int main(int argc, char **argv)
 	/* rad publishes its ring a moment after it starts, and a file gets its
 	 * tracks when it is opened: wait here, before the video is attached,
 	 * rather than open the first files without sound. */
-	if (st.audio_enabled && rss_config_get_bool(dctx.cfg, "audio", "enabled", true)) {
+	bool audio_expected =
+		st.audio_enabled && rss_config_get_bool(dctx.cfg, "audio", "enabled", true);
+	if (audio_expected) {
 		for (int i = 0; i < AUDIO_START_WAIT_MS / 100 && *st.running; i++) {
 			if (audio_attach(&st))
 				break;
@@ -1982,8 +2004,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Audio pre-buffer for motion clips, shared by every track */
-	if (st.audio_ring && st.prebuffer_sec > 0 &&
+	/* Audio pre-buffer for motion clips, shared by every track. The ring may
+	 * still be missing: it is attached later, and fills this then. */
+	if ((st.audio_ring || audio_expected) && st.prebuffer_sec > 0 &&
 	    (st.mode == RMR_MODE_MOTION || st.mode == RMR_MODE_BOTH)) {
 		/* Audio: 50fps (20ms frames) typical */
 		uint32_t a_frames = 50 * (uint32_t)st.prebuffer_sec + 50;
