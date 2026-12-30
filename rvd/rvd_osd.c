@@ -23,6 +23,9 @@
  *   CreateGroup -> CreateRgn(NULL) -> RegisterRgn -> SetRgnAttr(pData=NULL)
  *   -> SetGrpRgnAttr(show=0) -> OSD_Start -> System_Bind -> FS_Enable
  *   -> [runtime] UpdateRgnAttrData with heap buffer -> ShowRgn from thread
+ *
+ * One exception: the privacy cover of a stream set up again under privacy goes in
+ * with show=1, so that no frame passes uncovered. It has no bitmap to wait for.
  */
 
 #include <stdio.h>
@@ -219,28 +222,27 @@ static bool stream_osd_enabled(rvd_state_t *st, int s)
 	return rss_config_get_bool(st->cfg, st->streams[s].cfg_sect, "osd_enabled", true);
 }
 
+/* The privacy cover of an ISP OSD stream: a full-frame hardware mask. */
+static void set_isp_mask(rvd_state_t *st, int s, bool enable)
+{
+	int sensor = st->streams[s].sensor_idx;
+	int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
+	int stream_w = st->streams[s].enc_cfg.width;
+	int stream_h = st->streams[s].enc_cfg.height;
+	uint32_t pcol = (uint32_t)strtoul(
+		rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0);
+	int ret = RSS_HAL_CALL(st->ops, isp_osd_set_mask, st->hal_ctx, sensor, chx, 0,
+			       enable ? 1 : 0, 0, 0, stream_w, stream_h, pcol);
+	if (ret != RSS_OK)
+		RSS_WARN("stream%d: privacy mask %s failed: %d", s, enable ? "on" : "off", ret);
+}
+
 /*
  * Create initial OSD regions by probing for known element SHMs.
  * Also scans /dev/shm for any ROD-created regions we don't know about.
  */
-void rvd_osd_init_stream(rvd_state_t *st, int s)
+static void init_regions(rvd_state_t *st, int s)
 {
-	if (st->streams[s].is_jpeg)
-		return;
-	if (!stream_osd_enabled(st, s)) {
-		RSS_INFO("osd stream%d: disabled by [%s] osd_enabled", s, st->streams[s].cfg_sect);
-		return;
-	}
-
-	st->osd_region_count[s] = 0;
-	for (int r = 0; r < RVD_OSD_MAX_REGIONS; r++) {
-		st->osd_regions[s][r].shm = NULL;
-		st->osd_regions[s][r].hal_handle = -1;
-		st->osd_regions[s][r].active = false;
-		st->osd_regions[s][r].local_buf = NULL;
-		st->osd_regions[s][r].name[0] = '\0';
-	}
-
 	/* Scan /dev/shm for ROD-created SHM objects for this stream */
 	char prefix[32];
 	snprintf(prefix, sizeof(prefix), "rss_osd_osd_%d_", s);
@@ -328,37 +330,91 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 	closedir(dir);
 
 	RSS_DEBUG("osd stream%d: %d regions created", s, region_count);
+}
 
-	/* Privacy cover region (full-frame, initially hidden) */
-	if (STREAM_ISP_OSD(st, s)) {
-		st->privacy_handles[s] = -1;
-	} else {
-		int stream_w = st->streams[s].enc_cfg.width;
-		int stream_h = st->streams[s].enc_cfg.height;
-		uint32_t pcol = (uint32_t)strtoul(
-			rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0);
-		rss_osd_region_t cover = {
-			.type = RSS_OSD_COVER,
-			.x = 0,
-			.y = 0,
-			.width = stream_w,
-			.height = stream_h,
-			.cover_color = pcol,
-			.bitmap_fmt = RSS_PIXFMT_BGRA,
-			.layer = 0,
-		};
-		int ph = -1;
-		int pret = RSS_HAL_CALL(st->ops, osd_create_region, st->hal_ctx, &ph, &cover);
-		if (pret == RSS_OK) {
-			int grp = st->streams[s].chn;
-			RSS_HAL_CALL(st->ops, osd_register_region, st->hal_ctx, ph, grp);
-			RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, ph, &cover);
-			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, ph, grp, 0, 0);
-			st->privacy_handles[s] = ph;
-		} else {
-			st->privacy_handles[s] = -1;
-		}
+/* The stream's privacy cover, a full-frame region. Returns its handle, or -1. */
+static int create_cover(rvd_state_t *st, int s)
+{
+	int grp = st->streams[s].chn;
+	int ph = -1;
+	rss_osd_region_t cover = {
+		.type = RSS_OSD_COVER,
+		.x = 0,
+		.y = 0,
+		.width = st->streams[s].enc_cfg.width,
+		.height = st->streams[s].enc_cfg.height,
+		.cover_color = (uint32_t)strtoul(
+			rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0),
+		.bitmap_fmt = RSS_PIXFMT_BGRA,
+		.layer = 0,
+	};
+
+	int ret = RSS_HAL_CALL(st->ops, osd_create_region, st->hal_ctx, &ph, &cover);
+	if (ret == RSS_OK) {
+		ret = RSS_HAL_CALL(st->ops, osd_register_region, st->hal_ctx, ph, grp);
+		if (ret != RSS_OK)
+			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, ph);
 	}
+	if (ret != RSS_OK) {
+		RSS_WARN("stream%d: no privacy cover: %d", s, ret);
+		return -1;
+	}
+	ret = RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, ph, &cover);
+	if (ret != RSS_OK)
+		RSS_WARN("stream%d: privacy cover attributes failed: %d", s, ret);
+	return ph;
+}
+
+static void show_cover(rvd_state_t *st, int s, bool show)
+{
+	int ret = RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, st->privacy_handles[s],
+			       st->streams[s].chn, show ? 1 : 0, 0);
+	if (ret != RSS_OK)
+		RSS_WARN("stream%d: privacy cover %s failed: %d", s, show ? "on" : "off", ret);
+}
+
+/* Is there something that hides the stream? Without an OSD group for a cover, the
+ * frame loop stops its encoder. */
+static bool can_hide(const rvd_state_t *st, int s)
+{
+	return STREAM_ISP_OSD(st, s) || st->streams[s].no_osd || st->privacy_handles[s] >= 0;
+}
+
+/* The stream's privacy cover and its overlays. [streamN] osd_enabled = false drops
+ * the overlays only: privacy hides the stream all the same. */
+void rvd_osd_init_stream(rvd_state_t *st, int s)
+{
+	if (st->streams[s].is_jpeg)
+		return;
+
+	st->osd_region_count[s] = 0;
+	for (int r = 0; r < RVD_OSD_MAX_REGIONS; r++) {
+		st->osd_regions[s][r].shm = NULL;
+		st->osd_regions[s][r].hal_handle = -1;
+		st->osd_regions[s][r].active = false;
+		st->osd_regions[s][r].local_buf = NULL;
+		st->osd_regions[s][r].name[0] = '\0';
+	}
+
+	/* A stream restarted under privacy is still under it, and the old one took its
+	 * mask or cover along (rvd_osd_deinit_stream). The cover goes before the
+	 * stream's own overlays, which can use up the SoC's regions. */
+	st->privacy_handles[s] = -1;
+	if (STREAM_ISP_OSD(st, s)) {
+		if (st->privacy[s])
+			set_isp_mask(st, s, true);
+	} else if (!st->streams[s].no_osd) {
+		st->privacy_handles[s] = create_cover(st, s);
+		if (st->privacy_handles[s] >= 0)
+			show_cover(st, s, st->privacy[s]);
+		else if (st->privacy[s])
+			RSS_WARN("stream%d: privacy is on, but nothing hides the stream", s);
+	}
+
+	if (stream_osd_enabled(st, s))
+		init_regions(st, s);
+	else
+		RSS_INFO("osd stream%d: disabled by [%s] osd_enabled", s, st->streams[s].cfg_sect);
 }
 
 /* ── SHM staleness and discovery ── */
@@ -812,23 +868,14 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 	    st->streams[s].sensor_idx == st->streams[s - 1].sensor_idx)
 		return;
 
-	if (STREAM_ISP_OSD(st, s)) {
-		int sensor = st->streams[s].sensor_idx;
-		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
-		int stream_w = st->streams[s].enc_cfg.width;
-		int stream_h = st->streams[s].enc_cfg.height;
-		uint32_t pcol = (uint32_t)strtoul(
-			rss_config_get_str(st->cfg, "osd", "privacy_color", "0xFF000000"), NULL, 0);
-		RSS_HAL_CALL(st->ops, isp_osd_set_mask, st->hal_ctx, sensor, chx, 0, enable ? 1 : 0,
-			     0, 0, stream_w, stream_h, pcol);
-	} else {
-		int ph = st->privacy_handles[s];
-		if (ph >= 0) {
-			int grp = st->streams[s].chn;
-			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, ph, grp, enable ? 1 : 0,
-				     0);
-		}
+	if (enable && !can_hide(st, s)) {
+		RSS_WARN("stream%d: privacy refused, the stream has no cover", s);
+		return;
 	}
+	if (STREAM_ISP_OSD(st, s))
+		set_isp_mask(st, s, enable);
+	else if (st->privacy_handles[s] >= 0)
+		show_cover(st, s, enable);
 
 	/* Show/hide privacy text region */
 	rvd_osd_region_t *preg = rvd_osd_find_region(st, s, "privacy");
@@ -862,6 +909,13 @@ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
 		RSS_INFO("privacy %s (all streams)", enable ? "ON" : "OFF");
 	}
 	pthread_mutex_unlock(&st->osd_lock);
+}
+
+/* Is privacy on, with something that hides the stream? A restart under privacy can
+ * lose the cover. */
+bool rvd_osd_privacy(const rvd_state_t *st, int s)
+{
+	return st->privacy[s] && can_hide(st, s);
 }
 
 /* ── OSD thread ── */

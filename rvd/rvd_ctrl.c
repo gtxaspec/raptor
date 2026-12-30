@@ -1911,6 +1911,18 @@ static int validate_video_channel(rvd_state_t *st, const char *cmd_json, int *ou
 	return 0;
 }
 
+/* Is privacy on for a video stream of framesource channel fs_chn, or of any (-1)? */
+static bool privacy_on(const rvd_state_t *st, int fs_chn)
+{
+	for (int i = 0; i < st->stream_count; i++) {
+		const rvd_stream_t *s = &st->streams[i];
+
+		if ((fs_chn < 0 || s->fs_chn == fs_chn) && !s->is_jpeg && st->privacy[i])
+			return true;
+	}
+	return false;
+}
+
 /* Write an NV12 frame to file (via file.tmp) and answer the save command. */
 static int rvd_ctrl_save_raw_reply(const char *file, const void *data, uint32_t size, uint32_t w,
 				   uint32_t h, char *resp, int resp_size)
@@ -2259,6 +2271,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 						   "file must be an absolute path");
 
 		if (want_bayer) {
+			/* The sensor's picture, which no cover is on */
+			if (privacy_on(st, -1))
+				return rss_ctrl_resp_error(resp, resp_size, "privacy is on");
 #if defined(PLATFORM_T20)
 			/* T20 has no kernel raw dump; its old-SDK libimp honors
 			 * PIX_FMT_RAW on fs channel 0 only, so flip the main
@@ -2400,6 +2415,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
 				return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
 			int fs_chn = st->streams[jpeg_ch].fs_chn;
+			/* Taken before the OSD: on most SoCs without the cover */
+			if (privacy_on(st, fs_chn))
+				return rss_ctrl_resp_error(resp, resp_size, "privacy is on");
 			if (rvd_ivs_owns_fs(st, fs_chn))
 				return rvd_ctrl_save_raw_ivs(st, jpeg_ch, file, resp, resp_size);
 			int ret = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
@@ -2823,21 +2841,19 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 		if (rss_json_get_str(cmd_json, "value", val_str, sizeof(val_str)) == 0)
 			enable = (strcmp(val_str, "on") == 0 || strcmp(val_str, "1") == 0);
 		else if (channel >= 0 && channel < st->stream_count)
-			enable = !st->privacy[channel];
+			enable = !rvd_osd_privacy(st, channel);
 		else
-			enable = !st->privacy[0];
+			enable = !rvd_osd_privacy(st, 0);
 
 		rvd_osd_set_privacy(st, enable, channel);
 
-		/* Mute/unmute audio to match privacy state */
-		bool any_privacy = false;
-		for (int i = 0; i < st->stream_count; i++) {
-			if (!st->streams[i].is_jpeg && st->privacy[i])
-				any_privacy = true;
-		}
+		/* Mute/unmute audio to match privacy state. "on" that no stream took
+		 * leaves it alone: it must not open a muted microphone. */
+		bool any_privacy = privacy_on(st, -1);
 		char rad_resp[64];
-		rss_ctrl_cmd(RSS_RUN_DIR "/rad.sock", any_privacy ? "mute" : "unmute", rad_resp,
-			     sizeof(rad_resp), 1000);
+		if (any_privacy || !enable)
+			rss_ctrl_cmd(RSS_RUN_DIR "/rad.sock", any_privacy ? "mute" : "unmute",
+				     rad_resp, sizeof(rad_resp), 1000);
 
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
@@ -2845,8 +2861,8 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 		for (int i = 0; i < st->stream_count; i++) {
 			if (st->streams[i].is_jpeg)
 				continue;
-			cJSON_AddItemToArray(arr,
-					     cJSON_CreateString(st->privacy[i] ? "on" : "off"));
+			cJSON_AddItemToArray(
+				arr, cJSON_CreateString(rvd_osd_privacy(st, i) ? "on" : "off"));
 		}
 		cJSON_AddBoolToObject(r, "audio_muted", any_privacy);
 		return rss_ctrl_resp_json(resp, resp_size, r);
