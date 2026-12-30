@@ -118,7 +118,6 @@ TEST a_draining_response_is_kept(void)
 
 	c.send_buf = body;
 	c.send_len = sizeof(body);
-	c.send_start = LATE;
 
 	ASSERT_FALSE(rhd_client_recv_expired(&c, LATE));
 	PASS();
@@ -231,8 +230,116 @@ TEST only_streaming_clients_are_kept_off_the_tls_layer(void)
 	PASS();
 }
 
+/*
+ * A response leaves in steps, one in each pass of the main loop, so that a
+ * whole 4K picture is not encrypted while everyone else waits.
+ */
+TEST a_response_leaves_in_bounded_steps(void)
+{
+	rhd_client_t c = at_rest();
+	uint32_t sent = 0;
+
+	c.send_len = 1200 * 1000 + 1;
+	while (c.send_off < c.send_len) {
+		uint32_t step = rhd_send_step(&c);
+
+		ASSERT(step > 0 && step <= RHD_SEND_STEP);
+		c.send_off += step;
+		sent += step;
+	}
+	ASSERT_EQ(c.send_len, sent);
+	PASS();
+}
+
+/*
+ * When the socket fills up in the middle of a step, the TLS layer keeps the
+ * record it could not send and reports what went before it. The next write has
+ * to end where that one did: a longer one is reported sent and is not.
+ */
+TEST a_step_cut_short_ends_where_it_would_have(void)
+{
+	rhd_client_t c = at_rest();
+	const uint32_t cuts[] = {1, 4095, 4 * 4095, 16383};
+
+	c.send_len = 3 * RHD_SEND_STEP + 100;
+	for (uint32_t start = 0; start < c.send_len; start += RHD_SEND_STEP) {
+		c.send_off = start;
+		uint32_t end = start + rhd_send_step(&c);
+
+		for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+			if (start + cuts[i] >= end)
+				continue;
+			c.send_off = start + cuts[i];
+			ASSERT_EQ(end, c.send_off + rhd_send_step(&c));
+		}
+	}
+	PASS();
+}
+
+/* A client that reads nothing has RHD_SEND_TIMEOUT_MS, asleep or not. */
+TEST a_response_nobody_takes_expires(void)
+{
+	rhd_client_t c = at_rest();
+	uint8_t body[] = "x";
+	int64_t t = 0;
+
+	c.send_buf = body;
+	c.send_took = true;
+	while (!rhd_client_send_expired(&c) && t < 60000000) {
+		rhd_client_charge_pass(&c, 50000, 50100);
+		t += 50100;
+	}
+	ASSERT(t > RHD_SEND_TIMEOUT_MS * 1000LL && t < RHD_SEND_TIMEOUT_MS * 1000LL + 200000);
+
+	/* A socket that claims to have room, and has none, lets nobody sleep */
+	c.send_waited_us = 0;
+	for (t = 0; !rhd_client_send_expired(&c) && t < 60000000; t += 1000)
+		rhd_client_charge_pass(&c, 0, 1000);
+	ASSERT(t <= RHD_SEND_TIMEOUT_MS * 1000LL + 1000);
+	PASS();
+}
+
+/* Nor does taking a little at a time keep the slot: the waits add up. */
+TEST a_response_taken_in_drips_expires(void)
+{
+	rhd_client_t c = at_rest();
+	uint8_t body[] = "x";
+	int64_t t;
+
+	c.send_buf = body;
+	for (t = 0; !rhd_client_send_expired(&c) && t < 60000000; t += 40100) {
+		c.send_took = true;
+		rhd_client_charge_pass(&c, 40000, 40100);
+	}
+	ASSERT(t < RHD_SEND_TIMEOUT_MS * 1000LL + 200000);
+	PASS();
+}
+
+/*
+ * A camera with several viewers can need longer than the timeout to encrypt one
+ * picture. That is not the client's doing.
+ */
+TEST a_client_that_takes_all_it_gets_is_kept(void)
+{
+	rhd_client_t c = at_rest();
+	uint8_t body[] = "x";
+
+	c.send_buf = body;
+	for (int i = 0; i < 75; i++) {
+		c.send_took = true;
+		rhd_client_charge_pass(&c, 100, 200000);
+	}
+	ASSERT_FALSE(rhd_client_send_expired(&c));
+	PASS();
+}
+
 SUITE(rhd_slots_suite)
 {
+	RUN_TEST(a_response_nobody_takes_expires);
+	RUN_TEST(a_response_taken_in_drips_expires);
+	RUN_TEST(a_client_that_takes_all_it_gets_is_kept);
+	RUN_TEST(a_response_leaves_in_bounded_steps);
+	RUN_TEST(a_step_cut_short_ends_where_it_would_have);
 	RUN_TEST(only_streaming_clients_are_kept_off_the_tls_layer);
 	RUN_TEST(the_oldest_idle_connection_is_the_one_evicted);
 	RUN_TEST(a_connection_too_young_to_have_asked_is_not_evicted);

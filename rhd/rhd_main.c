@@ -161,6 +161,10 @@ static bool jpeg_ring_recycle_if_stale(rhd_server_t *srv, int j, bool *acquired,
  * worth a syscall. Longer than any frame interval rhd serves. */
 #define JPEG_QUIET_MS 1500
 
+/* How often all the rings are looked at. By the clock: passes of the main loop
+ * last from a step of a response to half a second. */
+#define JPEG_SWEEP_MS 2000
+
 /*
  * Park a /snap request. Demand on the ring is not signalled here: the main
  * loop derives it from client state, so a client that disconnects while
@@ -491,6 +495,15 @@ static bool snap_waiting_on(const rhd_server_t *srv, int stream)
 	return false;
 }
 
+/* True while any client has a response left to send. */
+static bool reply_draining(const rhd_server_t *srv)
+{
+	for (int i = 0; i < srv->client_count; i++)
+		if (srv->clients[i]->send_buf)
+			return true;
+	return false;
+}
+
 static int find_client(rhd_server_t *srv, int fd)
 {
 	for (int i = 0; i < srv->client_count; i++)
@@ -726,12 +739,12 @@ static void server_run(rhd_server_t *srv)
 {
 	uint64_t jpeg_last_ws[RHD_MAX_JPEG] = {0};
 	int jpeg_idle[RHD_MAX_JPEG] = {0};
-	int jpeg_reconnect_tick = 0;
+	int64_t jpeg_sweep_ms = rhd_now_ms();
 
 	/* Audio ring state */
 	uint64_t audio_read_seq = 0;
 	uint64_t audio_last_write_seq = 0;
-	int audio_idle_count = 0;
+	int64_t audio_last_change_ms = 0;
 	uint8_t audio_buf[4096];
 
 	/* Try to open JPEG rings (non-blocking, late producers are opened on demand) */
@@ -763,6 +776,7 @@ static void server_run(rhd_server_t *srv)
 	int ctrl_fd = srv->ctrl ? rss_ctrl_get_fd(srv->ctrl) : -1;
 
 	bool ring_acquired[RHD_MAX_JPEG] = {false};
+	int64_t woke_us = rss_timestamp_us(); /* when epoll_wait() last returned */
 
 	while (rss_running(srv->running)) {
 		/* Per-ring demand: acquire only the rings that streaming
@@ -838,10 +852,10 @@ static void server_run(rhd_server_t *srv)
 		/*
 		 * A ring someone is waiting on that has produced nothing for
 		 * longer than a frame interval gets asked whether its producer
-		 * has been replaced. The periodic sweep below asks the same
-		 * question, but only every twentieth pass: twenty seconds is
-		 * nothing to a recording and an age to someone watching the
-		 * preview they just changed.
+		 * has been replaced. This bounds the wait of someone watching
+		 * the preview they just changed, whatever the turn of the
+		 * periodic sweep below, which asks the same question of
+		 * every ring.
 		 */
 		int64_t quiet_now = rhd_now_ms();
 		for (int j = 0; j < RHD_MAX_JPEG; j++) {
@@ -879,26 +893,25 @@ static void server_run(rhd_server_t *srv)
 									    : (int)ahdr->fps_num;
 				audio_read_seq = ahdr->write_seq;
 				audio_last_write_seq = 0;
-				audio_idle_count = 0;
+				audio_last_change_ms = rhd_now_ms();
 				RSS_INFO("audio ring reconnected (codec=%d rate=%d)",
 					 srv->audio_codec, srv->audio_sample_rate);
 			}
 		}
 
 		if (has_audio_clients && srv->audio_ring) {
-			/* Detect stale ring (RAD restarted) */
+			/* Detect stale ring (RAD restarted). By the clock: passes
+			 * are as short as a step while a response drains */
+			int64_t now_ms = rhd_now_ms();
 			const rss_ring_header_t *ahdr = rss_ring_get_header(srv->audio_ring);
-			if (ahdr->write_seq == audio_last_write_seq)
-				audio_idle_count++;
-			else
-				audio_idle_count = 0;
+			if (ahdr->write_seq != audio_last_write_seq)
+				audio_last_change_ms = now_ms;
 			audio_last_write_seq = ahdr->write_seq;
 
-			if (audio_idle_count >= 40) {
+			if (now_ms - audio_last_change_ms >= RHD_AUDIO_IDLE_MS) {
 				RSS_INFO("audio ring idle, closing for reconnect");
 				rss_ring_close(srv->audio_ring);
 				srv->audio_ring = NULL;
-				audio_idle_count = 0;
 			}
 
 			/* Drain all available audio frames */
@@ -931,7 +944,15 @@ static void server_run(rhd_server_t *srv)
 
 		int timeout =
 			(has_mjpeg_clients || has_audio_clients || has_snap_pending) ? 50 : 500;
+		int64_t sleep_us = rss_timestamp_us();
 		int n = epoll_wait(srv->epoll_fd, events, 16, timeout);
+
+		int64_t now_us = rss_timestamp_us();
+
+		for (int i = 0; i < srv->client_count; i++)
+			rhd_client_charge_pass(srv->clients[i], now_us - sleep_us,
+					       now_us - woke_us);
+		woke_us = now_us;
 
 		for (int i = 0; i < n; i++) {
 			int fd = events[i].data.fd;
@@ -1042,9 +1063,10 @@ static void server_run(rhd_server_t *srv)
 
 			/* Async send in progress — drain via EPOLLOUT */
 			if (c->send_buf && (events[i].events & EPOLLOUT)) {
-				uint32_t remain = c->send_len - c->send_off;
-				ssize_t nw = rhd_write_nb(c, c->send_buf + c->send_off, remain);
+				ssize_t nw = rhd_write_nb(c, c->send_buf + c->send_off,
+							  rhd_send_step(c));
 				if (nw > 0) {
+					c->send_took = true;
 					c->send_off += (uint32_t)nw;
 					if (c->send_off >= c->send_len) {
 						/* Done — close connection */
@@ -1108,7 +1130,7 @@ static void server_run(rhd_server_t *srv)
 			int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 			for (int i = srv->client_count - 1; i >= 0; i--) {
 				rhd_client_t *c = srv->clients[i];
-				if (c->send_buf && (now - c->send_start) > RHD_SEND_TIMEOUT_MS) {
+				if (rhd_client_send_expired(c)) {
 					remove_client(srv, i);
 					continue;
 				}
@@ -1122,8 +1144,11 @@ static void server_run(rhd_server_t *srv)
 			}
 		}
 
-		/* Wait for next frame from active rings */
-		if (has_audio_clients && srv->audio_ring)
+		/* Wait for next frame from active rings, but not between two steps
+		 * of a response: epoll_wait() sleeps while its socket is full */
+		if (reply_draining(srv))
+			;
+		else if (has_audio_clients && srv->audio_ring)
 			rss_ring_wait(srv->audio_ring, 20);
 		else if (has_mjpeg_clients && srv->jpeg_rings[0])
 			rss_ring_wait(srv->jpeg_rings[0], 100);
@@ -1134,8 +1159,8 @@ static void server_run(rhd_server_t *srv)
 		 * Requests open their ring on demand, so the sweep cadence
 		 * only bounds idle discovery, not request latency.
 		 */
-		if (++jpeg_reconnect_tick >= 20) {
-			jpeg_reconnect_tick = 0;
+		if (rhd_now_ms() - jpeg_sweep_ms >= JPEG_SWEEP_MS) {
+			jpeg_sweep_ms = rhd_now_ms();
 			for (int j = 0; j < RHD_MAX_JPEG; j++) {
 				/* Catches a ring nobody is waiting on, which the
 				 * prompt check above skips. */
@@ -1171,7 +1196,7 @@ static void server_run(rhd_server_t *srv)
 				 * at most.
 				 */
 				if (jpeg_idle[j] >= 10 &&
-				    !snap_waiting_on(srv, j)) { /* ~20s (10 ticks * 2s/tick) */
+				    !snap_waiting_on(srv, j)) { /* ~20s (10 sweeps) */
 					RSS_TRACE("jpeg ring idle, closing (%s)",
 						  jpeg_ring_names[j]);
 					jpeg_ring_close_slot(srv, j, &ring_acquired[j]);

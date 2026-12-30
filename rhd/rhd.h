@@ -34,8 +34,10 @@
 #define RHD_MAX_CLIENTS	     8
 #define RHD_RECV_BUF	     4096
 #define RHD_MJPEG_BOUNDARY   "raptorframe"
-#define RHD_SEND_TIMEOUT_MS  3000 /* max time to drain a one-shot response */
+#define RHD_SEND_TIMEOUT_MS  3000  /* max wait for a client to take a one-shot response */
+#define RHD_SEND_STEP	     16384 /* most of a one-shot response written in one main-loop pass */
 #define RHD_RECV_TIMEOUT_MS  5000 /* max time a client may take to finish its request */
+#define RHD_AUDIO_IDLE_MS    2000 /* an audio ring silent this long is reopened */
 #define RHD_EVICT_MIN_AGE_MS 1000 /* a connection younger than this is never evicted */
 #define RHD_TLS_HANDSHAKE_MS 5000 /* max time for a whole TLS handshake */
 #define RHD_STREAM_WRITE_MS  5000 /* max time to hand one stream write to a client */
@@ -105,7 +107,8 @@ typedef struct {
 	uint8_t *send_buf;  /* heap-allocated response (header + body) */
 	uint32_t send_len;  /* total bytes to send */
 	uint32_t send_off;  /* bytes sent so far */
-	int64_t send_start; /* monotonic timestamp for stall timeout */
+	bool send_took;	    /* the client took some of it in this main-loop pass */
+	int64_t send_waited_us; /* time the client kept it waiting, for the stall timeout */
 
 #ifdef RSS_HAS_TLS
 	rss_tls_conn_t *tls;
@@ -143,6 +146,42 @@ static inline bool rhd_client_streaming(const rhd_client_t *c)
 static inline bool rhd_client_owes_request(const rhd_client_t *c)
 {
 	return !(rhd_client_streaming(c) || c->send_buf || c->snap_pending);
+}
+
+/*
+ * How much of a draining response to write in this pass of the main loop. TLS
+ * encrypts slower than the network takes it, so the socket alone never says
+ * stop, and a whole 4K picture in one go holds up everyone else.
+ *
+ * The step ends at the next multiple of RHD_SEND_STEP, so it depends on
+ * send_off alone: mbedTLS wants a write it could not finish repeated with the
+ * same length, and takes a longer one for sent.
+ */
+static inline uint32_t rhd_send_step(const rhd_client_t *c)
+{
+	uint32_t step = RHD_SEND_STEP - c->send_off % RHD_SEND_STEP;
+	uint32_t remain = c->send_len - c->send_off;
+
+	return remain < step ? remain : step;
+}
+
+/*
+ * Charge a client with a draining response for one pass of the main loop: for
+ * the time the loop slept, and for all of it if the client took nothing. The
+ * rest is the camera's own: beside a few viewers, encrypting one picture can
+ * last longer than RHD_SEND_TIMEOUT_MS.
+ */
+static inline void rhd_client_charge_pass(rhd_client_t *c, int64_t slept_us, int64_t pass_us)
+{
+	if (!c->send_buf)
+		return;
+	c->send_waited_us += c->send_took ? slept_us : pass_us;
+	c->send_took = false;
+}
+
+static inline bool rhd_client_send_expired(const rhd_client_t *c)
+{
+	return c->send_buf && c->send_waited_us > RHD_SEND_TIMEOUT_MS * 1000LL;
 }
 
 /* A TLS handshake has its own deadline, on the thread that runs it */

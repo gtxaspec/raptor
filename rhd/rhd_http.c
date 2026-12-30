@@ -16,7 +16,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <time.h>
 #include <sys/epoll.h>
 #include <poll.h>
 
@@ -237,9 +236,8 @@ int http_send_async(rhd_client_t *c, int epoll_fd, const char *content_type, con
 	c->send_len = (uint32_t)((size_t)hlen + body_len);
 	c->send_off = 0;
 
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	c->send_start = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	c->send_took = true; /* this pass was spent preparing it */
+	c->send_waited_us = 0;
 
 	/* Switch to EPOLLOUT to drive the send */
 	struct epoll_event ev = {.events = EPOLLOUT | EPOLLHUP | EPOLLERR, .data.fd = c->fd};
