@@ -23,7 +23,7 @@ LDFLAGS = $(SAN_FLAGS) -lpthread -lrt -lm -Wl,--wrap=fdatasync,--wrap=fsync,--wr
 TEST_SRCS = main.c test_rtp_info.c test_rsd_net.c test_rsd_conn.c test_rsd_tls_io.c test_rsd_slots.c test_wt_proto.c test_ric_json.c test_nal.c test_prebuf.c test_mux.c test_codec.c test_sdp.c test_ring.c test_rsp.c \
             test_ctrl.c test_sign.c test_storage.c test_timelapse.c test_sendq.c test_idr_recovery.c test_rwd_sendq.c test_rwd_pacer.c test_rwd_rtcp.c test_rad_clock.c test_media_clock.c test_resync.c test_vui.c \
             test_backchannel.c test_config.c test_rhd_slots.c test_gps.c test_rtd_sim.c test_io.c test_ethcam.c test_streams.c \
-            test_ring_size.c ../rvd/rvd_ring_size.c \
+            test_ring_size.c ../rvd/rvd_ring_size.c test_osd_detect.c \
             test_frame_result.c ../rvd/rvd_frame_result.c \
             test_ivs_poll.c test_ivs_rate.c test_image.c \
             test_ivs_raw.c ../rvd/rvd_ivs_raw.c \
@@ -57,6 +57,9 @@ TEST_HDRS = $(wildcard *.h ../*/*.h ../../raptor-hal/include/*.h \
 tests: $(TEST_SRCS) $(LIB_SRCS) $(CTRL_SRCS) $(IPC_SRCS) $(SDP_SRC) $(TEST_HDRS)
 	$(CC) $(CFLAGS) -DRWD_H -include ../fuzz/fuzz_rwd_shim.h \
 		-o $@ $(TEST_SRCS) $(LIB_SRCS) $(CTRL_SRCS) $(IPC_SRCS) $(SDP_SRC) $(LDFLAGS)
+
+# test_osd_detect.c includes it, for its static functions.
+tests: ../rvd/rvd_osd.c
 
 test_slow_rtsp: test_slow_rtsp.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)

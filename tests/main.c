@@ -22,6 +22,7 @@ extern SUITE(ring_size_suite);
 extern SUITE(frame_result_suite);
 extern SUITE(osd_pos_suite);
 extern SUITE(osd_pool_suite);
+extern SUITE(osd_detect_suite);
 extern SUITE(rsp_url_suite);
 extern SUITE(rsp_amf0_suite);
 extern SUITE(rsp_chunk_suite);
@@ -79,6 +80,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(frame_result_suite);
 	RUN_SUITE(osd_pos_suite);
 	RUN_SUITE(osd_pool_suite);
+	RUN_SUITE(osd_detect_suite);
 	RUN_SUITE(rsp_url_suite);
 	RUN_SUITE(rsp_amf0_suite);
 	RUN_SUITE(rsp_chunk_suite);

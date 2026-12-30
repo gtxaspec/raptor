@@ -2582,6 +2582,12 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			pthread_mutex_unlock(&st->osd_lock);
 			return rss_ctrl_resp_error(resp, resp_size, "region not active");
 		}
+		if (show && rvd_osd_privacy_hides(st, stream, region)) {
+			/* Shown when privacy ends */
+			reg->want_hidden = false;
+			pthread_mutex_unlock(&st->osd_lock);
+			return rss_ctrl_resp_ok(resp, resp_size);
+		}
 		if (st->use_isp_osd && st->streams[stream].fs_chn % RVD_FS_PER_SENSOR == 0) {
 			int sensor = st->streams[stream].sensor_idx;
 			RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, sensor,
