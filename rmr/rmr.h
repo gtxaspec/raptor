@@ -69,6 +69,7 @@ typedef struct {
 
 	/* Continuous segment */
 	rmr_mux_t *mux;
+	bool seg_audio; /* opened with an audio track */
 	int segment_fd;
 	uint64_t segment_bytes; /* file offset for GPS records */
 	char segment_path[256];
@@ -87,6 +88,7 @@ typedef struct {
 
 	/* Motion clip */
 	rmr_mux_t *clip_mux;
+	bool clip_audio; /* opened with an audio track */
 	int clip_fd;
 	char clip_path[256];
 	uint32_t clip_stamp;

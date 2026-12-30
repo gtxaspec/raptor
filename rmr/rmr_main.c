@@ -28,14 +28,15 @@
 
 #include "rmr.h"
 
-#define RING_RETRY_US	  200000
-#define RING_IDLE_US	  2000000
-#define AUDIO_RETRY_US	  2000000
-#define RATE_WINDOW_US	  3000000
-#define TRACK_READ_BURST  8
-#define AUDIO_READ_BURST  16
-#define LOOP_WAIT_MS	  10
-#define PREBUF_START_SIZE (1024 * 1024)
+#define RING_RETRY_US	    200000
+#define RING_IDLE_US	    2000000
+#define AUDIO_RETRY_US	    2000000
+#define AUDIO_START_WAIT_MS 5000 /* longest wait for rad at startup */
+#define RATE_WINDOW_US	    3000000
+#define TRACK_READ_BURST    8
+#define AUDIO_READ_BURST    16
+#define LOOP_WAIT_MS	    10
+#define PREBUF_START_SIZE   (1024 * 1024)
 
 static bool is_primary(const rmr_track_t *t)
 {
@@ -308,6 +309,7 @@ static int start_segment(rmr_track_t *t)
 	}
 
 	setup_mux_tracks(t->mux, t);
+	t->seg_audio = st->audio_ring != NULL;
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
@@ -399,6 +401,7 @@ static int open_clip(rmr_track_t *t)
 	t->clip_bytes = 0;
 
 	setup_mux_tracks(t->clip_mux, t);
+	t->clip_audio = st->audio_ring != NULL;
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->clip_mux,
 				   gps_capacity(st->clip_length_sec + st->prebuffer_sec));
@@ -615,7 +618,7 @@ static int64_t steer_audio_dts(int64_t dts, int64_t ring_ts, int64_t *ts_base, u
 static void clip_write_audio(rmr_track_t *t, const uint8_t *data, uint32_t len, uint32_t samples,
 			     int64_t ring_ts)
 {
-	if (!t->clip_mux)
+	if (!t->clip_mux || !t->clip_audio)
 		return;
 
 	t->clip_a_dts = steer_audio_dts(t->clip_a_dts, ring_ts, &t->clip_a_ts_base, samples,
@@ -1312,8 +1315,15 @@ static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
 		if (meta->is_key) {
 			segment_flush(t);
 			t->frames_since_flush = 0;
-			if (rmr_storage_should_rotate_at(st->storage, t->segment_start_rt_us,
-							 now_rt)) {
+			/* A file gets its tracks when it is opened: one opened
+			 * while the audio ring was away ends here, or it would
+			 * stay silent to its last frame. */
+			bool gains_audio = st->audio_ring && !t->seg_audio;
+			if (gains_audio)
+				RSS_INFO("%s: audio arrived, next segment has its track",
+					 t->ring_name);
+			if (gains_audio || rmr_storage_should_rotate_at(
+						   st->storage, t->segment_start_rt_us, now_rt)) {
 				close_segment(t);
 				rmr_storage_request_cleanup(st->storage);
 			}
@@ -1363,6 +1373,14 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 			     const uint8_t *mux_data, uint32_t mux_len)
 {
 	rmr_state_t *st = t->st;
+
+	/* A clip opened while the audio ring was away: replaced by one with
+	 * the audio track, which gets the pre-roll again */
+	if (t->clip_mux && st->audio_ring && !t->clip_audio) {
+		RSS_INFO("%s: audio arrived, the clip reopens with its track", t->ring_name);
+		t->replaying = false;
+		close_clip(t);
+	}
 
 	/* Start clip with pre-buffer */
 	if (clip_want && !t->clip_mux && rmr_storage_available(st->clip_storage)) {
@@ -1633,12 +1651,30 @@ static void audio_ring_params(rmr_state_t *st)
 		st->audio_samples_per_frame = st->audio_sample_rate / 50;
 }
 
+/* The producer writes the stream parameters just after it creates the ring:
+ * one without a sample rate is not ready yet. */
+static bool audio_attach(rmr_state_t *st)
+{
+	rss_ring_t *ring = rss_ring_open("audio");
+	if (!ring)
+		return false;
+	if (rss_ring_get_header(ring)->fps_num == 0) {
+		rss_ring_close(ring);
+		return false;
+	}
+	rss_ring_check_version(ring, "audio");
+	st->audio_ring = ring;
+	audio_ring_params(st);
+	st->audio_idle_since_us = rss_timestamp_us();
+	return true;
+}
+
 static void audio_write_tracks(rmr_state_t *st, const uint8_t *data, uint32_t len, uint32_t samples,
 			       int64_t ts)
 {
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux) {
+		if (t->mux && t->seg_audio) {
 			t->a_dts = steer_audio_dts(t->a_dts, ts, &t->a_ts_base, samples,
 						   st->audio_sample_rate);
 			rmr_audio_sample_t as = {
@@ -1663,18 +1699,20 @@ static int audio_service(rmr_state_t *st)
 		if (!st->audio_enabled || now < st->audio_retry_us)
 			return 0;
 		st->audio_retry_us = now + AUDIO_RETRY_US;
-		st->audio_ring = rss_ring_open("audio");
-		if (!st->audio_ring)
+		if (!audio_attach(st))
 			return 0;
-		rss_ring_check_version(st->audio_ring, "audio");
-		audio_ring_params(st);
 		/* Start reading from current position (skip stale frames) */
 		st->audio_read_seq = atomic_load(&rss_ring_get_header(st->audio_ring)->write_seq);
 		st->audio_last_ws = 0;
-		st->audio_idle_since_us = now;
 		RSS_DEBUG("audio ring attached (late): codec=%u rate=%u frame_samples=%u aot=%u",
 			  st->audio_codec, st->audio_sample_rate, st->audio_samples_per_frame,
 			  st->audio_aot);
+		/* files without an audio track end at their next keyframe */
+		for (int i = 0; i < st->track_count; i++) {
+			rmr_track_t *t = &st->tracks[i];
+			if (t->ring && t->mux && !t->seg_audio)
+				rss_ring_request_idr(t->ring);
+		}
 	}
 
 	int n = 0;
@@ -1903,6 +1941,17 @@ int main(int argc, char **argv)
 
 	st.clip_length_sec = rss_config_get_int(dctx.cfg, "recording", "clip_length_sec", 60);
 
+	/* rad publishes its ring a moment after it starts, and a file gets its
+	 * tracks when it is opened: wait here, before the video is attached,
+	 * rather than open the first files without sound. */
+	if (st.audio_enabled && rss_config_get_bool(dctx.cfg, "audio", "enabled", true)) {
+		for (int i = 0; i < AUDIO_START_WAIT_MS / 100 && *st.running; i++) {
+			if (audio_attach(&st))
+				break;
+			usleep(100000);
+		}
+	}
+
 	/* The first stream is required at startup; the others attach when
 	 * their producers appear. */
 	rmr_track_t *t0 = &st.tracks[0];
@@ -1923,10 +1972,7 @@ int main(int argc, char **argv)
 
 	/* Open audio ring */
 	if (st.audio_enabled) {
-		st.audio_ring = rss_ring_open("audio");
-		if (st.audio_ring) {
-			rss_ring_check_version(st.audio_ring, "audio");
-			audio_ring_params(&st);
+		if (st.audio_ring || audio_attach(&st)) {
 			st.audio_idle_since_us = rss_timestamp_us();
 			RSS_DEBUG("audio: codec=%u rate=%u aot=%u", st.audio_codec,
 				  st.audio_sample_rate, st.audio_aot);
