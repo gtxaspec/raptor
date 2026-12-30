@@ -27,6 +27,7 @@
 
 #include "rwd.h"
 #include <rss_http.h>
+#include <raptor_hal.h> /* rss_codec_t for ring-codec negotiation */
 
 /* WebRTC player page — loaded from file on first request, cached.
  * Edit the file on device and restart RWD to pick up changes. */
@@ -156,9 +157,13 @@ static const char *sdp_reject_reason(rwd_sdp_reject_t r)
 		return "SDP offer missing ICE credentials (ice-ufrag/ice-pwd)";
 	case RWD_SDP_ERR_NO_FINGERPRINT:
 		return "SDP offer missing DTLS fingerprint";
-	case RWD_SDP_ERR_NO_H264:
-		return "no H264 video codec in offer; browser may lack an H264 encoder "
-		       "(e.g. Firefox without the OpenH264 plugin)";
+	case RWD_SDP_ERR_NO_VIDEO_CODEC:
+		return "no H264/H265 video codec in offer; browser may lack both an H264 "
+		       "and an H265 encoder";
+	case RWD_SDP_ERR_CODEC_MISMATCH:
+		return "camera video codec not in browser offer (the camera streams either "
+		       "H264 or H265 and rwd does not transcode); switch the camera stream "
+		       "codec or enable HEVC in the browser";
 	case RWD_SDP_ERR_SYNTAX:
 		return "request body is not a parseable SDP offer";
 	default:
@@ -247,6 +252,26 @@ bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx, c
 	c->stream_idx = stream_idx;
 	c->created_at = rss_timestamp_us();
 	memcpy(&c->offer, &offer, sizeof(offer));
+
+	/* The answer must carry the codec the camera actually streams —
+	 * rwd never transcodes. If the browser offered no compatible
+	 * codec, refuse with a precise reason instead of accepting a
+	 * session that renders as black video. */
+	uint32_t ring_codec = RWD_RING_CODEC_UNKNOWN;
+	if (stream_idx < RWD_STREAM_COUNT && srv->video_rings[stream_idx]) {
+		const rss_ring_header_t *rh = rss_ring_get_header(srv->video_rings[stream_idx]);
+		ring_codec = rh->codec;
+	}
+	rwd_sdp_reject_t sel = rwd_sdp_select_codec(&c->offer, ring_codec);
+	if (sel != RWD_SDP_OK) {
+		pthread_mutex_unlock(&srv->clients_lock);
+		RSS_WARN("WHIP: rejecting session, ring codec not in browser offer");
+		if (reject)
+			*reject = sel;
+		free(c);
+		return false;
+	}
+
 	rss_strlcpy(c->remote_ufrag, offer.ice_ufrag, sizeof(c->remote_ufrag));
 	rss_strlcpy(c->remote_pwd, offer.ice_pwd, sizeof(c->remote_pwd));
 

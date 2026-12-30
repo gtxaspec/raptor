@@ -5,7 +5,8 @@
  * fingerprint, and codec payload types. Generates a minimal SDP
  * answer with ICE-lite candidate and sendonly media.
  *
- * Only supports H.264 video + Opus audio. No transcoding.
+ * Video: H.264 or H.265, whichever the camera's ring carries and the
+ * browser offered. Audio: Opus/G.711. No transcoding.
  */
 
 #include <stdio.h>
@@ -104,6 +105,7 @@ static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *o
 {
 	memset(offer, 0, sizeof(*offer));
 	offer->video_pt = -1;
+	offer->video_h265_pt = -1;
 	offer->audio_pt = -1;
 	offer->mid_ext_id = -1;
 
@@ -194,7 +196,7 @@ static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *o
 			continue;
 		}
 
-		/* rtpmap: find H264 and opus payload types */
+		/* rtpmap: find H264, H265 and opus payload types */
 		val = sdp_attr_value(line, "rtpmap");
 		if (val) {
 			int pt;
@@ -203,8 +205,14 @@ static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *o
 				if (pt < 0 || pt > 127)
 					continue;
 				if (in_video && strncasecmp(codec_name, "H264/", 5) == 0 &&
-				    offer->video_pt < 0)
+				    offer->video_pt < 0) {
 					offer->video_pt = pt;
+					offer->video_h265 = false;
+				}
+				if (in_video && strncasecmp(codec_name, "H265/", 5) == 0 &&
+				    offer->video_h265_pt < 0) {
+					offer->video_h265_pt = pt;
+				}
 				if (in_audio && strncasecmp(codec_name, "opus/", 5) == 0 &&
 				    offer->audio_pt < 0)
 					offer->audio_pt = pt;
@@ -212,16 +220,22 @@ static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *o
 			continue;
 		}
 
-		/* fmtp: capture for matched video PT */
+		/* fmtp: capture per video PT. A mixed offer carries one fmtp
+		 * per rtpmap (H264's and H265's differ: profile-level-id vs
+		 * profile-id/tier-flag/tx-mode), and the answer must echo the
+		 * one belonging to the PT we actually answer with. */
 		val = sdp_attr_value(line, "fmtp");
-		if (val && in_video && offer->video_pt >= 0 && !offer->video_fmtp[0]) {
+		if (val && in_video) {
 			int pt;
-			if (sscanf(val, "%d ", &pt) == 1 && pt == offer->video_pt) {
-				/* Skip "PT " prefix, store the parameters */
+			if (sscanf(val, "%d ", &pt) == 1) {
 				const char *params = strchr(val, ' ');
-				if (params)
+				if (params && pt == offer->video_pt && !offer->video_fmtp[0])
 					rss_strlcpy(offer->video_fmtp, params + 1,
 						    sizeof(offer->video_fmtp));
+				if (params && pt == offer->video_h265_pt &&
+				    !offer->video_h265_fmtp[0])
+					rss_strlcpy(offer->video_h265_fmtp, params + 1,
+						    sizeof(offer->video_h265_fmtp));
 			}
 			continue;
 		}
@@ -270,9 +284,22 @@ static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *o
 		RSS_WARN("SDP: missing DTLS fingerprint");
 		return RWD_SDP_ERR_NO_FINGERPRINT;
 	}
+	/* Prefer H264 when the browser offered it: it works everywhere
+	 * (including browsers without HEVC-WebRTC support). Only fall back
+	 * to H265 when H264 is absent — e.g. Firefox, which offers H265
+	 * but no H264 encoder. This is only the OFFER-TIME preference:
+	 * rwd_sdp_select_codec() overrules it from the ring's actual codec,
+	 * and rwd_sdp_offer_accepts_codec() gates every frame afterwards so
+	 * a codec the client never negotiated is never packetized into its
+	 * payload type. */
+	if (offer->video_pt < 0 && offer->video_h265_pt >= 0) {
+		offer->video_pt = offer->video_h265_pt;
+		offer->video_h265 = true;
+	}
+
 	if (!offer->has_video || offer->video_pt < 0) {
-		RSS_WARN("SDP: no H264 video offered");
-		return RWD_SDP_ERR_NO_H264;
+		RSS_WARN("SDP: no H264/H265 video offered");
+		return RWD_SDP_ERR_NO_VIDEO_CODEC;
 	}
 
 	return RWD_SDP_OK;
@@ -295,6 +322,41 @@ rwd_sdp_reject_t rwd_sdp_parse_offer_r(const char *sdp, rwd_sdp_offer_t *offer)
 int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer)
 {
 	return (int)rwd_sdp_parse_offer_r(sdp, offer);
+}
+
+/* ── Codec selection ── */
+
+/* rwd transcodes nothing: the answer codec must be the codec the camera's
+ * ring actually carries, intersected with what the browser offered.
+ * H264 always wins a tie (works on every browser); H265 is only chosen
+ * when the ring is H265 and the browser offered it. */
+rwd_sdp_reject_t rwd_sdp_select_codec(rwd_sdp_offer_t *offer, uint32_t ring_codec)
+{
+	/* Unknown ring (not open yet / non-video ring): keep the offer-time
+	 * preference (H264 first) — the reader's codec-change guard covers
+	 * any later mismatch by disconnecting the client. */
+	if (ring_codec == RWD_RING_CODEC_UNKNOWN)
+		return RWD_SDP_OK;
+
+	bool ring_h264 = (ring_codec == RSS_CODEC_H264);
+	bool ring_h265 = (ring_codec == RSS_CODEC_H265);
+
+	if (ring_h264 && offer->video_pt >= 0 && !offer->video_h265)
+		return RWD_SDP_OK; /* H264 ring + browser offered H264 */
+	if (ring_h265 && offer->video_h265_pt >= 0) {
+		offer->video_pt = offer->video_h265_pt;
+		offer->video_h265 = true;
+		return RWD_SDP_OK;
+	}
+
+	return RWD_SDP_ERR_CODEC_MISMATCH;
+}
+
+bool rwd_sdp_offer_accepts_codec(const rwd_sdp_offer_t *offer, uint32_t codec)
+{
+	if (offer->video_h265)
+		return codec == RSS_CODEC_H265;
+	return codec == RSS_CODEC_H264;
 }
 
 /* ── Generate SDP answer ── */
@@ -355,13 +417,20 @@ int rwd_sdp_generate_answer(rwd_client_t *c, const rwd_server_t *srv, char *buf,
 	/* NOTE: sdes:mid extmap intentionally omitted — pion requires
 	 * HandleUndeclaredSSRCWithoutAnswer for PT-based track matching.
 	 * go2rtc sets this internally for webrtc: sources. */
-	APPEND("a=rtpmap:%d H264/90000", c->offer.video_pt);
-	if (c->offer.video_fmtp[0])
-		APPEND("a=fmtp:%d %s", c->offer.video_pt, c->offer.video_fmtp);
-	else
-		APPEND("a=fmtp:%d "
-		       "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
-		       c->offer.video_pt);
+	if (c->offer.video_h265) {
+		APPEND("a=rtpmap:%d H265/90000", c->offer.video_pt);
+		if (c->offer.video_h265_fmtp[0])
+			APPEND("a=fmtp:%d %s", c->offer.video_pt, c->offer.video_h265_fmtp);
+	} else {
+		APPEND("a=rtpmap:%d H264/90000", c->offer.video_pt);
+		if (c->offer.video_fmtp[0])
+			APPEND("a=fmtp:%d %s", c->offer.video_pt, c->offer.video_fmtp);
+		else
+			APPEND("a=fmtp:%d "
+			       "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id="
+			       "42e01f",
+			       c->offer.video_pt);
+	}
 	APPEND("a=rtcp-fb:%d nack", c->offer.video_pt);
 	APPEND("a=rtcp-fb:%d nack pli", c->offer.video_pt);
 	APPEND("a=rtcp-fb:%d ccm fir", c->offer.video_pt);

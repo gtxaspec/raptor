@@ -510,7 +510,7 @@ $CC -o "$OUT/rwc" "$OUT/rwc_main.o" $LIBS $LDFLAGS
 echo "  -> rwc"
 
 echo "=== RWD ==="
-RWD_CFLAGS="$CFLAGS $COMPY_CFLAGS $TLS_CFLAGS -DMBEDTLS_ALLOW_PRIVATE_ACCESS -DRAPTOR_WEBTORRENT"
+RWD_CFLAGS="$CFLAGS $HAL_CFLAGS $COMPY_CFLAGS $TLS_CFLAGS -DMBEDTLS_ALLOW_PRIVATE_ACCESS -DRAPTOR_WEBTORRENT"
 $CC $RWD_CFLAGS -c "$RAPTOR_DIR/rwd/rwd_main.c" -o "$OUT/rwd_main.o"
 $CC $RWD_CFLAGS -c "$RAPTOR_DIR/rwd/rwd_signaling.c" -o "$OUT/rwd_signaling.o"
 $CC $RWD_CFLAGS -c "$RAPTOR_DIR/rwd/rwd_sdp.c" -o "$OUT/rwd_sdp.o"
