@@ -728,10 +728,83 @@ def leg_reader_overflow():
     stop_rings(rings)
 
 
+def port_open_after(t0, limit):
+    """Seconds from t0 until the RTSP port accepts, None if it does not within limit."""
+    while time.time() - t0 < limit:
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=0.2).close()
+            return time.time() - t0
+        except OSError:
+            time.sleep(0.02)
+    return None
+
+
+def describe():
+    c = Rtsp(timeout=5)
+    r = c.req("DESCRIBE", "/stream0", "Accept: application/sdp\r\n", timeout=5)
+    c.close()
+    return r
+
+
+def has_audio(r):
+    # the rate too: the ring exists before its parameters are written
+    return ok(r) and "m=audio" in r and "L16/16000" in r
+
+
+def leg_late_audio():
+    print("== rsd started before rad: no session without the audio track")
+    if SHARED[0].poll() is None:
+        stop_rings(SHARED[0])  # this leg needs rings without audio
+    flag = os.path.join(WORK, "audio-ring")
+    rings = start_rings("--hold-audio", flag)
+    lab = Lab("audlate", wait=False)
+    opened = port_open_after(time.time(), 1.5)
+    check("audlate: the port is closed while the audio ring is missing", opened is None, "open after %s s" % opened)
+    open(flag, "w").close()
+    opened = port_open_after(time.time(), 3)
+    check("audlate: the port opens once the ring is there", opened is not None)
+    r = describe() if opened is not None else None
+    check("audlate: the first client is offered audio", has_audio(r), status(r))
+    lab.finish()
+    os.unlink(flag)
+    time.sleep(0.2)
+
+    print("== no rad at all")
+    t0 = time.time()
+    lab = Lab("audnone", wait=False)
+    opened = port_open_after(t0, 9)
+    check("audnone: video is served after the wait", opened is not None and 4 < opened < 8, "open after %s s" % opened)
+    r = describe()
+    check("audnone: the SDP has video and no audio", ok(r) and "m=video" in r and "m=audio" not in r, status(r))
+    open(flag, "w").close()
+    for _ in range(60):
+        r = describe()
+        if r and "m=audio" in r:
+            break
+        time.sleep(0.1)
+    check("audnone: a ring that comes later is still attached", has_audio(r), status(r))
+    lab.finish()
+    os.unlink(flag)
+    time.sleep(0.2)
+
+    print("== SIGTERM during the wait, and [audio] off")
+    lab = Lab("audterm", wait=False)
+    time.sleep(1)
+    t0 = time.time()
+    lab.finish()
+    check("audterm: the wait ends at once", time.time() - t0 < 2, "%.1f s" % (time.time() - t0))
+    t0 = time.time()
+    lab = Lab("audoff", "[audio]\nenabled = false\n", wait=False)
+    opened = port_open_after(t0, 9)
+    check("audoff: no wait", opened is not None and opened < 3, "open after %s s" % opened)
+    lab.finish()
+    stop_rings(rings)
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     SHARED[0] = rings = start_rings()
-    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow]
+    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow, leg_late_audio]
     only = sys.argv[1:]
     try:
         for leg in legs:

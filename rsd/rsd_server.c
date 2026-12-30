@@ -691,14 +691,42 @@ static bool sensor_configured(rss_config_t *cfg, int n)
 	return false;
 }
 
+#define AUDIO_START_WAIT_MS 5000 /* longest wait for rad at startup */
+
+/* rad writes the stream parameters just after it creates the ring: one without
+ * a sample rate is not ready yet, and would give an SDP with clock rate 0. */
+static rss_ring_t *audio_ring_open(void)
+{
+	rss_ring_t *ring = rss_ring_open("audio");
+	if (ring && rss_ring_get_header(ring)->fps_num == 0) {
+		rss_ring_close(ring);
+		ring = NULL;
+	}
+	return ring;
+}
+
 int rsd_server_init(rsd_server_t *srv)
 {
 	/* Ring names for multi-sensor: sensor 0 = main/sub, sensor N = sN_main/sN_sub */
 	static const char *ring_names[RSD_STREAM_COUNT] = {"main",    "sub",	"s1_main", "s1_sub",
 							   "s2_main", "s2_sub", "jpeg0",   "jpeg1"};
 
-	/* Try to open audio ring first (fast — no waiting) */
-	srv->ring_audio = rss_ring_open("audio");
+	/* rad publishes its ring a moment after it starts. The port is not open
+	 * yet, so wait here: a client served in that moment would get an SDP
+	 * without the audio track, and stay without sound for as long as it is
+	 * connected. Refused, it tries again. */
+	srv->ring_audio = audio_ring_open();
+	if (!srv->ring_audio && rss_config_get_bool(srv->cfg, "audio", "enabled", true)) {
+		RSS_INFO("waiting for audio ring...");
+		for (int i = 0; i < AUDIO_START_WAIT_MS / 100 && rss_running(srv->running); i++) {
+			usleep(100000);
+			srv->ring_audio = audio_ring_open();
+			if (srv->ring_audio)
+				break;
+		}
+		if (!srv->ring_audio)
+			RSS_WARN("audio ring not available (is RAD running?), serving without");
+	}
 	if (srv->ring_audio) {
 		srv->has_audio = true;
 		rss_ring_check_version(srv->ring_audio, "audio");
@@ -1204,7 +1232,7 @@ void rsd_server_run(rsd_server_t *srv)
 		/* Lazy audio ring attach — retry every ~2s until found */
 		if (!srv->has_audio && ++audio_retry_count >= 4) {
 			audio_retry_count = 0;
-			srv->ring_audio = rss_ring_open("audio");
+			srv->ring_audio = audio_ring_open();
 			if (srv->ring_audio) {
 				const rss_ring_header_t *ahdr =
 					rss_ring_get_header(srv->ring_audio);
