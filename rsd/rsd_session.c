@@ -1087,6 +1087,14 @@ static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *re
 	compy_header(ctx, COMPY_HEADER_SESSION, "%" PRIu64, self->session_id);
 	compy_respond_ok(ctx);
 
+	/* Backdate last_rtcp so the first SR fires RSD_SR_FIRST_US after
+	 * PLAY, not a full interval. Here and not with the deferred flags:
+	 * the send thread, which may still be in a frame from before a
+	 * PAUSE, reads and writes it under write_lock, which dispatch holds. */
+	int64_t sr_base = rss_timestamp_us() - (RSD_SR_INTERVAL_US - RSD_SR_FIRST_US);
+	self->video.last_rtcp = sr_base;
+	self->audio.last_rtcp = sr_base;
+
 	/* Defer flag-setting until after compy_dispatch returns and
 	 * write_lock is released — avoids lock-order inversion with
 	 * clients_lock (reader threads hold clients_lock → write_lock). */
@@ -1604,23 +1612,17 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 		if (client->play_pending) {
 			client->play_pending = false;
 			pthread_mutex_lock(&client->srv->clients_lock);
-			/* Backdate last_rtcp so the first SR fires
-			 * RSD_SR_FIRST_US after PLAY, not a full interval. */
-			int64_t sr_base =
-				rss_timestamp_us() - (RSD_SR_INTERVAL_US - RSD_SR_FIRST_US);
 			if (client->video.nal || client->video.jpeg) {
 				client->waiting_keyframe = (client->video.jpeg == NULL);
 				client->video_ts_base_set = false;
 				client->audio_ts_base_set = false;
 				client->video_ts_rand = client->play_video_ts_rand;
 				atomic_store(&client->video.playing, true);
-				client->video.last_rtcp = sr_base;
 				client->video_read_seq = 0;
 			}
 			if (client->audio.rtp) {
 				client->audio_ts_rand = client->play_audio_ts_rand;
 				atomic_store(&client->audio.playing, true);
-				client->audio.last_rtcp = sr_base;
 			}
 			pthread_mutex_unlock(&client->srv->clients_lock);
 
