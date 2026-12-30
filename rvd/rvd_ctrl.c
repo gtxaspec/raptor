@@ -2106,9 +2106,11 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 						   "need width and height (32-4096)");
 		}
 
-		/* Even dimensions required by encoder */
-		w = (w + 1) & ~1;
-		h = (h + 1) & ~1;
+		/* Width a multiple of 16 (the T30 encoder refuses anything else),
+		 * height even. Rounded down, so a size up to the sensor's stays
+		 * within it. */
+		w &= ~15;
+		h &= ~1;
 
 		if ((int)st->streams[chn].enc_cfg.width == w &&
 		    (int)st->streams[chn].enc_cfg.height == h) {
@@ -2117,6 +2119,13 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		if (st->streams[chn].is_extra)
 			return extra_set_resolution(st, chn, w, h, resp, resp_size);
+
+		/* The scalers only shrink; a larger size fails deep in teardown
+		 * (T30X: libimp cannot allocate the buffer and rvd dies). */
+		if (st->streams[chn].src_w > 0 && st->streams[chn].src_h > 0 &&
+		    (w > st->streams[chn].src_w || h > st->streams[chn].src_h))
+			return rss_ctrl_resp_error(resp, resp_size, "larger than the sensor");
+
 		bool extras_off = extras_step_aside(st);
 
 		/* Save old config for rollback */
@@ -2126,6 +2135,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		int old_fs_h = st->streams[chn].fs_cfg.height;
 		int old_sc_w = st->streams[chn].fs_cfg.scaler.out_width;
 		int old_sc_h = st->streams[chn].fs_cfg.scaler.out_height;
+		bool old_sc_en = st->streams[chn].fs_cfg.scaler.enable;
 
 		int jpeg = find_jpeg_for_video_ctrl(st, chn);
 		bool has_ivs =
@@ -2157,9 +2167,18 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		st->streams[chn].enc_cfg.height = h;
 		st->streams[chn].fs_cfg.width = w;
 		st->streams[chn].fs_cfg.height = h;
-		if (st->streams[chn].fs_cfg.scaler.enable) {
-			st->streams[chn].fs_cfg.scaler.out_width = w;
-			st->streams[chn].fs_cfg.scaler.out_height = h;
+		/*
+		 * Same rule as pipeline init: the scaler runs whenever the stream
+		 * differs from the sensor. A full-size main stream starts without
+		 * one, so shrinking it must turn the scaler on or the channel
+		 * gets the whole sensor frame in a smaller buffer.
+		 */
+		rvd_stream_t *rs = &st->streams[chn];
+		if (rs->src_w > 0 && rs->src_h > 0)
+			rs->fs_cfg.scaler.enable = w != rs->src_w || h != rs->src_h;
+		if (rs->fs_cfg.scaler.enable) {
+			rs->fs_cfg.scaler.out_width = w;
+			rs->fs_cfg.scaler.out_height = h;
 		}
 		RSS_INFO("set-resolution: channel %d → %dx%d", chn, w, h);
 
@@ -2185,11 +2204,15 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			st->streams[chn].fs_cfg.height = old_fs_h;
 			st->streams[chn].fs_cfg.scaler.out_width = old_sc_w;
 			st->streams[chn].fs_cfg.scaler.out_height = old_sc_h;
+			st->streams[chn].fs_cfg.scaler.enable = old_sc_en;
 			/* Restore FS scaler and attempt re-init with old config */
 			RSS_HAL_CALL(st->ops, fs_set_channel_attr, st->hal_ctx,
 				     st->streams[chn].fs_chn, &st->streams[chn].fs_cfg);
 			if (rvd_stream_init(st, chn) == RSS_OK) {
 				rvd_stream_start(st, chn);
+				/* its JPEG was deinited above and still has the old size */
+				if (jpeg >= 0 && rvd_stream_init(st, jpeg) == RSS_OK)
+					rvd_stream_start(st, jpeg);
 				if (has_ivs)
 					ivs_thread_start(st);
 			} else if (has_ivs) {
@@ -2208,7 +2231,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		}
 
 		/* Start streams first, then IVS (SDK requires FS streaming) */
-		rvd_stream_start(st, chn);
+		int start_ret = rvd_stream_start(st, chn);
 		if (jpeg >= 0 && st->streams[jpeg].ring)
 			rvd_stream_start(st, jpeg);
 		if (has_ivs)
@@ -2219,6 +2242,11 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		/* Persist config only after successful restart */
 		rss_config_set_int(st->cfg, st->streams[chn].cfg_sect, "width", w);
 		rss_config_set_int(st->cfg, st->streams[chn].cfg_sect, "height", h);
+		if (start_ret != RSS_OK) {
+			RSS_ERROR("set-resolution: channel %d did not start at %dx%d: %d", chn, w,
+				  h, start_ret);
+			return rss_ctrl_resp_error(resp, resp_size, "stream start failed");
+		}
 		RSS_INFO("set-resolution: channel %d → %dx%d complete", chn, w, h);
 		return rss_ctrl_resp_ok(resp, resp_size);
 	}

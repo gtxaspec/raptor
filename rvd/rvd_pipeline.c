@@ -319,7 +319,6 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
 	bool multi = st->sensor_count > 1;
-	int ret;
 
 	const char *img = "image";
 	int max_again = rss_config_get_int(cfg, img, "max_again", 160);
@@ -368,14 +367,12 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
 	st->isp_mode = RSS_ISP_DAY;
-	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
 	RSS_HAL_CALL(st->ops, isp_set_vflip, st->hal_ctx, vflip);
 
 	RSS_DEBUG("  max_again=%d max_dgain=%d wdr=%d", max_again, max_dgain, wdr);
-	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d bypass=%d", hflip, vflip, antiflicker,
-		  ret == RSS_OK);
+	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d", hflip, vflip, antiflicker);
 }
 
 #undef IMG_KNOB
@@ -671,6 +668,12 @@ static void load_stream_config(rss_config_t *cfg, const char *section, rvd_strea
 	s->nr_vbs_auto = (s->fs_cfg.nr_vbs <= 0);
 	if (s->nr_vbs_auto)
 		s->fs_cfg.nr_vbs = 2;
+
+	/* Encode only while the ring has a reader. Off unless asked: most
+	 * consumers expect the stream to run. Extra streams default to on. */
+	s->on_demand = rss_config_get_bool(cfg, section, "on_demand", false);
+	int linger = rss_config_get_int(cfg, section, "linger", 5);
+	s->linger_ms = linger > 0 ? (uint32_t)linger * 1000u : 0;
 
 	/* Encoder config */
 	s->enc_cfg = (rss_video_config_t){
@@ -1084,9 +1087,19 @@ int rvd_pipeline_init(rvd_state_t *st)
 			osd_pool = st->osd_pool_override;
 		if (osd_pool < 448 * 1024)
 			osd_pool = 448 * 1024;
+		/* A camera without OSD still pays for the floor, twice on SoCs
+		 * with an ISP OSD: small boards set the size themselves. */
+		int pool_kb = rss_config_get_int(cfg, "osd", "pool_kb", 0);
+		if (pool_kb > 0)
+			osd_pool = (uint32_t)pool_kb * 1024;
 		osd_pool = (osd_pool + 0xFFFFu) & ~0xFFFFu;
 		RSS_HAL_CALL(st->ops, osd_set_pool_size, st->hal_ctx, osd_pool);
 		RSS_DEBUG("osd pool: %u KB", osd_pool / 1024);
+
+		int enc_kb = rss_config_get_int(cfg, "system", "enc_pool_kb", 0);
+		if (enc_kb > 0)
+			RSS_HAL_CALL(st->ops, enc_set_pool_size, st->hal_ctx,
+				     (uint32_t)enc_kb * 1024);
 	}
 
 	/* ── 4. Init HAL (brings up ISP + sensor(s)) ── */
@@ -1515,11 +1528,6 @@ int rvd_pipeline_init(rvd_state_t *st)
 				x->is_extra = true;
 				x->extra_slot = st->extra_count;
 				x->on_demand = rss_config_get_bool(cfg, sect, "on_demand", true);
-				/* A viewer that reconnects or reconfigures comes back
-				 * within seconds; keeping the encoder warm that long
-				 * spares it a stop/start and a fresh IDR wait. */
-				int linger = rss_config_get_int(cfg, sect, "linger", 5);
-				x->linger_ms = linger > 0 ? (uint32_t)linger * 1000u : 0;
 				/* An OSD needs a group of its own. Past the SoC's last
 				 * one, creating it fails (T41: 4 groups), so extras go
 				 * without unless asked and a group is there. */
@@ -1566,6 +1574,9 @@ int rvd_pipeline_init(rvd_state_t *st)
 			if (st->streams[i].is_jpeg)
 				continue;
 			rss_fs_config_t *fs = &st->streams[i].fs_cfg;
+
+			st->streams[i].src_w = sensor_w;
+			st->streams[i].src_h = sensor_h;
 
 			/* In multi-sensor mode, ISP reports sensor resolution as 0x0 at
 			 * framesource creation time. Enable crop on main streams (full res)
@@ -1749,6 +1760,27 @@ static int find_video_group(rvd_state_t *st, int fs_chn)
 			return st->streams[v].chn;
 	}
 	return -1;
+}
+
+/* Encoder output SHM (refmode_shm, old-SDK VPU) of one stream */
+static void enc_shm_release(rvd_state_t *st, int idx)
+{
+	rvd_stream_t *s = &st->streams[idx];
+
+	if (st->enc_shm_addr[idx]) {
+		munmap(st->enc_shm_addr[idx], st->enc_shm_size[idx]);
+		st->enc_shm_addr[idx] = NULL;
+		st->enc_shm_size[idx] = 0;
+
+		char shm_name[64], full_shm[128];
+		rvd_ring_name(s->sensor_idx, s->ring_type, shm_name, sizeof(shm_name));
+		snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
+		shm_unlink(full_shm);
+	}
+	if (st->enc_shm_fd[idx] >= 0) {
+		close(st->enc_shm_fd[idx]);
+		st->enc_shm_fd[idx] = -1;
+	}
 }
 
 int rvd_stream_init(rvd_state_t *st, int idx)
@@ -2129,6 +2161,7 @@ fail_enc_reg:
 fail_enc_chn:
 	if (!s->is_jpeg)
 		RSS_HAL_CALL(st->ops, enc_destroy_group, st->hal_ctx, s->chn);
+	enc_shm_release(st, idx);
 	return ret;
 }
 
@@ -2206,21 +2239,7 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 	if (!s->is_jpeg)
 		RSS_HAL_CALL(st->ops, enc_destroy_group, st->hal_ctx, s->chn);
 
-	/* Cleanup encoder SHM (refmode) */
-	if (st->enc_shm_addr[idx]) {
-		munmap(st->enc_shm_addr[idx], st->enc_shm_size[idx]);
-		st->enc_shm_addr[idx] = NULL;
-		st->enc_shm_size[idx] = 0;
-
-		char shm_name[64], full_shm[128];
-		rvd_ring_name(s->sensor_idx, s->ring_type, shm_name, sizeof(shm_name));
-		snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
-		shm_unlink(full_shm);
-	}
-	if (st->enc_shm_fd[idx] >= 0) {
-		close(st->enc_shm_fd[idx]);
-		st->enc_shm_fd[idx] = -1;
-	}
+	enc_shm_release(st, idx);
 
 	RSS_DEBUG("stream%d deinit complete", idx);
 }
@@ -2230,6 +2249,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 	rvd_stream_t *s = &st->streams[idx];
 
 	s->started_us = rss_timestamp_us();
+	s->fs_enable_failed = false;
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start
 	 * encoder here — the encoder thread handles start/stop based on
@@ -2247,8 +2267,14 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 		}
 		s->enabled = false;
 	} else {
-		if (!s->is_jpeg)
-			RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, s->fs_chn);
+		if (!s->is_jpeg) {
+			int fret = RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, s->fs_chn);
+			/* e.g. a one-buffer-schedule channel refusing nr_vbs 2 */
+			if (fret != RSS_OK && fret != RSS_ERR_NOTSUP) {
+				RSS_WARN("stream%d: framesource enable failed: %d", idx, fret);
+				s->fs_enable_failed = true;
+			}
+		}
 		int start_ret = RSS_HAL_CALL(st->ops, enc_start, st->hal_ctx, s->chn);
 		if (start_ret != RSS_OK && start_ret != RSS_ERR_NOTSUP) {
 			RSS_ERROR("stream%d: encoder start failed: %d", idx, start_ret);

@@ -39,6 +39,127 @@ start_daemon() {
 	fi
 }
 
+# Mainline kernels carry no patched g_webcam: the gadget is built through
+# configfs with the formats rwc expects (MJPEG 1 and H.264 2, 1080p 1 and
+# 360p 2) and streams isochronously.
+GADGET=/sys/kernel/config/usb_gadget/webcam
+
+configfs_webcam() {
+	m=/lib/modules/$(uname -r)/kernel/drivers/usb/gadget
+	! ls $m/legacy/g_webcam.ko* >/dev/null 2>&1 && ls $m/function/usb_f_uvc.ko* >/dev/null 2>&1
+}
+
+# The largest size with the sensor's shape inside $3x$4: rvd scales, so another
+# shape would stretch the picture. Width in steps of 16.
+fit_size() {
+	if [ $1 -le $3 ] && [ $2 -le $4 ]; then
+		echo $1 $2
+	elif [ $(($1 * $4)) -ge $(($2 * $3)) ]; then
+		echo $3 $(($2 * $3 / $1 / 2 * 2))
+	else
+		echo $(($1 * $4 / $2 / 16 * 16)) $4
+	fi
+}
+
+# Fit stream $1, now $4 ("W H"), into a USB frame of at most $2x$3, unless
+# configured. True if the config changed.
+stream_size() {
+	[ -n "$(raptorctl config get $1 width 2>/dev/null | grep -x '[0-9][0-9]*')" ] && return 1
+	size=$(fit_size $SENSOR_W $SENSOR_H $2 $3)
+	[ "$size" = "$4" ] && return 1
+	set -- $1 $size
+	raptorctl config set $1 width $2 >/dev/null
+	raptorctl config set $1 height $3 >/dev/null
+}
+
+# What rvd really puts into ring $1, the descriptor has to say exactly that
+ring_size() {
+	timeout 5 ringdump $1 2>&1 | sed -n 's/.*Size: *\([0-9]*\)x\([0-9]*\).*/\1 \2/p' | head -n 1
+}
+
+webcam_gadget_up() {
+	mp=$(raptorctl config get webcam maxpacket 2>/dev/null | tr -d '\r\n')
+	config_bool webcam console true && console=1
+	config_bool webcam audio true && ls /lib/modules/$(uname -r)/kernel/drivers/usb/gadget/function/usb_f_uac1.ko* >/dev/null 2>&1 && audio=1
+	modprobe usb_f_uvc 2>/dev/null
+	modprobe libcomposite 2>/dev/null
+	mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+	F=$GADGET/functions/uvc.usb0
+	mkdir -p $GADGET && cd $GADGET || return 1
+	echo 0x1d6b >idVendor
+	echo 0x0102 >idProduct
+	echo 0x0200 >bcdUSB
+	mkdir -p strings/0x409 configs/c.1/strings/0x409
+	echo thingino >strings/0x409/manufacturer
+	echo "Thingino webcam" >strings/0x409/product
+	echo UVC >configs/c.1/strings/0x409/configuration
+	echo 250 >configs/c.1/MaxPower
+	mkdir -p $F/control/header/h
+	[ -n "$console" ] && mkdir -p functions/acm.usb0
+	if [ -n "$audio" ]; then
+		modprobe usb_f_uac1 2>/dev/null
+		mkdir -p functions/uac1.usb0
+		echo 0 >functions/uac1.usb0/c_chmask
+		echo 1 >functions/uac1.usb0/p_chmask
+		echo 16000 >functions/uac1.usb0/p_srate
+		echo 2 >functions/uac1.usb0/p_ssize
+	fi
+	ln -s $F/control/header/h $F/control/class/fs/h
+	ln -s $F/control/header/h $F/control/class/ss/h
+	M=$F/streaming/mjpeg/m
+	H=$F/streaming/framebased/h
+	mkdir -p $H
+	printf 'H264\000\000\020\000\200\000\000\252\000\070\233\161' >$H/guidFormat
+	# the two frame names are only labels: 1 is stream0, 2 is stream1
+	main=$(ring_size main)
+	sub=$(ring_size sub)
+	for f in "f1080 ${main:-1920 1080}" "f360 ${sub:-640 360}"; do
+		set -- $f
+		mkdir -p $M/$1 $H/$1
+		for d in $M/$1 $H/$1; do
+			echo $2 >$d/wWidth
+			echo $3 >$d/wHeight
+			echo 333333 >$d/dwDefaultFrameInterval
+			case $d in
+				$H/*) echo 333333 >$d/dwFrameInterval ;;
+				*) echo '333333
+400000
+666666' >$d/dwFrameInterval ;;
+			esac
+			echo 1000000 >$d/dwMinBitRate
+			echo 400000000 >$d/dwMaxBitRate
+		done
+		echo $(($2 * $3 * 2)) >$M/$1/dwMaxVideoFrameBufferSize
+		echo 0 >$H/$1/dwBytesPerLine
+	done
+	mkdir -p $F/streaming/header/h
+	ln -s $M $F/streaming/header/h/m
+	ln -s $H $F/streaming/header/h/h
+	for c in fs hs ss; do
+		ln -s $F/streaming/header/h $F/streaming/class/$c/h
+	done
+	echo ${mp:-1024} >$F/streaming_maxpacket
+	ln -s $F configs/c.1/
+	[ -n "$console" ] && ln -s functions/acm.usb0 configs/c.1/
+	[ -n "$audio" ] && ln -s functions/uac1.usb0 configs/c.1/
+	ls /sys/class/udc | head -1 >UDC
+	cd /
+}
+
+webcam_gadget_down() {
+	[ -d $GADGET ] || return 0
+	F=$GADGET/functions/uvc.usb0
+	echo "" >$GADGET/UDC
+	rm -f $GADGET/configs/c.1/uvc.usb0 $GADGET/configs/c.1/acm.usb0 $GADGET/configs/c.1/uac1.usb0
+	for c in fs hs ss; do rm -f $F/streaming/class/$c/h; done
+	rm -f $F/streaming/header/h/m $F/streaming/header/h/h
+	rm -f $F/control/class/fs/h $F/control/class/ss/h
+	rmdir $GADGET/configs/c.1/strings/0x409 $GADGET/configs/c.1
+	rmdir $F/streaming/mjpeg/m/* $F/streaming/framebased/h/* 2>/dev/null
+	rmdir $F/streaming/header/h $F/streaming/mjpeg/m $F/streaming/framebased/h
+	rmdir $F/control/header/h $F $GADGET/functions/acm.usb0 $GADGET/functions/uac1.usb0 $GADGET/strings/0x409 $GADGET
+}
+
 # Map daemon name to config section
 daemon_section() {
 	case $1 in
@@ -76,7 +197,10 @@ start() {
 	mkdir -p "$RUNDIR"
 
 	# RVD must start first -- it creates SHM rings
-	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+	# newer schedulers give a busy task the same share as the video
+	case "$(uname -r)" in 3.*|4.*) rvd_nice="" ;; *) rvd_nice="-N -10" ;; esac
+	# shellcheck disable=SC2086
+	start-stop-daemon -S -b $rvd_nice -x /usr/bin/rvd -- -c "$CONF"
 	printf "  %-4s started\n" "rvd"
 
 	# Wait for main ring (up to 5 seconds)
@@ -89,6 +213,30 @@ start() {
 	if [ ! -e ${SHMDIR}/rss_ring_main ]; then
 		printf "  rvd  FAILED (no ring after 5s)\n"
 		exit 1
+	fi
+
+	# Unconfigured, stream0 has the sensor's size, which only now is known
+	if config_bool "webcam" "enabled" "false" && configfs_webcam &&
+		set -- $(ring_size main) && [ -n "$2" ]; then
+		SENSOR_W=$1 SENSOR_H=$2 resize=""
+		stream_size stream0 1920 1080 "$1 $2" && resize=1
+		stream_size stream1 640 360 "$(ring_size sub)" && resize=1
+		if [ -n "$resize" ]; then
+			start-stop-daemon -K -x /usr/bin/rvd >/dev/null 2>&1
+			i=0
+			while pidof rvd >/dev/null && [ $i -lt 100 ]; do
+				usleep 100000
+				i=$((i + 1))
+			done
+			rm -f ${SHMDIR}/rss_ring_main ${SHMDIR}/rss_ring_sub
+			# shellcheck disable=SC2086
+			start-stop-daemon -S -b $rvd_nice -x /usr/bin/rvd -- -c "$CONF"
+			i=0
+			while [ $i -lt 50 ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
+				usleep 100000
+				i=$((i + 1))
+			done
+		fi
 	fi
 
 	# Audio: preload libimp-nodbg if available to avoid competing IMP debug thread
@@ -109,7 +257,9 @@ start() {
 
 	# USB webcam: load gadget, switch to device mode, start RWC
 	if config_bool "webcam" "enabled" "false" && [ -x /usr/bin/rwc ]; then
-		if ! lsmod 2>/dev/null | grep -q g_webcam; then
+		if configfs_webcam; then
+			[ -d $GADGET ] || webcam_gadget_up
+		elif ! lsmod 2>/dev/null | grep -q g_webcam; then
 			modprobe g_webcam 2>/dev/null
 			sleep 1
 			usb-role -m device 2>/dev/null
@@ -120,13 +270,41 @@ start() {
 			fi
 		fi
 		start_daemon rwc
-		while :; do
-			setsid /sbin/getty -n -l /bin/sh ttyGS0 0 vt100
-			sleep 1
-		done &
+		if config_bool webcam console true && { ! configfs_webcam || [ -e /sys/class/tty/ttyGS0 ]; }; then
+			(
+				while :; do
+					setsid /sbin/getty -n -l /bin/sh ttyGS0 0 vt100
+					sleep 1
+				done
+			) &
+			echo $! >"$RUNDIR/getty.pid"
+		fi
 	fi
 
 	echo "Done."
+}
+
+# Wait up to $2 tenths of a second for a process to exit
+wait_exit() {
+	i=0
+	while [ $i -lt "$2" ] && kill -0 "$1" 2>/dev/null; do
+		usleep 100000
+		i=$((i + 1))
+	done
+	! kill -0 "$1" 2>/dev/null
+}
+
+stop_daemon() {
+	pid=$(pidof "$1") || return
+	kill "$pid" 2>/dev/null
+	if wait_exit "$pid" 30; then
+		printf "  %-4s stopped\n" "$1"
+		return
+	fi
+	kill -9 "$pid" 2>/dev/null
+	# it still holds the ISP and the sensor until it is gone
+	wait_exit "$pid" 50
+	printf "  %-4s killed\n" "$1"
 }
 
 stop() {
@@ -134,14 +312,22 @@ stop() {
 
 	# Stop consumers first, then producer (RVD) last
 	for d in rsr rsp rwc rwd rmd rmr ric rhd rsd rod rad rvd; do
-		if pidof $d >/dev/null 2>&1; then
-			start-stop-daemon -K -x /usr/bin/$d 2>/dev/null
-			printf "  %-4s stopped\n" "$d"
-		fi
+		stop_daemon $d
 	done
 
+	# Stop the USB serial login
+	if [ -f "$RUNDIR/getty.pid" ]; then
+		kill "$(cat "$RUNDIR/getty.pid")" 2>/dev/null
+		for p in $(pidof getty); do
+			grep -q ttyGS0 /proc/$p/cmdline 2>/dev/null && kill $p
+		done
+	fi
+
 	# Unload webcam gadget
-	if lsmod 2>/dev/null | grep -q g_webcam; then
+	if [ -d $GADGET ]; then
+		webcam_gadget_down
+		printf "  %-4s unloaded\n" "uvc"
+	elif lsmod 2>/dev/null | grep -q g_webcam; then
 		soft=$(find /sys/devices -name soft_connect -path "*/dwc2/*" 2>/dev/null | head -1)
 		[ -n "$soft" ] && echo disconnect >"$soft"
 		rmmod g_webcam 2>/dev/null

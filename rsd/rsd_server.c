@@ -193,6 +193,7 @@ static void remove_client(rsd_server_t *srv, rsd_client_t *client)
 	epoll_ctl(srv->epoll_fd, EPOLL_CTL_DEL, client->fd, NULL);
 	close(client->fd);
 
+	free(client->cw.batch);
 	free(client);
 }
 

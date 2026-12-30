@@ -32,7 +32,7 @@ jobs:
         run: |
           ./build-standalone.sh --static --libc=musl ${{ matrix.platform }}
           cp config/raptor.conf build/
-          cp rwd/webrtc.html rwd/share.html build/
+          cp rwd/webrtc.html build/
 
       - name: Upload binaries
         uses: actions/upload-artifact@v7
