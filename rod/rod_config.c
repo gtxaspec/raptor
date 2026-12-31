@@ -147,7 +147,6 @@ static void load_osd_section(const char *section, void *userdata)
 		e->receipt.accum_timeout = rss_config_get_int(cfg, section, "timeout", 0);
 		e->receipt.bg_color =
 			parse_color(rss_config_get_str(cfg, section, "bg_color", "0x80000000"));
-		e->receipt.input_fd = -1;
 		const char *source = rss_config_get_str(cfg, section, "source", "");
 		if (strcmp(source, "fifo") == 0) {
 			const char *dev = rss_config_get_str(cfg, section, "device", "");

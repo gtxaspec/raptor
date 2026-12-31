@@ -212,7 +212,6 @@ static int handle_add_element(rod_state_t *st, const char *cmd_json, char *resp,
 				e->receipt.max_lines = ROD_RECEIPT_MAX_LINES;
 			e->receipt.max_line_len = ROD_RECEIPT_MAX_LINE;
 			e->receipt.bg_color = 0x80000000;
-			e->receipt.input_fd = -1;
 
 			int ml = 0, mll = 0;
 			rss_json_get_int(cmd_json, "max_lines", &ml);
