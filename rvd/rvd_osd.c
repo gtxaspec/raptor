@@ -180,6 +180,72 @@ static bool create_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	return true;
 }
 
+/* False if the region keeps its size: a region of the ISP OSD cannot change it. */
+static bool resize_region(rvd_state_t *st, int s, rvd_osd_region_t *reg, uint32_t w, uint32_t h)
+{
+	uint8_t *buf = calloc(1, (size_t)w * h * 4);
+	if (!buf)
+		return false;
+
+	int stream_w = st->streams[s].enc_cfg.width;
+	int stream_h = st->streams[s].enc_cfg.height;
+	const char *pos_str = resolve_position(st->cfg, s, reg->name);
+	int x, y;
+	rvd_osd_calc_position(stream_w, stream_h, (int)w, (int)h, pos_str, &x, &y);
+
+	rss_osd_region_t attr = {
+		.type = RSS_OSD_PIC,
+		.x = x,
+		.y = y,
+		.width = (int)w,
+		.height = (int)h,
+		.bitmap_data = buf,
+		.bitmap_fmt = RSS_PIXFMT_BGRA,
+		.global_alpha_en = true,
+		.fg_alpha = 255,
+		.bg_alpha = 0,
+		.layer = reg->layer,
+	};
+	int ret;
+	if (STREAM_ISP_OSD(st, s)) {
+		int sensor = st->streams[s].sensor_idx;
+		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
+		ret = RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx, sensor,
+				   reg->hal_handle, chx, &attr);
+	} else {
+		int grp = st->streams[s].chn;
+		if (reg->shown)
+			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle, grp, 0,
+				     reg->layer + 1);
+		ret = RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, reg->hal_handle,
+				   &attr);
+		if (reg->shown)
+			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle, grp, 1,
+				     reg->layer + 1);
+	}
+	if (ret != RSS_OK) {
+		RSS_WARN("osd %d/%s: %ux%u -> %ux%u refused: %d", s, reg->name, reg->width,
+			 reg->height, w, h, ret);
+		free(buf);
+		return false;
+	}
+
+	RSS_DEBUG("osd %d/%s: resized %ux%u -> %ux%u at (%d,%d)", s, reg->name, reg->width,
+		  reg->height, w, h, x, y);
+	free(reg->local_buf);
+	reg->local_buf = buf;
+	reg->width = w;
+	reg->height = h;
+	return true;
+}
+
+/* Make room for uptime in the region of time. False if it has to have its own. */
+static bool widen_time(rvd_state_t *st, int s, rvd_osd_region_t *reg)
+{
+	int w = ((int)st->streams[s].enc_cfg.width - 2 * OSD_MARGIN + 1) & ~1;
+	return w <= (int)reg->width || resize_region(st, s, reg, (uint32_t)w, reg->height);
+}
+
 /*
  * Probe ROD SHM for a named region, get its dimensions.
  * Returns true if SHM exists and has valid dimensions.
@@ -286,20 +352,7 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 		bool is_uptime_merged = false;
 		if (strcmp(name, "uptime") == 0) {
 			rvd_osd_region_t *time_reg = rvd_osd_find_region(st, s, "time");
-			if (time_reg) {
-				int stream_w = st->streams[s].enc_cfg.width;
-				int merged_w = stream_w - 2 * OSD_MARGIN;
-				if (merged_w < (int)time_reg->width)
-					merged_w = (int)time_reg->width;
-				time_reg->width = ((uint32_t)merged_w + 1) & ~1u;
-				if (time_reg->local_buf) {
-					uint8_t *nb = calloc(1, (size_t)time_reg->width *
-									time_reg->height * 4);
-					if (nb) {
-						free(time_reg->local_buf);
-						time_reg->local_buf = nb;
-					}
-				}
+			if (time_reg && widen_time(st, s, time_reg)) {
 				reg->active = true;
 				reg->hal_handle = -1;
 				is_uptime_merged = true;
@@ -469,56 +522,7 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		    (shm_w != reg->width || shm_h != reg->height)) {
 			uint32_t new_w = (shm_w + 1) & ~1u;
 			uint32_t new_h = (shm_h + 1) & ~1u;
-			uint32_t old_w = reg->width;
-			uint32_t old_h = reg->height;
-			uint8_t *new_buf = calloc(1, (size_t)new_w * new_h * 4);
-			if (new_buf) {
-				free(reg->local_buf);
-				reg->local_buf = new_buf;
-				reg->width = new_w;
-				reg->height = new_h;
-
-				int stream_w = st->streams[s].enc_cfg.width;
-				int stream_h = st->streams[s].enc_cfg.height;
-				const char *pos_str = resolve_position(st->cfg, s, reg->name);
-				int x, y;
-				rvd_osd_calc_position(stream_w, stream_h, (int)new_w, (int)new_h,
-						      pos_str, &x, &y);
-
-				rss_osd_region_t attr = {
-					.type = RSS_OSD_PIC,
-					.x = x,
-					.y = y,
-					.width = (int)new_w,
-					.height = (int)new_h,
-					.bitmap_data = reg->local_buf,
-					.bitmap_fmt = RSS_PIXFMT_BGRA,
-					.global_alpha_en = true,
-					.fg_alpha = 255,
-					.bg_alpha = 0,
-					.layer = reg->layer,
-				};
-				if (STREAM_ISP_OSD(st, s)) {
-					int sensor = st->streams[s].sensor_idx;
-					int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
-					RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx,
-						     sensor, reg->hal_handle, chx, &attr);
-				} else {
-					int grp = st->streams[s].chn;
-					if (reg->shown)
-						RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx,
-							     reg->hal_handle, grp, 0,
-							     reg->layer + 1);
-					RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx,
-						     reg->hal_handle, &attr);
-					if (reg->shown)
-						RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx,
-							     reg->hal_handle, grp, 1,
-							     reg->layer + 1);
-				}
-				RSS_DEBUG("osd %s: resized %ux%u -> %ux%u at (%d,%d)", name, old_w,
-					  old_h, new_w, new_h, x, y);
-			}
+			resize_region(st, s, reg, new_w, new_h);
 		}
 	}
 
@@ -617,19 +621,10 @@ static void scan_new_shm(rvd_state_t *st, int s)
 		bool is_merged = false;
 		if (strcmp(name, "uptime") == 0) {
 			rvd_osd_region_t *treg = rvd_osd_find_region(st, s, "time");
-			if (treg) {
-				int sw = st->streams[s].enc_cfg.width;
-				int mw = sw - 2 * OSD_MARGIN;
-				if (mw > (int)treg->width) {
-					treg->width = ((uint32_t)mw + 1) & ~1u;
-					/* Reallocate time's local_buf for new width */
-					uint8_t *nb =
-						calloc(1, (size_t)treg->width * treg->height * 4);
-					if (nb) {
-						free(treg->local_buf);
-						treg->local_buf = nb;
-					}
-				}
+			if (treg && widen_time(st, s, treg)) {
+				/* It may be drawn on a change only */
+				if (treg->shm)
+					read_shm_and_push(st, s, treg);
 				reg->active = true;
 				reg->hal_handle = -1;
 				is_merged = true;

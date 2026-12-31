@@ -1,0 +1,327 @@
+/*
+ * The regions of a stream's elements. The real rvd_osd.c, included under other names
+ * because test_ctrl.c stands in for some of its functions.
+ */
+#include "greatest.h"
+
+#define rvd_osd_find_region   rgn_find_region
+#define rvd_osd_init_stream   rgn_init_stream
+#define rvd_osd_deinit_stream rgn_deinit_stream
+#define rvd_osd_set_privacy   rgn_set_privacy
+#define rvd_osd_privacy	      rgn_privacy /* not there yet: raptor#177 adds it */
+#define rvd_osd_check	      rgn_check
+#define rvd_osd_thread	      rgn_thread
+#include "../rvd/rvd_osd.c"
+
+/* The driver's side. Like the real ones it has only so many regions. */
+#define DRV_REGIONS 8
+static struct {
+	bool used[DRV_REGIONS];
+	bool shown[DRV_REGIONS];
+	bool grouped[DRV_REGIONS];
+	bool stored[DRV_REGIONS]; /* the ISP OSD's own note of what is on */
+	int layer[DRV_REGIONS];	  /* of the last show */
+	int w[DRV_REGIONS], h[DRV_REGIONS];
+	bool drawn[DRV_REGIONS]; /* the bitmap has something in it */
+	int refused;		 /* creations with every region in use */
+	int destroyed;
+	int bad; /* calls for a region that is not there */
+} drv;
+
+static int known(int handle)
+{
+	if (handle >= 0 && handle < DRV_REGIONS && drv.used[handle])
+		return RSS_OK;
+	drv.bad++;
+	return -1;
+}
+
+static int t_create(void *ctx, int *handle, const rss_osd_region_t *attr)
+{
+	(void)ctx;
+	for (int i = 0; i < DRV_REGIONS; i++) {
+		if (drv.used[i])
+			continue;
+		drv.used[i] = true;
+		drv.shown[i] = drv.stored[i] = drv.grouped[i] = false;
+		drv.w[i] = attr ? attr->width : 0;
+		drv.h[i] = attr ? attr->height : 0;
+		*handle = i;
+		return RSS_OK;
+	}
+	drv.refused++;
+	return RSS_ERR_NOMEM;
+}
+
+static int t_destroy(void *ctx, int handle)
+{
+	(void)ctx;
+	if (known(handle) != RSS_OK)
+		return -1;
+	if (drv.shown[handle] || drv.grouped[handle])
+		drv.bad++;
+	drv.used[handle] = false;
+	drv.destroyed++;
+	return RSS_OK;
+}
+
+static int t_register(void *ctx, int handle, int grp)
+{
+	(void)ctx;
+	(void)grp;
+	if (known(handle) == RSS_OK)
+		drv.grouped[handle] = true;
+	return RSS_OK;
+}
+
+static int t_unregister(void *ctx, int handle, int grp)
+{
+	(void)ctx;
+	(void)grp;
+	if (known(handle) == RSS_OK)
+		drv.grouped[handle] = false;
+	return RSS_OK;
+}
+
+static int t_attr(void *ctx, int handle, const rss_osd_region_t *attr)
+{
+	(void)ctx;
+	if (known(handle) != RSS_OK)
+		return -1;
+	drv.w[handle] = attr->width;
+	drv.h[handle] = attr->height;
+	drv.drawn[handle] = attr->bitmap_data && attr->bitmap_data[0];
+	return RSS_OK;
+}
+
+static int t_update(void *ctx, int handle, const uint8_t *data)
+{
+	(void)ctx;
+	if (known(handle) != RSS_OK)
+		return -1;
+	drv.drawn[handle] = data[0];
+	return RSS_OK;
+}
+
+static int t_show(void *ctx, int handle, int grp, int show, int layer)
+{
+	(void)ctx;
+	(void)grp;
+	if (known(handle) != RSS_OK)
+		return -1;
+	drv.shown[handle] = show;
+	drv.layer[handle] = layer;
+	return RSS_OK;
+}
+
+static int t_isp_create(void *ctx, int sensornum, int *handle)
+{
+	(void)sensornum;
+	return t_create(ctx, handle, NULL);
+}
+
+/* As the T32's libimp does it: a region cannot change its size, setting its attributes
+ * takes it off the list of what is on, unnoticed until the next call for any region,
+ * which has the ISP follow the list. */
+static int t_isp_attr(void *ctx, int sensornum, int handle, int chx, const rss_osd_region_t *attr)
+{
+	(void)sensornum;
+	(void)chx;
+	if (known(handle) != RSS_OK)
+		return -1;
+	if (drv.w[handle] && (drv.w[handle] != attr->width || drv.h[handle] != attr->height))
+		return -1;
+	drv.stored[handle] = false;
+	return t_attr(ctx, handle, attr);
+}
+
+static int t_isp_show(void *ctx, int sensornum, int handle, int show)
+{
+	(void)ctx;
+	(void)sensornum;
+	if (known(handle) != RSS_OK)
+		return -1;
+	drv.stored[handle] = show;
+	memcpy(drv.shown, drv.stored, sizeof(drv.shown));
+	return RSS_OK;
+}
+
+static int t_isp_destroy(void *ctx, int sensornum, int handle)
+{
+	if (t_isp_show(ctx, sensornum, handle, 0) != RSS_OK)
+		return -1;
+	return t_destroy(ctx, handle);
+}
+
+static rss_hal_ops_t t_ops = {
+	.osd_create_region = t_create,
+	.osd_destroy_region = t_destroy,
+	.osd_register_region = t_register,
+	.osd_unregister_region = t_unregister,
+	.osd_set_region_attr = t_attr,
+	.osd_update_region_data = t_update,
+	.osd_show_region = t_show,
+	.isp_osd_create_region = t_isp_create,
+	.isp_osd_destroy_region = t_isp_destroy,
+	.isp_osd_set_region_attr = t_isp_attr,
+	.isp_osd_show_region = t_isp_show,
+};
+
+/* The stream under test, one no ROD in the run renders for */
+#define S 3
+
+static rvd_state_t st;
+
+/* ROD's elements on the stream */
+static struct {
+	const char *name;
+	rss_osd_shm_t *shm;
+} rod[] = {{"note", NULL}, {"other", NULL}, {"privacy", NULL}, {"time", NULL}, {"uptime", NULL}};
+enum { NOTE, OTHER, PRIVACY, TIME, UPTIME, N_ELEM };
+
+static rss_osd_shm_t *render(const char *name)
+{
+	char shm_name[64];
+	snprintf(shm_name, sizeof(shm_name), "osd_%d_%s", S, name);
+	rss_osd_shm_t *shm = rss_osd_create(shm_name, 32, 16);
+	if (shm) {
+		memset(rss_osd_get_draw_buffer(shm), 0xff, 32 * 16 * 4);
+		rss_osd_publish(shm);
+	}
+	return shm;
+}
+
+static void add(int e)
+{
+	rod[e].shm = render(rod[e].name);
+}
+
+static void drop(int e)
+{
+	if (rod[e].shm)
+		rss_osd_destroy(rod[e].shm);
+	rod[e].shm = NULL;
+}
+
+/* ROD draws its texts anew every second */
+static void seconds(int n)
+{
+	for (int i = 0; i < n * 10; i++) {
+		for (int e = 0; e < N_ELEM; e++)
+			if (i % 10 == 0 && rod[e].shm)
+				rss_osd_publish(rod[e].shm);
+		rgn_check(&st);
+	}
+}
+
+/* Long enough for a rescan */
+#define SETTLE 12
+
+static rvd_osd_region_t *region(const char *name)
+{
+	return rgn_find_region(&st, S, name);
+}
+
+static bool shown(const char *name)
+{
+	rvd_osd_region_t *r = region(name);
+	return r && r->hal_handle >= 0 && drv.shown[r->hal_handle];
+}
+
+static int in_use(void)
+{
+	int n = 0;
+	for (int i = 0; i < DRV_REGIONS; i++)
+		n += drv.used[i];
+	return n;
+}
+
+static void up(bool isp)
+{
+	memset(&st, 0, sizeof(st));
+	memset(&drv, 0, sizeof(drv));
+	st.ops = &t_ops;
+	st.cfg = rss_config_load("/dev/null");
+	st.osd_enabled = true;
+	st.use_isp_osd = isp;
+	st.stream_count = S + 1;
+	for (int s = 0; s <= S; s++) {
+		st.streams[s].is_jpeg = s < S;
+		st.streams[s].chn = s;
+		st.streams[s].enc_cfg.width = 640;
+		st.streams[s].enc_cfg.height = 360;
+		snprintf(st.streams[s].cfg_sect, sizeof(st.streams[s].cfg_sect), "stream%d", s);
+		st.privacy_handles[s] = -1;
+	}
+	st.streams[S].fs_chn = RVD_FS_PER_SENSOR;
+	st.streams[S].sensor_idx = 1;
+	pthread_mutex_init(&st.osd_lock, NULL);
+	add(NOTE);
+	add(PRIVACY);
+	rgn_init_stream(&st, S);
+	seconds(SETTLE);
+}
+
+static enum greatest_test_res down(void)
+{
+	rgn_deinit_stream(&st, S);
+	ASSERT_EQm("a region outlived its stream", 0, in_use());
+	ASSERT_EQm("a call for a region that is not there", 0, drv.bad);
+	PASS();
+}
+
+/* After every test, a failed one too: SHM left behind would fail the next run */
+static void clean_up(void *arg)
+{
+	(void)arg;
+	rgn_deinit_stream(&st, S);
+	for (int e = 0; e < N_ELEM; e++)
+		drop(e);
+	rss_config_free(st.cfg);
+	pthread_mutex_destroy(&st.osd_lock);
+}
+
+/* The driver has to know how wide the time is when uptime moves in */
+TEST the_time_grows_for_uptime(void)
+{
+	up(false);
+	add(TIME);
+	seconds(SETTLE);
+	rvd_osd_region_t *r = region("time");
+	int narrow = drv.w[r->hal_handle];
+	add(UPTIME);
+	/* no new time meanwhile, as with update = change */
+	for (int i = 0; i < SETTLE * 10 && !region("uptime"); i++)
+		rgn_check(&st);
+	ASSERT(drv.w[r->hal_handle] > narrow);
+	ASSERTm("the time went blank", drv.drawn[r->hal_handle]);
+	seconds(SETTLE);
+	ASSERT_EQ(-1, region("uptime")->hal_handle);
+	ASSERT_EQ((int)r->width, drv.w[r->hal_handle]);
+	ASSERT_EQ((int)r->height, drv.h[r->hal_handle]);
+	ASSERT(shown("time"));
+	return down();
+}
+
+/* ... and one that cannot grow leaves uptime a region of its own */
+TEST an_isp_time_does_not_grow(void)
+{
+	up(true);
+	add(TIME);
+	seconds(SETTLE);
+	uint32_t w = region("time")->width;
+	add(UPTIME);
+	seconds(SETTLE);
+	ASSERT_EQ(w, region("time")->width);
+	ASSERT(region("uptime")->hal_handle >= 0);
+	ASSERT(shown("uptime"));
+	return down();
+}
+
+SUITE(osd_regions_suite)
+{
+	SET_TEARDOWN(clean_up, NULL);
+	RUN_TEST(the_time_grows_for_uptime);
+	RUN_TEST(an_isp_time_does_not_grow);
+	SET_TEARDOWN(NULL, NULL);
+}

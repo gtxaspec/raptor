@@ -31,6 +31,7 @@ extern SUITE(rsp_annexb_suite);
 extern SUITE(rsp_state_suite);
 extern SUITE(rsp_stall_suite);
 extern SUITE(ctrl_suite);
+extern SUITE(osd_regions_suite);
 extern SUITE(sign_suite);
 extern SUITE(storage_suite);
 extern SUITE(timelapse_suite);
@@ -88,6 +89,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(rsp_state_suite);
 	RUN_SUITE(rsp_stall_suite);
 	RUN_SUITE(ctrl_suite);
+	RUN_SUITE(osd_regions_suite);
 	RUN_SUITE(sign_suite);
 	RUN_SUITE(storage_suite);
 	RUN_SUITE(timelapse_suite);
