@@ -1688,9 +1688,22 @@ static bool audio_attach(rmr_state_t *st)
 		return false;
 	}
 	rss_ring_check_version(ring, "audio");
+	uint32_t codec = st->audio_codec, rate = st->audio_sample_rate;
+	uint32_t frame = st->audio_samples_per_frame, aot = st->audio_aot;
 	st->audio_ring = ring;
 	audio_ring_params(st, &si);
 	st->audio_idle_since_us = rss_timestamp_us();
+	if (rate == 0 || (codec == st->audio_codec && rate == st->audio_sample_rate &&
+			  frame == st->audio_samples_per_frame && aot == st->audio_aot))
+		return true;
+	/* rad is back with another format, and a file's audio track is fixed
+	 * when it is opened. The open files now count as having no track: they
+	 * take no frame of the new format, and end as such files do. */
+	RSS_DEBUG("audio format changed, the open files end");
+	for (int i = 0; i < st->track_count; i++) {
+		st->tracks[i].seg_audio = false;
+		st->tracks[i].clip_audio = false;
+	}
 	return true;
 }
 

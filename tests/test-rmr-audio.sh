@@ -14,8 +14,9 @@
 # A killed rad leaves the file of its ring behind, and rmr attaches that again
 # every few seconds. create_rings --audio-only, killed with SIGKILL, stands in
 # for it. Checks: the dead ring's last frame is not taken for sound, the dead
-# ring cuts no file and asks for no keyframe, and a clip opened over it gets
-# its first sound beside the picture once rad is back.
+# ring cuts no file and asks for no keyframe, a clip opened over it gets its
+# first sound beside the picture once rad is back, and after rad comes back
+# with another format no file has sound of two formats.
 #
 # Runs in a private user, mount and network namespace (own /dev/shm, /run).
 # Requires: asan-out (./build-asan.sh), python3, ffprobe.
@@ -272,6 +273,19 @@ segments() { find "$WORK/$LEG" -path '*/clips' -prune -o -name '*.mp4' -print | 
 clips() { find "$WORK/$LEG/clips" -name '*.mp4' | sort; }
 newest_clip() { clips | tail -1; }
 
+# "codec rate sizes" of a file's audio track: every size its packets have. The
+# producer's frames are all of one size, another for each codec.
+audio_fmt() {
+	ffprobe -v quiet -select_streams a:0 -show_entries stream=codec_name,sample_rate \
+		-show_entries packet=size -of json "$1" |
+		python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+s = (d.get("streams") or [{}])[0]
+sizes = sorted({int(p["size"]) for p in d.get("packets", [])})
+print(s.get("codec_name"), s.get("sample_rate"), ",".join(map(str, sizes)))'
+}
+
 make_clip() { # seconds: records one and waits until it is closed
 	ctl start > /dev/null
 	wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
@@ -436,6 +450,37 @@ clip_while_rad_is_down() {
 	return 0
 }
 in_time clip_while_rad_is_down
+
+leg_rad rad-changes-format
+wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+sleep 7
+ctl start > /dev/null
+wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
+SEG=$(st_get "d['file']")
+CLIP=$(st_get "d['tracks'][0]['clip']")
+sleep 2
+rad_kill
+wait_log 6 "audio ring idle" || fail "$LEG: rmr kept the dead ring"
+rad_back opus # while rmr has the ring closed; before that is as good
+wait_for 10 "d['frames'] > 0 and d['file'] not in ('', '$SEG') and d['tracks'][0]['clip'] not in ('', '$CLIP')" &&
+	pass "files with a track of the old format give way to new ones" ||
+	fail "still in the files of the old format"
+sleep 3
+ctl stop > /dev/null
+wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+sleep 0.5
+leg_end
+MIXED=
+for f in $(segments) $(clips); do
+	case "$(audio_fmt "$f")" in *,*) MIXED="$MIXED $(basename "$f"): $(audio_fmt "$f")" ;; esac
+done
+[ -z "$MIXED" ] && pass "no file has sound of two formats" || fail "two formats in one file:$MIXED"
+[ "$(audio_fmt "$SEG") / $(audio_fmt "$CLIP")" = "pcm_s16be 16000 640 / pcm_s16be 16000 640" ] &&
+	pass "the old files keep their format" ||
+	fail "old files: $(audio_fmt "$SEG") / $(audio_fmt "$CLIP")"
+NEW="$(audio_fmt "$(segments | tail -1)") / $(audio_fmt "$(newest_clip)")"
+[ "$NEW" = "opus 48000 80 / opus 48000 80" ] && pass "the new files have the new one" ||
+	fail "new files: $NEW"
 
 leg audio-off continuous false
 T0=$(date +%s%N)
