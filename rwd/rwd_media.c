@@ -1139,7 +1139,7 @@ void *rwd_audio_reader_thread(void *arg)
 #ifdef RAPTOR_AAC
 	uint8_t audio_profile = 0; /* ring header AAC object type; 5 = HE (SBR) */
 #endif
-	int64_t audio_ts_epoch = 0;
+	int64_t audio_ts_epoch = 0; /* kept over a reopen: the next RAD has the same clock */
 	uint8_t audio_buf[4096];
 	uint8_t transcode_out[1024]; /* max Opus or PCMU frame output */
 	uint64_t last_write_seq = 0;
@@ -1185,7 +1185,6 @@ void *rwd_audio_reader_thread(void *arg)
 			audio_profile = ahdr->profile;
 #endif
 			srv->audio_read_seq = ahdr->write_seq;
-			audio_ts_epoch = 0;
 			last_write_seq = 0;
 			idle_count = 0;
 			pcm_accum_fill = 0;
@@ -1398,6 +1397,16 @@ void *rwd_audio_reader_thread(void *arg)
 			ret = rss_ring_read(srv->audio_ring, &read_seq, audio_buf,
 					    sizeof(audio_buf), &length, &meta);
 			if (ret == RSS_EOVERFLOW) {
+				/* One that does not move the position is not a lap:
+				 * RAD was killed and the next one recreated the ring.
+				 * Its first frame comes after its stream info. */
+				if (read_seq == srv->audio_read_seq &&
+				    rss_ring_get_header(srv->audio_ring)->write_seq > 0) {
+					RSS_INFO("media: audio ring recreated, reopening");
+					rss_ring_close(srv->audio_ring);
+					srv->audio_ring = NULL;
+					break;
+				}
 				srv->audio_read_seq = read_seq;
 				break;
 			}

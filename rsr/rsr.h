@@ -45,6 +45,7 @@ typedef struct {
 	bool video_pts_set;
 	bool audio_pts_set;
 	uint64_t video_pts_base;
+	uint64_t video_pts_last;
 	uint64_t audio_pts_base;
 	uint64_t frames_sent;
 	uint64_t bytes_sent;

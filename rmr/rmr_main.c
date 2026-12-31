@@ -1343,6 +1343,7 @@ static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
 	/* DTS from ring timestamp */
 	if (t->v_ts_base < 0)
 		t->v_ts_base = meta->timestamp;
+	t->v_ts_last = meta->timestamp;
 	int64_t v_dts = (meta->timestamp - t->v_ts_base) * 90 / 1000;
 
 	rmr_video_sample_t vs = {
@@ -1639,6 +1640,9 @@ static void audio_write_tracks(rmr_state_t *st, const uint8_t *data, uint32_t le
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
 		if (t->mux) {
+			if (t->a_dts < 0) /* beside the picture */
+				t->a_dts = (t->v_ts_last - t->v_ts_base) * st->audio_sample_rate /
+					   1000000;
 			t->a_dts = steer_audio_dts(t->a_dts, ts, &t->a_ts_base, samples,
 						   st->audio_sample_rate);
 			rmr_audio_sample_t as = {
@@ -1668,8 +1672,14 @@ static int audio_service(rmr_state_t *st)
 			return 0;
 		rss_ring_check_version(st->audio_ring, "audio");
 		audio_ring_params(st);
-		/* Start reading from current position (skip stale frames) */
-		st->audio_read_seq = atomic_load(&rss_ring_get_header(st->audio_ring)->write_seq);
+		/* Skip stale frames; the newest may be the last of a RAD that is gone */
+		st->audio_read_seq =
+			atomic_load(&rss_ring_get_header(st->audio_ring)->write_seq) + 1;
+		/* A segment without sound so far gets it beside the picture, not at 0.
+		 * Video is not stamped from RAD's clock on every platform. */
+		for (int i = 0; i < st->track_count; i++)
+			if (st->tracks[i].a_ts_base < 0)
+				st->tracks[i].a_dts = -1;
 		st->audio_last_ws = 0;
 		st->audio_idle_since_us = now;
 		RSS_DEBUG("audio ring attached (late): codec=%u rate=%u frame_samples=%u aot=%u",
@@ -1681,8 +1691,20 @@ static int audio_service(rmr_state_t *st)
 	while (n < AUDIO_READ_BURST) {
 		uint32_t alen;
 		rss_ring_slot_t ameta;
+		uint64_t pre_seq = st->audio_read_seq;
 		int ret = rss_ring_read(st->audio_ring, &st->audio_read_seq, st->audio_buf,
 					sizeof(st->audio_buf), &alen, &ameta);
+		if (ret == RSS_EOVERFLOW && st->audio_read_seq == pre_seq &&
+		    rss_ring_get_header(st->audio_ring)->write_seq > 0) {
+			/* Not a lap, which moves the position: RAD was killed and
+			 * the next one recreated the ring. Its first frame comes
+			 * after its stream info. */
+			RSS_DEBUG("audio ring recreated, reopening");
+			rss_ring_close(st->audio_ring);
+			st->audio_ring = NULL;
+			st->audio_retry_us = now;
+			return n + audio_service(st);
+		}
 		if (ret != 0)
 			break;
 		n++;
@@ -1927,6 +1949,8 @@ int main(int argc, char **argv)
 		if (st.audio_ring) {
 			rss_ring_check_version(st.audio_ring, "audio");
 			audio_ring_params(&st);
+			st.audio_read_seq =
+				atomic_load(&rss_ring_get_header(st.audio_ring)->write_seq) + 1;
 			st.audio_idle_since_us = rss_timestamp_us();
 			RSS_DEBUG("audio: codec=%u rate=%u aot=%u", st.audio_codec,
 				  st.audio_sample_rate, st.audio_aot);

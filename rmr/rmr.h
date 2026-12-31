@@ -81,6 +81,7 @@ typedef struct {
 	uint32_t segment_stamp;		/* name stamp generation last used */
 	rmr_sign_stream_t sign_seg;
 	int64_t v_ts_base; /* first video timestamp in the segment */
+	int64_t v_ts_last; /* and the newest */
 	int64_t a_dts;	   /* audio DTS counter for the segment */
 	int64_t a_ts_base; /* ring ts mapping base for a_dts steering */
 	int frames_since_flush;

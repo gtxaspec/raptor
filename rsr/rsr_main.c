@@ -244,7 +244,8 @@ static void rsr_set_audio_params(rsr_state_t *st, const rss_ring_header_t *ahdr)
 	st->audio_adts_rate =
 		(ahdr->profile == 5) ? st->audio_sample_rate / 2 : st->audio_sample_rate;
 	st->audio_ts_type = audio_codec_to_ts(ahdr->codec);
-	st->audio_read_seq = ahdr->write_seq;
+	/* The newest frame may be the last of a RAD that is gone */
+	st->audio_read_seq = ahdr->write_seq + 1;
 }
 
 static void build_adts_header(uint8_t *buf, uint32_t sample_rate, int frame_len)
@@ -422,6 +423,7 @@ static void serve_loop(rsr_state_t *st)
 				}
 
 				uint64_t vpts = c->video_pts_set ? pts - c->video_pts_base : pts;
+				c->video_pts_last = vpts;
 
 				/* PAT/PMT before keyframes, and frequently enough that
 				 * a joiner never waits long for the program layout
@@ -474,10 +476,23 @@ static void serve_loop(rsr_state_t *st)
 			for (int burst = 0; burst < 4; burst++) {
 				uint32_t alen;
 				rss_ring_slot_t ameta;
+				uint64_t pre_seq = st->audio_read_seq;
 				int ret =
 					rss_ring_read(st->audio_ring, &st->audio_read_seq,
 						      audio_buf, sizeof(audio_buf), &alen, &ameta);
 
+				if (ret == RSS_EOVERFLOW && st->audio_read_seq == pre_seq &&
+				    rss_ring_get_header(st->audio_ring)->write_seq > 0) {
+					/* Not a lap, which moves the position: RAD was
+					 * killed and the next one recreated the ring. Its
+					 * first frame comes after its stream info. */
+					RSS_INFO("audio ring recreated, reopening");
+					rss_ring_release(st->audio_ring);
+					rss_ring_close(st->audio_ring);
+					st->audio_ring = NULL;
+					st->audio_idle = 0;
+					break;
+				}
 				if (ret == RSS_EOVERFLOW) {
 					RSS_DEBUG("audio ring overflow, resetting");
 					const rss_ring_header_t *ahdr =
@@ -513,7 +528,10 @@ static void serve_loop(rsr_state_t *st)
 						continue;
 
 					if (!c->audio_pts_set) {
-						c->audio_pts_base = apts;
+						/* Sound that comes late begins beside the
+						 * picture. Video is not stamped from RAD's
+						 * clock on every platform. */
+						c->audio_pts_base = apts - c->video_pts_last;
 						c->audio_pts_set = true;
 					}
 					uint64_t capts = apts - c->audio_pts_base;
@@ -531,7 +549,7 @@ static void serve_loop(rsr_state_t *st)
 				}
 			}
 
-			if (!audio_got) {
+			if (!audio_got && st->audio_ring) {
 				const rss_ring_header_t *ahdr = rss_ring_get_header(st->audio_ring);
 				uint64_t ws = ahdr->write_seq;
 

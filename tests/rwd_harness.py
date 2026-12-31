@@ -182,9 +182,11 @@ def stun_ping(sock, info, timeout=1.0):
     return False
 
 
-def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False):
+def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False, on_rtp=None,
+              until=lambda: False):
     """Run an openssl DTLS client behind a relay that owns the ICE address.
-    Returns the number of RTP/SRTCP packets the camera sent afterwards."""
+    Returns the number of RTP/SRTCP packets the camera sent afterwards;
+    on_rtp() is given each one, and until() ends it early."""
     cam = ("127.0.0.1", UDP_PORT)
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", port))
@@ -216,7 +218,9 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
                     down.sendto(data, peer)
             elif 128 <= data[0] <= 191:
                 rtp += 1
-        if until_rtp and rtp:
+                if on_rtp:
+                    on_rtp(data)
+        if until() or (until_rtp and rtp):
             break
         if time.time() - last_stun > 2:
             up.sendto(stun_request(info["ufrag"], info["pwd"])[0], cam)
