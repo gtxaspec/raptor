@@ -115,6 +115,10 @@ mkdir -p "$LOG_DIR"
 touch "$LOG_DIR/.suite-start"
 DAEMON_PIDS=""
 
+# The config below asks for [ring] refmode. rvd makes a frame region only with
+# a framesource pipeline, which the mock HAL reports on request.
+export RSS_MOCK_FRAMESOURCE=1
+
 # Use a test config
 cat > "$LOG_DIR/test.conf" << 'CONF'
 [sensor]
@@ -232,7 +236,7 @@ V4L2_CONFIG="$LOG_DIR/test-v4l2.conf"
 # Clean stale state from previous runs
 mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
 rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null
-rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null
+rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* /dev/shm/rss_enc_* 2>/dev/null
 
 # Kill any lingering daemons from previous runs
 for d in rvd rsd rhd rod ric rtd rmr rwd; do
@@ -504,6 +508,15 @@ else
 fi
 
 # ── Tests ──
+
+# rvd puts the frames inside the ring when it gets no region, and every other
+# check here passes that way too.
+echo ""
+echo "=== Refmode ==="
+check "refmode: main has a frame region" test -s /dev/shm/rss_enc_main
+check "refmode: sub has a frame region" test -s /dev/shm/rss_enc_sub
+check "refmode: rsd has main's frame region mapped" \
+    sh -c "grep -q /rss_enc_main /proc/\$(pgrep -f '^$OUT/rsd ')/maps"
 
 echo ""
 echo "=== raptorctl tests ==="
