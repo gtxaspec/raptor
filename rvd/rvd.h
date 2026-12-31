@@ -284,6 +284,15 @@ void rvd_osd_check(rvd_state_t *st);
 void *rvd_osd_thread(void *arg);
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
 
+/* rvd_privacy.c */
+#ifndef RSS_PRIVACY_FILE
+#define RSS_PRIVACY_FILE RSS_RUN_DIR "/privacy" /* rad and rod look for it too */
+#endif
+void rvd_privacy_save(const rvd_state_t *st);
+bool rvd_privacy_saved(const rvd_stream_t *s);
+void rvd_privacy_restore(rvd_state_t *st);
+void rvd_privacy_check(const rvd_state_t *st);
+
 /* rvd_ctrl.c */
 int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
 

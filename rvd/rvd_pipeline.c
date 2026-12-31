@@ -625,6 +625,7 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 	if (rss_config_get_bool(st->cfg, "motion", "enabled", false))
 		RSS_WARN("Novatek backend has no IVS yet; motion is disabled");
 
+	rvd_privacy_restore(st);
 	for (int i = 0; i < st->stream_count; i++) {
 		ret = rvd_stream_init(st, i);
 		if (ret != RSS_OK)
@@ -1676,6 +1677,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 		st->privacy_handles[s] = -1;
 		st->privacy[s] = false;
 	}
+	rvd_privacy_restore(st);
 
 	/* ── 7-10. Create encoder, OSD, bind, rings per stream ── */
 	/* IVS init must happen before bind (SDK requires all groups created) */
@@ -2354,12 +2356,13 @@ static int extra_attach_one(rvd_state_t *st, int slot)
 	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, s->fs_chn, 0);
 
 	/* Without an OSD cover, privacy stops the encoder (encoder thread):
-	 * take the sensor main's state before that thread can run. */
+	 * take the sensor main's state before that thread can run, or its own
+	 * from before a restart. With the OSD off no command could end that. */
 	int m = rvd_sensor_main(st, s->sensor_idx);
 	st->privacy_handles[idx] = -1;
-	__atomic_store_n(&st->privacy[idx],
-			 m >= 0 ? __atomic_load_n(&st->privacy[m], __ATOMIC_RELAXED) : false,
-			 __ATOMIC_RELAXED);
+	bool main_private = m >= 0 && __atomic_load_n(&st->privacy[m], __ATOMIC_RELAXED);
+	bool was_private = st->osd_enabled && rvd_privacy_saved(s);
+	__atomic_store_n(&st->privacy[idx], main_private || was_private, __ATOMIC_RELAXED);
 
 	ret = rvd_stream_init(st, idx);
 	if (ret == RSS_OK) {

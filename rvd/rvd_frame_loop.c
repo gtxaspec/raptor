@@ -517,6 +517,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 	for (int i = 0; i < st->stream_count; i++)
 		rvd_stream_start(st, i);
 	rvd_extra_attach(st); /* last: every base channel holds its rmem now */
+	rvd_privacy_check(st);
 	rvd_apply_flip(st);
 
 	/* OSD update thread */
