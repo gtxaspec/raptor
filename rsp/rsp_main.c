@@ -22,6 +22,9 @@
 #include <rss_aac.h>
 #include "rmr_nal.h"
 
+#define RSP_AUDIO_RETRY	  50	  /* loop passes between looks for the audio ring */
+#define RSP_AUDIO_IDLE_US 2000000 /* no audio for this long: is the ring still there? */
+
 static void rsp_disconnect(rsp_state_t *st);
 
 /* ── Control socket handler ── */
@@ -204,6 +207,17 @@ static int rsp_audio_send_cb(const uint8_t *aac_data, uint32_t aac_len, uint32_t
 	return ret;
 }
 
+/* The next attach builds the encoder for the ring it finds */
+static void rsp_audio_detach(rsp_state_t *st)
+{
+	rss_ring_close(st->audio_ring);
+	st->audio_ring = NULL;
+	if (st->audio_enc)
+		rsp_audio_free(st->audio_enc);
+	st->audio_enc = NULL;
+	st->audio_ts_running = false;
+}
+
 /* ── Main push loop ── */
 
 /* Release a peeked video frame and report whether the bytes stayed
@@ -226,6 +240,7 @@ static void push_loop(rsp_state_t *st)
 {
 	int ctrl_fd = st->ctrl ? rss_ctrl_get_fd(st->ctrl) : -1;
 	int audio_retry = 0;
+	int64_t audio_seen_us = rss_timestamp_us();
 	uint64_t last_video_ws = 0;
 	int video_idle = 0;
 	bool was_pushing = false;
@@ -292,16 +307,23 @@ static void push_loop(rsp_state_t *st)
 		}
 
 		/* Lazy audio ring attach */
-		if (st->audio_enabled && !st->audio_ring && ++audio_retry >= 50) {
+		if (st->audio_enabled && !st->audio_ring && ++audio_retry >= RSP_AUDIO_RETRY) {
 			audio_retry = 0;
 			st->audio_ring = rss_ring_open("audio");
+			if (st->audio_ring && rss_ring_get_header(st->audio_ring)->write_seq == 0) {
+				/* RAD sets the stream info before the first frame */
+				rss_ring_close(st->audio_ring);
+				st->audio_ring = NULL;
+			}
 			if (st->audio_ring) {
 				rss_ring_check_version(st->audio_ring, "audio");
 				const rss_ring_header_t *ahdr = rss_ring_get_header(st->audio_ring);
 				st->audio_codec = ahdr->codec;
 				st->audio_sample_rate = ahdr->fps_num;
 				st->audio_profile = ahdr->profile;
-				st->audio_read_seq = atomic_load(&ahdr->write_seq);
+				/* The newest frame may be the last of a RAD that is gone */
+				st->audio_read_seq = atomic_load(&ahdr->write_seq) + 1;
+				audio_seen_us = rss_timestamp_us();
 				RSS_DEBUG("audio ring attached: codec=%u rate=%u", st->audio_codec,
 					  st->audio_sample_rate);
 
@@ -493,6 +515,12 @@ static void push_loop(rsp_state_t *st)
 		if (!st->rtmp.video_ts_set) {
 			st->rtmp.video_ts_base = (uint32_t)(meta.timestamp / 1000);
 			st->rtmp.video_ts_set = true;
+			/* The sound begins here too, without what the ring and the
+			 * encoder have from before */
+			if (st->audio_ring)
+				st->audio_read_seq =
+					rss_ring_get_header(st->audio_ring)->write_seq + 1;
+			rsp_audio_reset(st->audio_enc);
 		}
 		uint32_t v_ts = (uint32_t)(meta.timestamp / 1000) - st->rtmp.video_ts_base;
 
@@ -517,9 +545,32 @@ static void push_loop(rsp_state_t *st)
 			for (int burst = 0; burst < 4; burst++) {
 				uint32_t alen;
 				rss_ring_slot_t ameta;
+				uint64_t pre_seq = st->audio_read_seq;
 				ret = rss_ring_read(st->audio_ring, &st->audio_read_seq,
 						    st->audio_buf, sizeof(st->audio_buf), &alen,
 						    &ameta);
+				if (ret == RSS_EOVERFLOW && st->audio_read_seq == pre_seq &&
+				    rss_ring_get_header(st->audio_ring)->write_seq > 0) {
+					/* Not a lap, which moves the position: RAD was
+					 * killed and the next one recreated the ring. Its
+					 * first frame comes after its stream info. */
+					RSS_INFO("audio ring recreated, reopening");
+					rsp_audio_detach(st);
+					audio_retry = RSP_AUDIO_RETRY;
+					break;
+				}
+				if (ret == -EAGAIN ||
+				    (ret == RSS_EOVERFLOW && st->audio_read_seq == pre_seq)) {
+					if (rss_timestamp_us() - audio_seen_us <= RSP_AUDIO_IDLE_US)
+						break;
+					audio_seen_us = rss_timestamp_us();
+					if (rss_ring_stale(st->audio_ring)) {
+						RSS_DEBUG("audio ring removed, closing");
+						rsp_audio_detach(st);
+					}
+					break;
+				}
+				audio_seen_us = rss_timestamp_us();
 				if (ret == RSS_EOVERFLOW) {
 					RSS_DEBUG("audio ring overflow, resetting decoder");
 					if (st->audio_enc)
@@ -530,7 +581,10 @@ static void push_loop(rsp_state_t *st)
 					break;
 
 				if (!st->rtmp.audio_ts_set) {
-					st->rtmp.audio_ts_base = (uint32_t)(ameta.timestamp / 1000);
+					/* Sound that comes late begins beside the picture. Video
+					 * is not stamped from RAD's clock on every platform. */
+					st->rtmp.audio_ts_base =
+						(uint32_t)(ameta.timestamp / 1000) - v_ts;
 					st->rtmp.audio_ts_set = true;
 				}
 				uint32_t a_ts =
