@@ -319,6 +319,7 @@ void *rsd_video_reader_thread(void *arg)
 	bool has_last_rtp_ts = false;
 	uint64_t last_write_seq = 0;
 	int idle_count = 0;
+	bool no_mem_logged = false;
 
 	/* Per-thread state for rsd_maybe_request_idr (see top of file). */
 	rsd_idr_recovery_t idr_recovery;
@@ -341,12 +342,19 @@ void *rsd_video_reader_thread(void *arg)
 			if (rctx->frame_buf_size < max_frame) {
 				uint8_t *new_buf = malloc(max_frame);
 				if (!new_buf) {
+					if (!no_mem_logged)
+						RSS_ERROR("video reader[%d]: no memory for the "
+							  "frames of %s (%u bytes), trying on",
+							  stream_idx, rctx->ring_name, max_frame);
+					no_mem_logged = true;
 					rss_ring_release(rctx->ring);
 					rss_ring_close(rctx->ring);
 					rctx->ring = NULL;
 					rctx->frame_buf_size = 0;
+					usleep(200000);
 					continue;
 				}
+				no_mem_logged = false;
 				free(rctx->frame_buf);
 				rctx->frame_buf = new_buf;
 				rctx->frame_buf_size = max_frame;

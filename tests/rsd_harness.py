@@ -728,10 +728,90 @@ def leg_reader_overflow():
     stop_rings(rings)
 
 
+def sdp(path):
+    """The answer to one DESCRIBE on a connection of its own."""
+    c = Rtsp()
+    r = c.req("DESCRIBE", path, "Accept: application/sdp\r\n")
+    c.close()
+    return r
+
+
+def video_within(path, seconds, media=True):
+    """True once a new client is offered video and, with media, gets a packet of it."""
+    end = time.time() + seconds
+    while time.time() < end:
+        r = sdp(path)
+        if ok(r) and "m=video" in r:
+            if not media:
+                return True
+            c = Rtsp()
+            played = ok(play_tcp(c, path)[1]) and c.media_frames(3) > 0
+            c.close()
+            return played
+        time.sleep(0.2)
+    return False
+
+
+def readers(name, extra, want):
+    """Which rings rsd reads or waits for: 0 main, 1 sub, 2 and 3 the next sensor's, 6 and 7 the JPEGs."""
+    lab = Lab(name, extra)
+    for _ in range(50):
+        got = sorted(re.findall(r"video reader\[(\d)\] started", lab.log_text()))
+        if set(want) <= set(got):
+            break
+        time.sleep(0.1)
+    check(name + ": readers " + " ".join(want), got == want, " ".join(got))
+    lab.finish()
+
+
+def leg_late_rings():
+    print("== rings that rvd makes after rsd started")
+    stop_rings(SHARED[0])
+    first = start_rings("--only", "main")
+    lab = Lab("late", "jpeg = true")
+    r = sdp("/stream1")
+    check("late: no sub ring yet, /stream1 is refused", status(r).startswith("RTSP/1.0 404"), status(r))
+    sub = start_rings("--only", "sub")
+    check("late: /stream1 has video once the sub ring is there", video_within("/stream1", 5))
+    aux = start_rings("--skip-video")
+    # create_rings' JPEG has no scan, so rsd offers it and has nothing to send
+    check("late: /jpeg is offered once its ring is there", video_within("/jpeg", 5, media=False))
+    check("late: /jpeg_sub is offered once its ring is there", video_within("/jpeg_sub", 5, media=False))
+    check("late: /stream0 still has video", video_within("/stream0", 5))
+    lab.finish()
+    stop_rings(first)
+    stop_rings(sub)
+
+    print("== the main ring after the audio ring")
+    lab = Lab("latemain")
+    r = sdp("/stream0")
+    check("latemain: audio alone is served without main", ok(r) and "m=audio" in r and "m=video" not in r, status(r))
+    first = start_rings("--only", "main")
+    check("latemain: /stream0 has video once the main ring is there", video_within("/stream0", 5))
+    lab.finish()
+    stop_rings(aux)
+
+    print("== a reader for each ring that will be made, none for one that is switched off")
+    for name, extra, want in (
+            ("suboff", "jpeg = true\n[stream1]\nenabled = false", ["0", "6"]),
+            ("jpegoff", "jpeg = true\n[jpeg]\nenabled = false", ["0", "1"]),
+            ("mainjpegoff", "jpeg = true\n[stream0]\njpeg = false", ["0", "1", "6"]),
+            ("subjpegoff", "jpeg = true\n[stream1]\njpeg = false", ["0", "1", "6"]),
+            ("ivdc", "jpeg = true\n[stream0]\njpeg = false\nivdc = true", ["0", "1", "6", "7"]),
+            ("rtspjpegoff", "", ["0", "1"]),
+            ("sensor1", "[sensor1]\nname = x", ["0", "1", "2", "3"]),
+            ("camera1", "[cameras]\nenabled = true\n[camera1]\nenabled = true", ["0", "1", "2", "3"])):
+        readers(name, extra, want)
+    sub = start_rings("--only", "sub")
+    readers("subthere", "[stream1]\nenabled = false", ["0", "1"])
+    stop_rings(sub)
+    stop_rings(first)
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     SHARED[0] = rings = start_rings()
-    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow]
+    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow, leg_late_rings]
     only = sys.argv[1:]
     try:
         for leg in legs:

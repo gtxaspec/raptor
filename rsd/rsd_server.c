@@ -989,6 +989,32 @@ static int rsd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 }
 
+/* Will a producer make ring s, now or later? Its reader then waits for it.
+ * A stream of the first sensor that is switched off gets no reader; the keys
+ * and defaults are rvd's. */
+static bool ring_expected(const rsd_server_t *srv, int s)
+{
+	rss_config_t *cfg = srv->cfg;
+
+	if (s >= 2 && s < RSD_STREAM_JPEG)
+		return sensor_configured(cfg, s / 2);
+	if (s == RSD_STREAM_MAIN)
+		return true;
+
+	bool sub = rss_config_get_bool(cfg, "stream1", "enabled", true);
+	if (s == RSD_STREAM_SUB)
+		return sub;
+
+	/* rvd numbers the JPEG rings by the streams that have one; with ivdc
+	 * main may keep its number without having one */
+	if (!srv->jpeg_enabled || !rss_config_get_bool(cfg, "jpeg", "enabled", true))
+		return false;
+	int jpegs = (rss_config_get_bool(cfg, "stream0", "jpeg", true) ||
+		     rss_config_get_bool(cfg, "stream0", "ivdc", false)) +
+		    (sub && rss_config_get_bool(cfg, "stream1", "jpeg", true));
+	return s - RSD_STREAM_JPEG < jpegs;
+}
+
 void rsd_server_run(rsd_server_t *srv)
 {
 	/* Start ring reader threads — set back-pointers before spawn */
@@ -1003,11 +1029,11 @@ void rsd_server_run(rsd_server_t *srv)
 	pthread_attr_setstacksize(&attr, 128 * 1024);
 
 	for (int s = 0; s < RSD_STREAM_COUNT; s++) {
-		/* An external camera's rings appear when rcd gets it up, usually
-		 * after rsd started: their readers poll for the ring instead of
-		 * leaving the stream audio-only for good. */
-		bool late_ring = s >= 2 && s < 6 && sensor_configured(srv->cfg, s / 2);
-		if (srv->video[s].ring || late_ring) {
+		/* A ring may appear after rsd started: rvd makes main, sub and
+		 * the JPEG rings one after the other, and rcd an external
+		 * camera's once it gets it up. Their readers poll for the ring
+		 * instead of leaving the stream without video for good. */
+		if (srv->video[s].ring || ring_expected(srv, s)) {
 			if (pthread_create(&video_tid[s], &attr, rsd_video_reader_thread,
 					   &srv->video[s]) == 0)
 				video_started[s] = true;
