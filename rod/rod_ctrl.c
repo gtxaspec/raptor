@@ -258,6 +258,24 @@ static int handle_add_element(rod_state_t *st, const char *cmd_json, char *resp,
 
 static int send_show(int s, const char *name, bool show);
 
+/* RVD did not leave out the region of an element that is being removed:
+ * rod_sync_regions() asks again. */
+static void hide_later(rod_state_t *st, int s, const char *name)
+{
+	rod_hide_t *h = &st->hides[0];
+	for (int i = 1; i < ROD_MAX_HIDES && h->name[0]; i++) {
+		rod_hide_t *o = &st->hides[i];
+		if (!o->name[0] || o->retry_ts < h->retry_ts)
+			h = o;
+	}
+	if (h->name[0])
+		RSS_WARN("too many removed regions wait for RVD: %d/%s stays shown", h->stream,
+			 h->name);
+	rss_strlcpy(h->name, name, sizeof(h->name));
+	h->stream = s;
+	h->retry_ts = rss_timestamp_us() + 3000000;
+}
+
 static int handle_remove_element(rod_state_t *st, const char *cmd_json, char *resp, int resp_size)
 {
 	char name[ROD_ELEM_NAME_LEN] = "";
@@ -269,10 +287,22 @@ static int handle_remove_element(rod_state_t *st, const char *cmd_json, char *re
 	if (!e)
 		return rss_ctrl_resp_error(resp, resp_size, "not found");
 
-	/* RVD keeps the region of an element that is gone: have it left out */
-	for (int s = 0; s < st->stream_count; s++)
-		if (e->streams[s].shm && send_show(s, name, false) < 0)
-			break;
+	/* RVD keeps the region of an element that is gone: have it left out,
+	 * later if not now. A refusal is asked about once more: RVD may be
+	 * picking the region up at this moment. An RVD that does not answer
+	 * is asked once, so that the caller waits a second and no more. */
+	bool answers = rss_timestamp_us() >= st->region_wait_ts;
+	for (int s = 0; s < st->stream_count; s++) {
+		if (!e->streams[s].shm)
+			continue;
+		int done = answers ? send_show(s, name, false) : -1;
+		if (done < 0 && answers) {
+			st->region_wait_ts = rss_timestamp_us() + 3000000;
+			answers = false;
+		}
+		if (done <= 0)
+			hide_later(st, s, name);
+	}
 	rod_remove_element(st, name);
 	RSS_INFO("remove-element: %s", name);
 	return rss_ctrl_resp_ok(resp, resp_size);
@@ -526,6 +556,22 @@ void rod_sync_regions(rod_state_t *st)
 	}
 	if (repeat)
 		st->region_repeat_ts = now;
+
+	/* Regions of removed elements. A refusal settles it too: RVD has no
+	 * such region, and with the pictures gone it will not find one. A
+	 * region that an element of that name has again is not asked about:
+	 * the loop above looks after it. */
+	for (int i = 0; i < ROD_MAX_HIDES; i++) {
+		rod_hide_t *h = &st->hides[i];
+		if (!h->name[0] || now < h->retry_ts)
+			continue;
+		rod_element_t *e = rod_find_element(st, h->name);
+		if (!(e && e->streams[h->stream].shm) && send_show(h->stream, h->name, false) < 0) {
+			st->region_wait_ts = rss_timestamp_us() + 3000000;
+			return;
+		}
+		h->name[0] = '\0';
+	}
 }
 
 static int handle_show_hide(rod_state_t *st, const char *cmd_json, char *resp, int resp_size,

@@ -25,6 +25,7 @@
 #define ROD_EXPANDED_LEN      256
 #define ROD_RECEIPT_MAX_LINES 32
 #define ROD_RECEIPT_MAX_LINE  80
+#define ROD_MAX_HIDES	      16 /* regions of removed elements RVD has yet to leave out */
 
 typedef enum {
 	ROD_ELEM_TEXT,
@@ -136,6 +137,13 @@ typedef struct {
 	rod_elem_stream_t streams[ROD_MAX_STREAMS];
 } rod_element_t;
 
+/* A region of an element that is gone, still to be left out by RVD */
+typedef struct {
+	char name[ROD_ELEM_NAME_LEN]; /* empty: the slot is free */
+	int stream;
+	int64_t retry_ts; /* not before */
+} rod_hide_t;
+
 /* Custom template variable */
 typedef struct {
 	char name[32];
@@ -166,6 +174,7 @@ typedef struct {
 
 	rod_element_t elements[ROD_MAX_ELEMENTS];
 	int elem_count;
+	rod_hide_t hides[ROD_MAX_HIDES];
 
 	rod_var_t vars[ROD_MAX_VARS];
 	int var_count;
