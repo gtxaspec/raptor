@@ -86,6 +86,9 @@ class Lab:
         check(self.name + ": rsd exits on SIGTERM", clean)
         check(self.name + ": no sanitizer report", not reports,
               ", ".join(reports))
+        for f in reports:  # WORK is removed at the end of the suite
+            with open(os.path.join(WORK, f), errors="replace") as r:
+                print("--- " + f + "\n" + r.read())
 
 
 class Rtsp:
@@ -109,13 +112,16 @@ class Rtsp:
                         (method, uri, self.cseq, extra)).encode())
 
     def reply(self, timeout=3):
-        """Next RTSP response, skipping interleaved frames. None on timeout or close."""
+        """Next RTSP response, skipping interleaved frames (kept in self.skipped). None on
+        timeout or close."""
+        self.skipped = b""
         end = time.time() + timeout
         while time.time() < end:
             while len(self.buf) >= 4 and self.buf[:1] == b"$":
                 n = 4 + int.from_bytes(self.buf[2:4], "big")
                 if len(self.buf) < n:
                     break
+                self.skipped += self.buf[:n]
                 self.buf = self.buf[n:]
             if self.buf[:5] == b"RTSP/" and b"\r\n\r\n" in self.buf:
                 head, _, rest = self.buf.partition(b"\r\n\r\n")
@@ -195,6 +201,20 @@ def play_tcp(c, path="/stream0", rcvbuf_ok=True):
     r = c.req("SETUP", path + "/video", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
     sid = session_id(r)
     return r, c.req("PLAY", path, "Session: %s\r\n" % sid)
+
+
+TRACK_CH = {"video": 0, "audio": 2}
+
+
+def play_tracks(c, tracks, path="/stream0"):
+    """DESCRIBE, SETUP (TCP interleaved, TRACK_CH) of each track, and PLAY: its reply and the session id."""
+    c.req("DESCRIBE", path, "Accept: application/sdp\r\n")
+    sid = None
+    for t in tracks:
+        r = c.req("SETUP", "%s/%s" % (path, t), "Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n%s" %
+                  (TRACK_CH[t], TRACK_CH[t] + 1, "Session: %s\r\n" % sid if sid else ""))
+        sid = sid or session_id(r)
+    return c.req("PLAY", path, "Session: %s\r\n" % sid), sid
 
 
 def leg_stalled_player():
@@ -542,6 +562,163 @@ def leg_setup_failure():
     lab.finish()
 
 
+def rtcp_missing(c, seconds, channels):
+    """Those of the interleaved channels on which no RTCP packet came in time."""
+    missing = set(channels)
+    t0 = time.time()
+    while missing and time.time() - t0 < seconds:
+        while len(c.buf) >= 4 and c.buf[:1] == b"$":
+            ln = 4 + int.from_bytes(c.buf[2:4], "big")
+            if len(c.buf) < ln:
+                break
+            ch, c.buf = c.buf[1], c.buf[ln:]
+            missing.discard(ch)
+        try:
+            c.s.settimeout(0.2)
+            d = c.s.recv(65536)
+        except (socket.timeout, OSError):
+            continue
+        if not d:
+            break
+        c.buf += d
+    return missing
+
+
+def pause_and_play(c, sid):
+    """PAUSE and PLAY in one write; True when both are answered 200."""
+    c.cseq += 2
+    c.s.sendall("".join("%s rtsp://127.0.0.1:%d/stream0 RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\n\r\n" %
+                        (m, PORT, n, sid) for m, n in (("PAUSE", c.cseq - 1), ("PLAY", c.cseq))).encode())
+    return ok(c.reply()) and ok(c.reply())
+
+
+def leg_resume_mid_frame():
+    print("== PAUSE and PLAY while a frame is still going out")
+    lab = Lab("resume", "tcp_sndbuf = 4096\n")
+    for tracks in (("video",), ("video", "audio")):
+        name = "+".join(tracks)
+        c = Rtsp(rcvbuf=2048, timeout=5)
+        r, sid = play_tracks(c, tracks)
+        check("resume: %s plays" % name, ok(r) and c.media_frames(3), status(r))
+        resumed = 0
+        for _ in range(3):
+            time.sleep(2)  # reads nothing: the send thread parks in the middle of a frame
+            resumed += pause_and_play(c, sid) and bool(c.media_frames(3))
+        check("resume: %s flows again after each PAUSE and PLAY" % name, resumed == 3, "%d of 3" % resumed)
+        c.close()
+        # The first sender report of a track is due a second after PLAY (with the first
+        # frame sent from then on), not five seconds after its last one: PLAY comes right
+        # after a report here, so that one of the old rhythm would be too late. A client with
+        # room to receive, as rsd's replies can take seconds to fit into the small buffer.
+        c = Rtsp(timeout=5)
+        r, sid = play_tracks(c, tracks)
+        for t in tracks:
+            seen = not rtcp_missing(c, 8, [TRACK_CH[t] + 1])
+            again = pause_and_play(c, sid)
+            check("resume: %s, a sender report of the %s soon after PLAY" % (name, t),
+                  seen and again and not rtcp_missing(c, 4, [TRACK_CH[t] + 1]),
+                  "none in 4 s" if seen and again else "no report before it, or PLAY refused")
+        c.close()
+    lab.finish()
+
+
+def rtp_times(c, seconds, done=lambda times: False):
+    """The RTP timestamps on interleaved channels 0 and 2, in order: {channel: [timestamp, ...]}.
+    Reads for the given time, or until done(them) holds."""
+    out = {0: [], 2: []}
+    end = time.time() + seconds
+    while time.time() < end and not done(out):
+        while len(c.buf) >= 4 and c.buf[:1] == b"$":
+            ln = 4 + int.from_bytes(c.buf[2:4], "big")
+            if len(c.buf) < ln:
+                break
+            ch, pkt, c.buf = c.buf[1], c.buf[4:ln], c.buf[ln:]
+            if ch in out and len(pkt) >= 12:
+                out[ch].append(int.from_bytes(pkt[4:8], "big"))
+        try:
+            c.s.settimeout(max(0.05, end - time.time()))
+            d = c.s.recv(65536)
+        except (socket.timeout, OSError):
+            continue
+        if not d:
+            break
+        c.buf += d
+    return out
+
+
+def pause(c, sid):
+    """PAUSE; the RTP timestamps of all that came before its reply and just after it."""
+    c.req("PAUSE", "/stream0", "Session: %s\r\n" % sid)
+    c.buf = c.skipped + c.buf
+    return rtp_times(c, 0.3)
+
+
+def leg_resume_rtptime():
+    print("== the rtptime of a PLAY is where its media starts")
+    clock = {"video": 90000, "audio": 16000}  # the shared rings carry L16 at 16 kHz
+    lab = Lab("rtptime")
+    for tracks in (("video", "audio"), ("audio",)):
+        name = "+".join(tracks)
+        c = Rtsp(timeout=5)
+        r, sid = play_tracks(c, tracks)
+        last = {}
+        wrong = []
+        # the first PLAY, four after a PAUSE, and one while playing
+        for n, step in enumerate(["first"] + ["resume"] * 4 + ["again"]):
+            if step == "resume":
+                for ch, ts in pause(c, sid).items():
+                    last[ch] = ts[-1] if ts else last.get(ch)
+            if step != "first":
+                r = c.req("PLAY", "/stream0", "Session: %s\r\n" % sid)
+            starts = [int(x) for x in re.findall(r"rtptime=(\d+)", r or "")]
+            # Video waits for a keyframe, one every 2 s, and audio for the video. While
+            # playing, frames from before the PLAY may come first.
+            want = [(TRACK_CH[t], x) for t, x in zip(tracks, starts)]
+            times = rtp_times(c, 8, lambda got: all(x in got[ch] if step == "again" else len(got[ch]) > 2
+                                                    for ch, x in want))
+            for track, start in zip(tracks, starts):
+                ts = times[TRACK_CH[track]]
+                before = last.get(TRACK_CH[track])
+                hit = start in ts if step == "again" else ts[:1] == [start]
+                back = [b for a, b in zip([before] + ts, ts) if a is not None and (b - a) & 0x80000000]
+                if not hit or back:
+                    wrong.append("PLAY %d %s: declared %d, first %s%s" %
+                                 (n + 1, track, start, ts[:1], ", goes back" if back else ""))
+                # a second after the last packet; a frame or two may have been dropped at the PAUSE
+                gap = ((start - before) & 0xffffffff) / clock[track] if step == "resume" and before is not None else 1
+                if not 0.99 < gap < 1.5:
+                    wrong.append("PLAY %d %s: declared %.2f s after the last packet" % (n + 1, track, gap))
+                if ts:
+                    last[TRACK_CH[track]] = ts[-1]
+            if len(starts) != len(tracks):
+                wrong.append("PLAY %d: %s" % (n + 1, status(r)))
+        check("rtptime: %s starts where each PLAY says, a second on after a PAUSE, and never goes back" % name, not wrong, "; ".join(wrong))
+        c.close()
+    lab.finish()
+
+
+def leg_resume_opus():
+    print("== a resumed Opus track goes on a second later, on its own clock")
+    stop_rings(SHARED[0])  # this leg needs an Opus ring at a rate that is not its RTP clock, as rad makes it
+    rings = start_rings("--audio-rate", "16000", "opus")
+    lab = Lab("opus")
+    c = Rtsp(timeout=5)
+    r, sid = play_tracks(c, ("audio",))
+    sent = rtp_times(c, 5, lambda got: len(got[2]) > 10)[2]
+    sent += pause(c, sid)[2]
+    r = c.req("PLAY", "/stream0", "Session: %s\r\n" % sid)
+    start = re.search(r"rtptime=(\d+)", r or "")
+    step = ((int(start.group(1)) - sent[-1]) & 0xffffffff) / 48000 if start and sent else None
+    # a frame or two may have been dropped at the PAUSE
+    check("opus: the declared start is a second after the last packet", step is not None and 0.99 < step < 1.5,
+          "%s s" % step)
+    first = rtp_times(c, 5, lambda got: got[2])[2][:1]
+    check("opus: and that is where it starts", start is not None and first == [int(start.group(1))], "first %s" % first)
+    c.close()
+    lab.finish()
+    stop_rings(rings)
+
+
 def start_rings(*args):
     p = subprocess.Popen([os.path.join(OUT, "create_rings")] + list(args),
                          stdout=open(os.path.join(WORK, "rings.log"), "a"),
@@ -731,7 +908,7 @@ def leg_reader_overflow():
 def main():
     os.makedirs(WORK, exist_ok=True)
     SHARED[0] = rings = start_rings()
-    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_describe_params, leg_describe_params_auth, leg_reader_overflow]
+    legs = [leg_stalled_player, leg_alias_gate, leg_uri_resolution, leg_userinfo, leg_tls_stalls, leg_tls_fail_closed, leg_request_framing, leg_slots, leg_setup_failure, leg_resume_mid_frame, leg_resume_rtptime, leg_resume_opus, leg_describe_params, leg_describe_params_auth, leg_reader_overflow]
     only = sys.argv[1:]
     try:
         for leg in legs:

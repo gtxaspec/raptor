@@ -984,6 +984,7 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 			}
 		}
 		self->audio.rtp = Compy_RtpTransport_new(rtp_t, apt, aclk);
+		self->audio_clock = (uint32_t)aclk;
 		self->audio.rtcp = Compy_Rtcp_new(self->audio.rtp, rtcp_t, "raptor@camera");
 	} else {
 		/* Video SETUP — reject if this stream has no video */
@@ -1049,24 +1050,21 @@ static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *re
 	 * before any RTP data — otherwise the client can't calibrate
 	 * timestamps and reports "No video PTS." */
 
-	/* Build RTP-Info header (RFC 2326 Section 12.33).
-	 * Generate random initial RTP timestamps (RFC 3550 §5.1) so clients
-	 * can distinguish "timestamp=0" from "no timestamp". */
+	/* Build RTP-Info header (RFC 2326 Section 12.33) with the starts
+	 * that rsd_play_ts_starts chose. */
 	{
 		char rtp_info[512];
 		rsd_rtp_info_track_t video = {0}, audio = {0};
 
 		if (self->video.rtp) {
-			self->video_ts_rand = (uint32_t)rand();
 			video = (rsd_rtp_info_track_t){true,
 						       Compy_RtpTransport_get_seq(self->video.rtp),
-						       self->video_ts_rand};
+						       self->play_video_ts_rand};
 		}
 		if (self->audio.rtp) {
-			self->audio_ts_rand = (uint32_t)rand();
 			audio = (rsd_rtp_info_track_t){true,
 						       Compy_RtpTransport_get_seq(self->audio.rtp),
-						       self->audio_ts_rand};
+						       self->play_audio_ts_rand};
 		}
 		int n = rsd_rtp_info_build(rtp_info, sizeof(rtp_info), req->start_line.uri.ptr,
 					   req->start_line.uri.len, &video, &audio);
@@ -1086,6 +1084,14 @@ static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *re
 	compy_header(ctx, COMPY_HEADER_RANGE, "npt=0.000-");
 	compy_header(ctx, COMPY_HEADER_SESSION, "%" PRIu64, self->session_id);
 	compy_respond_ok(ctx);
+
+	/* Backdate last_rtcp so the first SR fires RSD_SR_FIRST_US after
+	 * PLAY, not a full interval. Here and not with the deferred flags:
+	 * the send thread, which may still be in a frame from before a
+	 * PAUSE, reads and writes it under write_lock, which dispatch holds. */
+	int64_t sr_base = rss_timestamp_us() - (RSD_SR_INTERVAL_US - RSD_SR_FIRST_US);
+	self->video.last_rtcp = sr_base;
+	self->audio.last_rtcp = sr_base;
 
 	/* Defer flag-setting until after compy_dispatch returns and
 	 * write_lock is released — avoids lock-order inversion with
@@ -1542,6 +1548,26 @@ static void rsd_reject_request(rsd_client_t *client)
 	client->recv_len = 0;
 }
 
+/* The RTP timestamps a PLAY declares in RTP-Info and then starts from: random
+ * the first time (RFC 3550 §5.1), so clients can distinguish "timestamp=0" from
+ * "no timestamp". A client that has played goes on after its last frame, as
+ * RFC 2326 appendix B wants no jump: the readers never let its timestamps go
+ * back, so a start behind them would be declared and not kept. The second in
+ * between is ours: it leaves room for the frames a client that is still playing
+ * gets until the PLAY is applied. Takes clients_lock, so not from the handler,
+ * which holds write_lock. */
+static void rsd_play_ts_starts(rsd_client_t *client)
+{
+	pthread_mutex_lock(&client->srv->clients_lock);
+	client->play_video_ts_rand = client->has_last_video_client_ts
+					     ? client->last_video_client_ts + RSD_VIDEO_CLOCK
+					     : (uint32_t)rand();
+	client->play_audio_ts_rand = client->has_last_audio_client_ts
+					     ? client->last_audio_client_ts + client->audio_clock
+					     : (uint32_t)rand();
+	pthread_mutex_unlock(&client->srv->clients_lock);
+}
+
 bool rsd_handle_rtsp_data(rsd_client_t *client)
 {
 	/* Every complete request in the buffer is answered, in order. */
@@ -1582,6 +1608,10 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 			}
 		}
 
+		Compy_Method play = COMPY_METHOD_PLAY;
+		if (Compy_Method_eq(&req.start_line.method, &play))
+			rsd_play_ts_starts(client);
+
 		Compy_Writer writer = DYN(rsd_conn_writer_t, Compy_Writer, &client->cw);
 		Compy_Controller ctrl = DYN(rsd_client_t, Compy_Controller, client);
 		if (!rsd_control_lock(&client->write_lock, client->fd)) {
@@ -1604,21 +1634,17 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 		if (client->play_pending) {
 			client->play_pending = false;
 			pthread_mutex_lock(&client->srv->clients_lock);
-			/* Backdate last_rtcp so the first SR fires
-			 * RSD_SR_FIRST_US after PLAY, not a full interval. */
-			int64_t sr_base =
-				rss_timestamp_us() - (RSD_SR_INTERVAL_US - RSD_SR_FIRST_US);
 			if (client->video.nal || client->video.jpeg) {
 				client->waiting_keyframe = (client->video.jpeg == NULL);
 				client->video_ts_base_set = false;
-				client->audio_ts_base_set = false;
+				client->video_ts_rand = client->play_video_ts_rand;
 				atomic_store(&client->video.playing, true);
-				client->video.last_rtcp = sr_base;
 				client->video_read_seq = 0;
 			}
 			if (client->audio.rtp) {
+				client->audio_ts_base_set = false;
+				client->audio_ts_rand = client->play_audio_ts_rand;
 				atomic_store(&client->audio.playing, true);
-				client->audio.last_rtcp = sr_base;
 			}
 			pthread_mutex_unlock(&client->srv->clients_lock);
 

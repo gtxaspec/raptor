@@ -115,7 +115,7 @@ typedef struct rsd_client {
 	bool waiting_keyframe;
 	bool active;
 	uint32_t video_ts_offset;      /* subtracted from global RTP ts for per-client rebase */
-	uint32_t video_ts_rand;	       /* random initial offset (declared in RTP-Info rtptime) */
+	uint32_t video_ts_rand;	       /* where they start: the RTP-Info rtptime of the last PLAY */
 	bool video_ts_base_set;	       /* true after first keyframe sets the offset */
 	uint32_t last_video_client_ts; /* per-client monotonic enforcement */
 	bool has_last_video_client_ts;
@@ -124,6 +124,7 @@ typedef struct rsd_client {
 	bool audio_ts_base_set;
 	uint32_t last_audio_client_ts; /* per-client monotonic enforcement */
 	bool has_last_audio_client_ts;
+	uint32_t audio_clock; /* RTP clock of audio.rtp, from its SETUP */
 	bool is_tcp;
 	int stream_idx;	      /* RSD_STREAM_*, -1 until a request names one */
 	uint32_t video_codec; /* RSS_CODEC_H264 or RSS_CODEC_H265 */
@@ -161,6 +162,10 @@ typedef struct rsd_client {
 	 * write_lock is released to avoid lock-order inversion with
 	 * clients_lock (reader threads take clients_lock → write_lock). */
 	bool play_pending;
+	/* The RTP-Info rtptimes that PLAY declared: video_ts_rand and
+	 * audio_ts_rand, which the reader threads use, once it is applied. */
+	uint32_t play_video_ts_rand;
+	uint32_t play_audio_ts_rand;
 
 	/* DESCRIBE parked until the stream's parameter sets are cached: the
 	 * time it gives up (0 = not waiting), and the request to dispatch

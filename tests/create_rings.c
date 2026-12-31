@@ -12,6 +12,7 @@
  *   create_rings --skip-video # audio/JPEG/speaker only (RVD owns video)
  *   create_rings --hold-idr F # no SPS/PPS until file F exists and an IDR was requested
  *   create_rings --jpeg-kb N  # jpeg0 frames of N KB (COM padding after SOI)
+ *   create_rings --audio-rate N # the audio ring declares N Hz (opus: 48000, others: 16000)
  *   create_rings pcmu         # G.711 mu-law audio
  *   create_rings pcma         # G.711 A-law audio
  *   create_rings aac          # fake AAC frames
@@ -162,6 +163,7 @@ int main(int argc, char **argv)
 	bool skip_video = false;
 	const char *codec_arg = NULL;
 	int jpeg_kb = 0;
+	int audio_rate = 0;
 	const char *hold_idr = NULL;
 	bool idr_asked = false;
 	for (int i = 1; i < argc; i++) {
@@ -169,6 +171,8 @@ int main(int argc, char **argv)
 			no_audio = true;
 		else if (strcmp(argv[i], "--jpeg-kb") == 0 && i + 1 < argc)
 			jpeg_kb = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--audio-rate") == 0 && i + 1 < argc)
+			audio_rate = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hold-idr") == 0 && i + 1 < argc)
 			hold_idr = argv[++i];
 		else if (strcmp(argv[i], "--skip-video") == 0)
@@ -181,7 +185,7 @@ int main(int argc, char **argv)
 	if (audio_codec < 0)
 		return 1;
 
-	int sample_rate = audio_sample_rate(audio_codec);
+	int sample_rate = audio_rate > 0 ? audio_rate : audio_sample_rate(audio_codec);
 
 	/* Create video rings (unless RVD owns them) */
 	rss_ring_t *main_ring = NULL, *sub_ring = NULL;
