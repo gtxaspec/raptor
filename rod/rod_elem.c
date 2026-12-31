@@ -108,6 +108,7 @@ int rod_add_element(rod_state_t *st, const char *name, rod_elem_type_t type, con
 	if (e->max_chars > 128)
 		e->max_chars = 128;
 	e->update_mode = update_mode;
+	e->receipt.input_fd = -1;
 	for (int s = 0; s < ROD_MAX_STREAMS; s++)
 		e->streams[s].font_idx = -1;
 

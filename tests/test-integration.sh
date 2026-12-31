@@ -1185,6 +1185,38 @@ else
     skip "ric status" "disabled in config"
 fi
 
+# ── Elements added and removed at runtime ──
+# A removed element closes its receipt input. One that has none must not close
+# descriptor 0, which the next control connection may be on.
+ELEM_FONT=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | sort | head -1)
+if [ -z "$ELEM_FONT" ]; then
+    skip "rod elements" "no font on this host"
+elif "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    skip "rod elements" "a rod is running already"
+else
+    sed -e '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' \
+        -e "/^\[osd\]/a font = $ELEM_FONT" "$CONFIG" > "$LOG_DIR/rod-elements.conf"
+    "$OUT/rod" -c "$LOG_DIR/rod-elements.conf" -f -d < /dev/null > "$LOG_DIR/rod-elements.log" 2>&1 &
+    elem_pid=$!
+    DAEMON_PIDS="$DAEMON_PIDS $elem_pid"
+    for i in $(seq 1 50); do
+        "$OUT/raptorctl" rod status > /dev/null 2>&1 && break
+        sleep 0.1
+    done
+    for elem_cmd in "add-element one" "add-element two" "remove-element one" "remove-element two"; do
+        # shellcheck disable=SC2086 # the command and its name
+        check_contains "rod answers $elem_cmd" '"status":"ok"' "$OUT/raptorctl" rod $elem_cmd
+    done
+    elem_list=$("$OUT/raptorctl" rod elements 2>&1) || true
+    case "$elem_list" in
+        *'"name":"one"'* | *'"name":"two"'*) fail "rod removed both elements" "$elem_list" ;;
+        *'"name":"privacy"'*) pass "rod removed both elements" ;;
+        *) fail "rod removed both elements" "no list: $elem_list" ;;
+    esac
+    kill "$elem_pid" 2>/dev/null || true
+    wait "$elem_pid" 2>/dev/null || true
+fi
+
 echo ""
 echo "=== Config round-trip ==="
 
