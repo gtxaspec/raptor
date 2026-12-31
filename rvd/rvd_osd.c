@@ -343,7 +343,8 @@ void rvd_osd_init_stream(rvd_state_t *st, int s)
 			.y = 0,
 			.width = stream_w,
 			.height = stream_h,
-			.cover_color = pcol,
+			/* Ingenic blends a cover by its alpha, and this one hides the scene */
+			.cover_color = pcol | 0xFF000000,
 			.bitmap_fmt = RSS_PIXFMT_BGRA,
 			.layer = 0,
 		};

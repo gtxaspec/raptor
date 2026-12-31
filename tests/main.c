@@ -18,6 +18,7 @@ extern SUITE(wt_proto_suite);
 extern SUITE(codec_suite);
 extern SUITE(ring_suite);
 extern SUITE(vui_suite);
+extern SUITE(osd_cover_suite);
 extern SUITE(ring_size_suite);
 extern SUITE(frame_result_suite);
 extern SUITE(osd_pos_suite);
@@ -75,6 +76,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(codec_suite);
 	RUN_SUITE(ring_suite);
 	RUN_SUITE(vui_suite);
+	RUN_SUITE(osd_cover_suite);
 	RUN_SUITE(ring_size_suite);
 	RUN_SUITE(frame_result_suite);
 	RUN_SUITE(osd_pos_suite);
