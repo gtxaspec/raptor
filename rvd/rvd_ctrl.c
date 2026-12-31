@@ -2114,6 +2114,15 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		    (w > st->streams[chn].src_w || h > st->streams[chn].src_h))
 			return rss_ctrl_resp_error(resp, resp_size, "larger than the sensor");
 
+		/* The Infinity6C scales the sub from main's picture: larger than
+		 * main, it gets no frames. It has no procfs, so go by that; an
+		 * Ingenic sub has a scaler of its own. */
+		int m = rvd_sensor_main(st, st->streams[chn].sensor_idx);
+		if (st->sensor_size_from_hal && m >= 0 && m != chn &&
+		    (w > (int)st->streams[m].enc_cfg.width ||
+		     h > (int)st->streams[m].enc_cfg.height))
+			return rss_ctrl_resp_error(resp, resp_size, "can't be larger than main");
+
 		bool extras_off = extras_step_aside(st);
 
 		/* Save old config for rollback */

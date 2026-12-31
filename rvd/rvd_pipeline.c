@@ -1247,7 +1247,8 @@ int rvd_pipeline_init(rvd_state_t *st)
 	int sensor_w = 0, sensor_h = 0;
 	sensor_w = read_sensor_proc_int(0, "width", 10, 0);
 	sensor_h = read_sensor_proc_int(0, "height", 10, 0);
-	if (sensor_w > 0 && sensor_h > 0) {
+	const bool proc_size = sensor_w > 0 && sensor_h > 0;
+	if (proc_size) {
 		RSS_INFO("sensor resolution: %dx%d", sensor_w, sensor_h);
 	} else {
 		/* T40/T41: /proc/jz/sensor doesn't exist — use stream0 config as reference */
@@ -1316,6 +1317,22 @@ int rvd_pipeline_init(rvd_state_t *st)
 	int def_h = sensor_h > 0 ? sensor_h : 1080;
 	int sub_w = def_w > 640 ? 640 : def_w / 2;
 	int sub_h = def_h > 360 ? 360 : def_h / 2;
+
+	/* Without procfs sensor_w/h is what the config says, [stream0] first.
+	 * That will do for the start sizes above, but as the sensor's size it
+	 * keeps set-resolution from ever making main larger. Ask the HAL,
+	 * which knows the first sensor's. Not for the start sizes: a 4K main
+	 * nobody asked for can be more than the board has room for. */
+	uint32_t hal_w = 0, hal_h = 0;
+	if (!proc_size && !multi &&
+	    RSS_HAL_CALL(st->ops, isp_get_sensor_attr, st->hal_ctx, &hal_w, &hal_h) == RSS_OK &&
+	    hal_w > 0 && hal_h > 0) {
+		sensor_w = (int)hal_w;
+		sensor_h = (int)hal_h;
+		st->sensor_size_from_hal = true;
+		RSS_INFO("sensor resolution from the HAL: %dx%d", sensor_w, sensor_h);
+	}
+
 	st->stream_count = 0;
 	int enc_grp_counter = 0; /* sequential encoder group assignment */
 

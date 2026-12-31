@@ -2778,6 +2778,87 @@ fi
 check "the refused name falls back to ring stream2" test "$(ring_field stream2 Size)" = "1280x720"
 check "main is still main's ring" main_moves
 
+# ── A main stream started below the sensor's size ──
+# set-resolution refuses a size larger than the sensor. With no
+# /proc/jz/sensor (none here, as on the Infinity6C) the HAL says what that
+# is: taken from [stream0], it was the size main started at, and main
+# could never grow again.
+echo ""
+echo "=== Main started below the sensor's size ==="
+
+SIZE_CONF="$LOG_DIR/test-size.conf"
+# size_rvd <main's "WxH", or "-" for unset> [env...]
+size_rvd() {
+    awk -v z="$1" '/^\[/ { sect = $0 }
+        sect == "[stream0]" && /^(width|height) *=/ { next }
+        { print }
+        $0 == "[stream0]" && z != "-" { split(z, a, "x"); print "width = " a[1] "\nheight = " a[2] }' \
+        "$CONFIG" > "$SIZE_CONF"
+    shift
+    pkill -f "$OUT/rvd" 2>/dev/null || true
+    sleep 1
+    start_daemon rvd env "$@" "$OUT/rvd" -c "$SIZE_CONF" -f -d
+    sleep 2
+}
+
+size_rvd 1920x1080 RSS_MOCK_SENSOR_SIZE=2560x1440
+SUB_SIZE=$(ring_field sub Size)
+check "the sensor's size comes from the HAL" \
+    grep -q "sensor resolution from the HAL: 2560x1440" "$LOG_DIR/rvd.log"
+check "main below it starts with the scaler on" \
+    grep -q "stream0: scaler 2560x1440 -> 1920x1080" "$LOG_DIR/rvd.log"
+# The Infinity6C scales the sub from main's picture: larger, it gets no frames
+check_contains "the sub can't be larger than main" "can't be larger than main" \
+    "$OUT/raptorctl" rvd set-resolution 1 2560 1440
+check_contains "nor on one side only" "can't be larger than main" \
+    "$OUT/raptorctl" rvd set-resolution 1 1280 1200
+check "the sub keeps its size after the refusal" test "$(ring_field sub Size)" = "$SUB_SIZE"
+check_contains "main grows to the sensor's size" "ok" "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+check "main's ring follows" test "$(ring_field main Size)" = "2560x1440"
+check "main runs at the larger size" main_moves
+check_contains "the sub can be as large as main is now" "ok" \
+    "$OUT/raptorctl" rvd set-resolution 1 2560 1440
+check "the sub's ring follows" test "$(ring_field sub Size)" = "2560x1440"
+check_contains "main refuses to be larger than the sensor" "larger than the sensor" \
+    "$OUT/raptorctl" rvd set-resolution 0 2880 1620
+check "main keeps its size after the refusal" test "$(ring_field main Size)" = "2560x1440"
+
+# Room for 1080p only: "init failed" is what a caller can keep for the next start
+size_rvd 1920x1080 RSS_MOCK_SENSOR_SIZE=2560x1440 RSS_MOCK_ENC_CREATE_FAIL=0:2073600
+check_contains "a larger main that doesn't fit is an init failure" "init failed" \
+    "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+check "main's ring still has its old size" test "$(ring_field main Size)" = "1920x1080"
+check "main runs after the failed resize" main_moves
+
+# The sensor's size is a limit, not a size to start at: 4K can be too much
+size_rvd - RSS_MOCK_SENSOR_SIZE=3840x2160
+check "main without a configured size starts at 1080p" \
+    test "$(ring_field main Size)" = "1920x1080"
+check_contains "and grows from there" "ok" "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+
+# No size from the HAL, or half of one: [stream0], as before
+size_rvd 1920x1080
+check "no size from the HAL: main's stands in" \
+    grep -q "sensor resolution from config: 1920x1080" "$LOG_DIR/rvd.log"
+check_contains "no size from the HAL: main can't grow" "larger than the sensor" \
+    "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+check_contains "main shrinks" "ok" "$OUT/raptorctl" rvd set-resolution 0 1280 720
+check_contains "no size from the HAL: the sub can be larger than main" "ok" \
+    "$OUT/raptorctl" rvd set-resolution 1 1920 1080
+size_rvd 1920x1080 RSS_MOCK_SENSOR_SIZE=2560x0
+check_contains "2560x0 from the HAL: main can't grow" "larger than the sensor" \
+    "$OUT/raptorctl" rvd set-resolution 0 2560 1440
+
+# The HAL knows the first sensor's size only: with two it isn't asked
+SUITE_CONFIG=$CONFIG
+CONFIG="$LOG_DIR/test-size-dual.conf"
+sed 's/^\[sensor\]$/[sensor0]/' "$SUITE_CONFIG" > "$CONFIG"
+printf '\n[sensor1]\nname = gc2053\ni2c_addr = 0x37\n\n[sensor1_stream0]\nwidth = 1920\nheight = 1080\n' >> "$CONFIG"
+size_rvd 1920x1080 RSS_MOCK_SENSOR_SIZE=2560x1440
+CONFIG=$SUITE_CONFIG
+check "two sensors: main's size stands in for both" \
+    test "$(grep -c "crop: enable=1 1920x1080+0+0" "$LOG_DIR/rvd.log")" = "2"
+
 # Back to the suite's own rvd for the legs that follow
 pkill -f "$OUT/rvd" 2>/dev/null || true
 sleep 1
