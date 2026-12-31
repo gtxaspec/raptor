@@ -11,9 +11,11 @@ import hashlib
 import hmac
 import http.client as httpc
 import json
+import linecache
 import os
 import re
 import select
+import signal
 import socket
 import ssl
 import struct
@@ -182,9 +184,12 @@ def stun_ping(sock, info, timeout=1.0):
     return False
 
 
-def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False):
+def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False, on_rtp=None,
+              until=lambda: False, rtcp=None):
     """Run an openssl DTLS client behind a relay that owns the ICE address.
-    Returns the number of RTP/SRTCP packets the camera sent afterwards."""
+    Returns the number of RTP/SRTCP packets the camera sent afterwards;
+    on_rtp() is given each one, and until() ends it early. `rtcp` is sent to
+    the camera about 200 times a second."""
     cam = ("127.0.0.1", UDP_PORT)
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", port))
@@ -205,7 +210,9 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
     end = time.time() + seconds
     last_stun = time.time()
     while time.time() < end:
-        r, _, _ = select.select([up, down], [], [], 0.2)
+        if rtcp:
+            up.sendto(rtcp, cam)
+        r, _, _ = select.select([up, down], [], [], 0.005 if rtcp else 0.2)
         for s in r:
             data, src = s.recvfrom(4096)
             if s is down:
@@ -216,7 +223,9 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
                     down.sendto(data, peer)
             elif 128 <= data[0] <= 191:
                 rtp += 1
-        if until_rtp and rtp:
+                if on_rtp:
+                    on_rtp(data)
+        if until() or (until_rtp and rtp):
             break
         if time.time() - last_stun > 2:
             up.sendto(stun_request(info["ufrag"], info["pwd"])[0], cam)
@@ -894,6 +903,81 @@ def scenario_old_region():
           logs[-600:])
 
 
+def scenario_idle_close():
+    """The video reader closes a ring that stands still while somebody watches.
+    The main thread asks for keyframes through the same ring when a client
+    does. ThreadSanitizer reports the pointer in any run if one of them has no
+    lock; AddressSanitizer sees the ring only if a request falls into the few
+    microseconds of a close."""
+    print("a ring that stands still is closed while its viewer asks for keyframes")
+    cert, key, fp = make_cert("peer-idle")
+    conf = os.path.join(WORK, "idle.conf")
+    log = os.path.join(WORK, "idle.rwd.log")
+    with open(conf, "w") as f:
+        f.write("[sensor]\nmodel = gc2053\nname = gc2053\ni2c_addr = 0x37\n\n"
+                "[webrtc]\nenabled = true\nudp_port = %d\nhttp_port = %d\nmax_clients = 2\n"
+                "cert = %s\nkey = %s\nlocal_ip = 127.0.0.1\nhttps = false\n\n"
+                "[log]\nlevel = debug\n" % (UDP_PORT, HTTP_PORT, cert, key))
+    env = dict(os.environ, RSS_MOCK_FRAMESOURCE="1", TSAN_OPTIONS="halt_on_error=0:exitcode=0",
+               ASAN_OPTIONS="abort_on_error=0:detect_leaks=1:halt_on_error=1")
+
+    def text():
+        with open(log, errors="replace") as f:
+            return f.read()
+
+    def wait_for(cond, timeout=20):
+        end = time.time() + timeout
+        while not cond() and time.time() < end:
+            time.sleep(0.05)
+        return cond()
+
+    def start(name, out):
+        return subprocess.Popen([os.path.join(OUT, name), "-c", conf, "-f", "-d"], stdout=out,
+                                stderr=subprocess.STDOUT, env=env)
+
+    with open(log, "w") as out:
+        rvd = start("rvd", subprocess.DEVNULL)
+        wait_for(lambda: os.path.exists("/dev/shm/rss_ring_main"))
+        rwd = start("rwd", out)
+    try:
+        wait_for(lambda: "video reader[0] started" in text())
+        time.sleep(1)
+        _, info = whip(offer(fp=fp))
+        pli = struct.pack("!BBH", 0x81, 206, 2) + b"\0" * 24
+        got = []
+        done = threading.Event()
+        t = threading.Thread(target=dtls_peer, args=(info, cert, key, 60, 40201), kwargs={
+            "on_rtp": got.append, "until": done.is_set, "rtcp": pli})
+        t.start()
+        video = wait_for(lambda: len(got) > 50, 10)
+        rvd.send_signal(signal.SIGSTOP)
+        closed = wait_for(lambda: text().count("idle, closing ring") >= 3, 10)
+        rvd.send_signal(signal.SIGCONT)
+        seen = len(got)
+        check("idle ring: closed under a viewer, who has video again after",
+              video and closed and wait_for(lambda: len(got) > seen + 50, 5),
+              "video: %s, closed: %s, packets: %d, then %d" % (video, closed, seen, len(got)))
+        done.set()
+        t.join()
+        check("idle ring: rwd runs on", rwd.poll() is None, text()[-600:])
+    finally:
+        rvd.send_signal(signal.SIGCONT)
+        for p in (rwd, rvd):
+            p.terminate()
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    reports = re.split(r"(?=WARNING: ThreadSanitizer|ERROR: AddressSanitizer)", text())[1:]
+    # Other flags of the threads race too: count the ring and its pointer
+    bad = [r for r in reports if "AddressSanitizer" in r
+           or re.search(r"#\d+ (rss_ring_close|rss_ring_request_idr) ", r)
+           or any("video_rings" in linecache.getline(f, int(n))
+                  for f, n in re.findall(r"#0 \S+ (\S+?):(\d+)", r))]
+    check("idle ring: no race on it or its pointer", not bad, "".join(bad)[:1500])
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     cert, key, _ = make_cert("tracker")
@@ -907,6 +991,8 @@ def main():
             sc(cert, key)
     if only == [""] or "old_region" in only:
         scenario_old_region()
+    if only == [""] or "idle_close" in only:
+        scenario_idle_close()
     print("%d passed, %d failed" % (PASS, len(FAILED)))
     for f in FAILED:
         print("  failed: " + f)
