@@ -1179,6 +1179,96 @@ if "$OUT/raptorctl" rod status > /dev/null 2>&1; then
 else
     skip "rod status" "disabled in config"
 fi
+
+# ── What rod draws ──
+# Text elements and receipts share rod_draw_text(). A text is drawn over an
+# older picture and must not keep any of it. A receipt's lines are drawn over
+# its background and must not wipe it.
+DRAW_FONT=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | sort | head -1)
+if [ -z "$DRAW_FONT" ]; then
+    skip "rod drawing" "no font on this host"
+elif "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    skip "rod drawing" "a rod is running already"
+else
+    sed -e '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' \
+        -e "/^\[osd\]/a font = $DRAW_FONT" "$CONFIG" > "$LOG_DIR/rod-draw.conf"
+    cat >> "$LOG_DIR/rod-draw.conf" <<'CONF'
+
+[osd.word]
+template = MMMMMMMM
+
+[osd.slip]
+type = receipt
+max_lines = 4
+max_line_length = 12
+bg_color = 0x80336699
+CONF
+    "$OUT/rod" -c "$LOG_DIR/rod-draw.conf" -f -d > "$LOG_DIR/rod-draw.log" 2>&1 &
+    draw_pid=$!
+    DAEMON_PIDS="$DAEMON_PIDS $draw_pid"
+    python3 - "$OUT/raptorctl" > "$LOG_DIR/rod-draw.txt" 2>&1 <<'DRAW_EOF' || true
+import struct, subprocess, sys, time
+
+BG = 0x80336699
+
+def ctl(*args):
+    subprocess.run([sys.argv[1], "rod", *args], stdout=subprocess.DEVNULL)
+
+def rows(name, back=0):
+    """The picture rvd would take, or the one rod draws over next (back=1), as rows of 0xAARRGGBB."""
+    with open("/dev/shm/rss_osd_osd_0_" + name, "rb") as f:
+        shm = f.read()
+    w, h, stride, size, active = struct.unpack_from("5I", shm)
+    start = 4096 + (active ^ back) * size
+    return [struct.unpack_from("%dI" % w, shm, start + y * stride) for y in range(h)]
+
+def drawn(pic):
+    return sum(p != 0 for row in pic for p in row)
+
+def until(cond):
+    for _ in range(100):
+        try:
+            if cond():
+                return
+        except (OSError, struct.error):
+            pass
+        time.sleep(0.1)
+
+def check(name, ok, why):
+    print("ok|" + name if ok else "bad|%s|%s" % (name, why))
+
+until(lambda: drawn(rows("word")) and drawn(rows("word", back=1)))
+wide = drawn(rows("word"))
+ctl("set-element", "word", "template=i")
+until(lambda: drawn(rows("word")) < wide / 4)
+left = drawn(rows("word"))
+check("rod text leaves nothing of the text before it", 0 < left < wide / 4,
+      "%d pixels drawn, %d before" % (left, wide))
+
+ctl("receipt", "slip", "TEA")
+ctl("receipt", "slip", "MILK")
+until(lambda: drawn(rows("slip")[len(rows("slip")) // 4:]))
+pic = rows("slip")
+lines, below = pic[:len(pic) // 2], pic[len(pic) // 2:]
+bg = sum(p == BG for row in lines for p in row)
+bare = len(lines) * len(lines[0]) - drawn(lines)
+text = drawn(lines) - bg
+check("rod receipt has its background behind its lines", bare == 0 and bg > text > 0,
+      "%d pixels of background, %d of text, %d empty" % (bg, text, bare))
+check("rod receipt has no background below its lines", drawn(below) == 0,
+      "%d pixels" % drawn(below))
+DRAW_EOF
+    while IFS='|' read -r draw_res draw_name draw_why; do
+        case "$draw_res" in
+            ok) pass "$draw_name" ;;
+            bad) fail "$draw_name" "$draw_why" ;;
+            *) fail "rod drawing" "$draw_res" ;;
+        esac
+    done < "$LOG_DIR/rod-draw.txt"
+    kill "$draw_pid" 2>/dev/null || true
+    wait "$draw_pid" 2>/dev/null || true
+fi
+
 if "$OUT/raptorctl" ric status > /dev/null 2>&1; then
     check_contains "ric status" "ok" "$OUT/raptorctl" ric status
 else

@@ -37,6 +37,7 @@ static void render_text_element(rod_state_t *st, rod_element_t *e, int s, const 
 	uint32_t scol = e->has_stroke_color ? e->stroke_color : st->settings.stroke_color;
 	int ssz = e->stroke_size >= 0 ? e->stroke_size : st->settings.font_stroke;
 
+	memset(buf, 0, es->width * es->height * 4);
 	rod_draw_text(st, s, es->font_idx, buf, es->width, es->height, text, e->align, col, scol,
 		      ssz);
 	rss_osd_publish(es->shm);

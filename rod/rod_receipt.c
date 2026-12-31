@@ -138,8 +138,8 @@ void rod_render_receipt(rod_state_t *st, rod_element_t *e, int s)
 		if (!line[0])
 			continue;
 
-		/* rod_draw_text clears its target, so render line-by-line
-		 * into offset slices of the main buffer. */
+		/* rod_draw_text draws at the top of its target, so render
+		 * line-by-line into offset slices of the main buffer. */
 		uint8_t *row_buf = buf + y_offset * bw * 4;
 		int row_h = line_h;
 		if (y_offset + row_h > (int)bh)

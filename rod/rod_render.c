@@ -208,6 +208,9 @@ static int measure_text(rod_font_t *f, const char *text)
 	return w;
 }
 
+/*
+ * Draw one line of text over what the buffer holds: the caller clears it.
+ */
 void rod_draw_text(rod_state_t *st, int stream_idx, int font_idx, uint8_t *buf, uint32_t buf_w,
 		   uint32_t buf_h, const char *text, int align, uint32_t color,
 		   uint32_t stroke_color, int stroke_size)
@@ -215,8 +218,6 @@ void rod_draw_text(rod_state_t *st, int stream_idx, int font_idx, uint8_t *buf, 
 	rod_font_t *f = &st->fonts[stream_idx][font_idx];
 	int stroke = stroke_size;
 	int baseline = f->ascender + (stroke > 0 ? stroke : 0);
-
-	memset(buf, 0, buf_w * buf_h * 4);
 
 	uint8_t txt_b = (uint8_t)(color & 0xFF);
 	uint8_t txt_g = (uint8_t)((color >> 8) & 0xFF);
