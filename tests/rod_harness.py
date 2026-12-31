@@ -5,8 +5,9 @@ Runs inside the private user/mount/net namespace set up by test-rod.sh.
 A stand-in for rvd answers on rvd.sock and keeps what osd-show told it.
 Legs: what is shown at the start, detection boxes that come and go, elements
 shown, hidden and removed by command, "disable" and "enable", a rod that is
-restarted alone, regions rvd has not picked up yet, and an rvd that takes
-connections and does not answer.
+restarted alone, regions rvd has not picked up yet, an rvd that takes
+connections and does not answer, and elements removed while rvd hangs or
+refuses.
 """
 import json
 import os
@@ -134,6 +135,14 @@ def wait_for(cond, timeout=6):
     return False
 
 
+def quiet(rvd, seconds=1.5):
+    """Wait until rod has asked rvd nothing for a while: what it asks next is counted."""
+    asked, since = rvd.asked, time.time()
+    while time.time() - since < seconds:
+        time.sleep(0.05)
+        if rvd.asked != asked:
+            asked, since = rvd.asked, time.time()
+
 def expect(rvd, name, region, shown):
     ok = wait_for(lambda: rvd.shown.get(region, True) == shown)
     check(name, ok, "%s is %s" % (region, "hidden" if shown else "shown"))
@@ -238,6 +247,58 @@ def main():
     time.sleep(1)
     check("without [motion]: nothing is said about boxes", "1/detect" not in rvd.shown)
     rod.stop("nomotion")
+
+    # The element is gone from rod after the command: rod has to come back to its regions.
+    # One removal for each rod: rod_remove_element() closes fd 0, and from the second removal
+    # on that is the connection of the caller.
+    text = ("0/time", "1/time", "0/up", "1/up")
+    rvd.shown.clear()
+    rod = Rod("removed", motion=False, visible=True)
+    wait_for(lambda: all(r in rvd.shown for r in text))
+    rvd.silent = True
+    asked = rvd.asked
+    ctl({"cmd": "remove-element", "name": "up"})
+    time.sleep(5)
+    asked = rvd.asked - asked
+    check("removed while rvd hangs: rod leaves rvd alone for a while", asked <= 3,
+          "asked %d times" % asked)
+    check("removed while rvd hangs: rod answers meanwhile",
+          ctl({"cmd": "status"}).get("status") == "ok")
+    # Stream 1 was not asked for at all while rvd hung
+    rvd.silent = False
+    expect(rvd, "removed while rvd hung: left out once rvd answers", "1/up", False)
+    expect(rvd, "on the main stream as well", "0/up", False)
+    rod.stop("removed")
+
+    rvd.shown.clear()
+    rod = Rod("readded", motion=False, visible=True)
+    wait_for(lambda: all(r in rvd.shown for r in text))
+    rvd.silent = True
+    ctl({"cmd": "remove-element", "name": "time"})
+    # An rvd that hung may still do what it did not answer
+    rvd.shown["0/time"] = rvd.shown["1/time"] = False
+    ctl({"cmd": "add-element", "name": "time", "template": "%time%"})
+    rvd.silent = False
+    expect(rvd, "removed and added again while rvd hung: shown", "1/time", True)
+    time.sleep(4)
+    check("the hide of the removed one does not come after that",
+          rvd.shown["0/time"] and rvd.shown["1/time"])
+    rod.stop("readded")
+
+    # Two streams: asked when the element goes, once more, and no more after that
+    rvd.shown.clear()
+    rod = Rod("refused", motion=False, visible=True)
+    wait_for(lambda: all(r in rvd.shown for r in text))
+    quiet(rvd)
+    rvd.regions = False
+    asked = rvd.asked
+    ctl({"cmd": "remove-element", "name": "time"})
+    time.sleep(7.5)
+    asked = rvd.asked - asked
+    check("removed while rvd refuses: asked once more and then let be", asked == 4,
+          "asked %d times" % asked)
+    rvd.regions = True
+    rod.stop("refused")
 
     print("Results: %d passed, %d failed" % (PASS, len(FAILED)))
     return 1 if FAILED else 0
