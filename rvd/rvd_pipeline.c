@@ -2249,6 +2249,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 	rvd_stream_t *s = &st->streams[idx];
 
 	s->started_us = rss_timestamp_us();
+	rvd_bitrate_reset(&s->avg_bitrate, atomic_load(&s->pub_bytes), s->started_us);
 	s->fs_enable_failed = false;
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start

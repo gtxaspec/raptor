@@ -19,6 +19,7 @@
 
 #include "greatest.h"
 #include "../rvd/rvd.h"
+#include <cJSON.h>
 
 /* ── Recording HAL layer ──
  *
@@ -1663,6 +1664,45 @@ TEST get_rc_mode_reads_enc_cfg(void)
 	PASS();
 }
 
+static int rec_enc_get_avg_bitrate(void *ctx, int chn, uint32_t *bitrate)
+{
+	(void)ctx;
+	(void)chn;
+	*bitrate = 1; /* what the Ingenic library has here: packets, not a rate */
+	return 0;
+}
+
+/* avg_bitrate is what the stream published, whatever the HAL says */
+TEST avg_bitrate_is_the_published_rate(void)
+{
+	setup();
+	ops.enc_get_avg_bitrate = rec_enc_get_avg_bitrate;
+	rvd_bitrate_reset(&st.streams[1].avg_bitrate, 0, rss_timestamp_us() - 10000000);
+	atomic_store(&st.streams[1].pub_bytes, 625000);
+
+	static const char *const cmds[] = {
+		"{\"cmd\":\"get-bitrate\",\"channel\":1}",
+		"{\"cmd\":\"status\"}",
+		"{\"cmd\":\"config-show\"}",
+	};
+	for (int i = 0; i < 3; i++) {
+		call(cmds[i]);
+		cJSON *r = cJSON_Parse(resp);
+		ASSERT(r);
+		cJSON *in = i == 2 ? cJSON_GetObjectItem(r, "config") : r;
+		cJSON *item = i ? cJSON_GetArrayItem(cJSON_GetObjectItem(in, "streams"), 1) : r;
+		double avg = cJSON_GetNumberValue(cJSON_GetObjectItem(item, "avg_bitrate"));
+		cJSON_Delete(r);
+		/* 500 kbit/s, less the time the test itself takes */
+		ASSERT(avg > 400000 && avg <= 500000);
+	}
+
+	call("{\"cmd\":\"get-bitrate\",\"channel\":0}");
+	ASSERT(strstr(resp, "\"avg_bitrate\":0"));
+	teardown();
+	PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Suite
  * ══════════════════════════════════════════════════════════════════ */
@@ -1772,4 +1812,5 @@ SUITE(ctrl_suite)
 	/* Getters read from correct source */
 	RUN_TEST(get_qp_bounds_reads_enc_cfg);
 	RUN_TEST(get_rc_mode_reads_enc_cfg);
+	RUN_TEST(avg_bitrate_is_the_published_rate);
 }
