@@ -40,3 +40,4 @@ fuzz/fuzz_wt_json
 # stays tracked (ignore only hides new files). Refresh seeds with add -f.
 fuzz/corpus/
 tests/tools/
+__pycache__/
