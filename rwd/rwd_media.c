@@ -737,6 +737,17 @@ static void *rwd_client_send_thread(void *arg)
 static const char *ring_names[RWD_STREAM_COUNT] = {"main",   "sub",	"s1_main",
 						   "s1_sub", "s2_main", "s2_sub"};
 
+/* A client's setup and the keyframe requests of clients use the pointer on
+ * the main thread, under clients_lock: take the ring from them first. */
+static void rwd_video_ring_close(rwd_server_t *srv, int s)
+{
+	pthread_mutex_lock(&srv->clients_lock);
+	rss_ring_t *ring = srv->video_rings[s];
+	srv->video_rings[s] = NULL;
+	pthread_mutex_unlock(&srv->clients_lock);
+	rss_ring_close(ring);
+}
+
 void *rwd_video_reader_thread(void *arg)
 {
 	rwd_server_t *srv = arg;
@@ -914,8 +925,7 @@ void *rwd_video_reader_thread(void *arg)
 				if (idle[s] >= 40) { /* ~2s at 50ms timeout */
 					RSS_DEBUG("media: video[%d] idle, closing ring (%s)", s,
 						  ring_names[s]);
-					rss_ring_close(srv->video_rings[s]);
-					srv->video_rings[s] = NULL;
+					rwd_video_ring_close(srv, s);
 					idle[s] = 0;
 				}
 				continue;
