@@ -252,7 +252,7 @@ struct rwd_server {
 	int opus_complexity; /* 0-10 for transcode encoder */
 	int opus_bitrate;    /* bps for transcode encoder */
 	int wire_codec;	     /* codec actually sent on the wire (set by audio reader) */
-	int wire_pt;	     /* RTP payload type for wire codec */
+	int wire_pt;	     /* RTP payload type for wire codec (Opus: offer.audio_pt instead) */
 	int wire_clock;	     /* RTP clock rate for wire codec */
 
 	int udp_port;

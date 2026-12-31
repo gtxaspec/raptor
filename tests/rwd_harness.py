@@ -75,7 +75,7 @@ def offer(ufrag="atk1", fp=ZERO_FP, cands=""):
 
 
 class Daemon:
-    def __init__(self, name, maxc=2, auth="", extra="", https=False):
+    def __init__(self, name, maxc=2, auth="", extra="", https=False, rings_args=None):
         self.log = os.path.join(WORK, name + ".rwd.log")
         conf = os.path.join(WORK, name + ".conf")
         cert, key, _ = make_cert("rwd-" + name)
@@ -88,7 +88,7 @@ class Daemon:
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "abort_on_error=0:detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
-        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")],
+        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")] + (rings_args or []),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                                       env=env)
         time.sleep(1.0)
@@ -154,6 +154,7 @@ def whip(sdp, headers=None, tls=False):
         "ufrag": re.search(r"a=ice-ufrag:(\S+)", body).group(1),
         "pwd": re.search(r"a=ice-pwd:(\S+)", body).group(1),
         "id": hdrs["location"].rsplit("/", 1)[1],
+        "sdp": body,
     }
 
 
@@ -182,9 +183,11 @@ def stun_ping(sock, info, timeout=1.0):
     return False
 
 
-def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False):
+def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False, on_rtp=None,
+              until=lambda: False):
     """Run an openssl DTLS client behind a relay that owns the ICE address.
-    Returns the number of RTP/SRTCP packets the camera sent afterwards."""
+    Returns the number of RTP/SRTCP packets the camera sent afterwards;
+    on_rtp() is given each one, and until() ends it early."""
     cam = ("127.0.0.1", UDP_PORT)
     up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     up.bind(("127.0.0.1", port))
@@ -216,7 +219,9 @@ def dtls_peer(info, cert=None, key=None, seconds=6, port=40001, until_rtp=False)
                     down.sendto(data, peer)
             elif 128 <= data[0] <= 191:
                 rtp += 1
-        if until_rtp and rtp:
+                if on_rtp:
+                    on_rtp(data)
+        if until() or (until_rtp and rtp):
             break
         if time.time() - last_stun > 2:
             up.sendto(stun_request(info["ufrag"], info["pwd"])[0], cam)
@@ -625,6 +630,66 @@ def scenario_wt_race(cert, key):
     tr.close()
 
 
+def scenario_audio_pt(cert, key):
+    """Opus has no number of its own: Chrome offers it as 111, Firefox as 109.
+    A browser drops what comes under a number it did not offer."""
+    print("each viewer's sound is answered and sent under the payload type it offered")
+    pcert, pkey, fp = make_cert("peer-audio")
+
+    def sdp(pt):
+        return offer(fp=fp).replace("SAVPF 111 0", "SAVPF %d 0 8" % pt).replace("111", str(pt))
+
+    def heard(info, port, got):
+        """The payload types of 20 packets that are neither video nor RTCP"""
+        def rtp(d):
+            if not 200 <= d[1] <= 209 and d[1] & 127 != 96:
+                got.append(d[1] & 127)
+        dtls_peer(info, pcert, pkey, 15, port, on_rtp=rtp, until=lambda: len(got) >= 20)
+
+    # audio_mode, codec of the audio ring, number and name of the sound (no number: the client's)
+    for mode, ring, fixed, name in (("opus", "l16", None, "opus/48000/2"),
+                                    ("auto", "opus", None, "opus/48000/2"),
+                                    ("auto", "pcma", 8, "PCMA/8000"),
+                                    ("pcmu", "l16", 0, "PCMU/8000")):
+        # Three viewers at once; the third comes over WebTorrent
+        tr = Tracker(cert, key)
+        d = Daemon("audio-pt-%s-%s" % (mode, ring), maxc=3, auth="audio_mode = " + mode,
+                   extra=wt_extra(), rings_args=[ring])
+        # Until its audio reader has read the ring's codec, rwd answers with a default
+        wait_log(d, " passthrough" if mode == "auto" else " → ")
+        viewers = [(pt, whip(sdp(pt))[1]) for pt in (109, 111)]
+        sk = share_key(d)
+        tr.connected.wait(10)
+        tr.send(wt_offer(sk, new_offer_id(), sdp(120)))
+        if tr.wait_answers(1, 5):
+            body = tr.answers[0]["answer"]["sdp"]
+            viewers.append((120, {"ufrag": re.search(r"a=ice-ufrag:(\S+)", body).group(1),
+                                  "pwd": re.search(r"a=ice-pwd:(\S+)", body).group(1),
+                                  "sdp": body}))
+        check("%s, %s ring: three viewers answered" % (mode, ring),
+              len(viewers) == 3 and all(info for _, info in viewers))
+        got = [[] for _ in viewers]
+        ths = [threading.Thread(target=heard, args=(info, 40001 + 10 * i, got[i]))
+               for i, (_, info) in enumerate(viewers) if info]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        for (pt, info), pts in zip(viewers, got):
+            want = pt if fixed is None else fixed
+            who = "%s, %s ring, Opus offered as %d" % (mode, ring, pt)
+            audio = info["sdp"][info["sdp"].index("m=audio"):] if info else ""
+            check(who + ": answered as %d" % want,
+                  re.findall(r"m=audio \d+ \S+ (.*)\r\n", audio) == [str(want)] and
+                  re.findall(r"a=rtpmap:(.*)\r\n", audio) == ["%d %s" % (want, name)] and
+                  set(re.findall(r"a=fmtp:(\d+)", audio)) <= {str(want)}, audio[:60])
+            check(who + ": sent as %d" % want, set(pts) == {want}, "%s" % sorted(set(pts)))
+        check("%s, %s ring: daemon healthy" % (mode, ring),
+              d.alive() and d.sanitizer_report() is None, str(d.sanitizer_report()))
+        d.stop()
+        tr.close()
+
+
 def stun_rate(info, seconds):
     """Fraction of STUN checks (one per 250 ms) the media loop answers."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -740,7 +805,8 @@ def main():
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()
-    for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race):
+    for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race,
+               scenario_audio_pt):
         if only == [""] or sc.__name__[9:] in only:
             sc(cert, key)
     print("%d passed, %d failed" % (PASS, len(FAILED)))

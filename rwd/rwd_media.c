@@ -360,7 +360,8 @@ int rwd_media_setup(rwd_client_t *c)
 		if (udp_a.self) {
 			c->srtp_audio = compy_transport_srtp(udp_a, suite, &send_key);
 
-			int audio_pt = srv->wire_pt;
+			int audio_pt = srv->wire_codec == RWD_CODEC_OPUS ? c->offer.audio_pt
+									 : srv->wire_pt;
 			int audio_clock = srv->wire_clock;
 			c->rtp_audio = Compy_RtpTransport_new(c->srtp_audio, (uint8_t)audio_pt,
 							      audio_clock);
