@@ -107,6 +107,7 @@ struct rvd_state {
 
 	/* Sensors */
 	int sensor_count;
+	bool sensor_size_from_hal; /* no /proc/jz/sensor: the HAL gave the size */
 	/* ISP running mode last applied to every sensor (boot: day). A repeat
 	 * is answered without the SDK: a T23 dual-camera night switch blocks
 	 * this thread for tens of seconds, and ric re-asserts its mode after

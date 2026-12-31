@@ -678,6 +678,23 @@ static int mock_isp_get_sensor_fps(void *ctx, uint32_t *fps_num, uint32_t *fps_d
 }
 
 /*
+ * RSS_MOCK_SENSOR_SIZE=<w>x<h>  the sensor's size as the HAL knows it, as on
+ *                               the Infinity6C and T32 to T41; absent, the HAL
+ *                               cannot tell, as on the older SoCs
+ */
+static int mock_isp_get_sensor_attr(void *ctx, uint32_t *width, uint32_t *height)
+{
+	(void)ctx;
+	const char *v = getenv("RSS_MOCK_SENSOR_SIZE");
+
+	if (!v)
+		return RSS_ERR_NOTSUP;
+	if (!width || !height || sscanf(v, "%ux%u", width, height) != 2)
+		return RSS_ERR_INVAL;
+	return RSS_OK;
+}
+
+/*
  * RSS_MOCK_DIRECT_SENSORS=<n>  the ISP driver was loaded with direct_mode=n;
  *                              absent, the HAL cannot tell, as on SoCs where
  *                              the parameter means something else; "error",
@@ -925,6 +942,7 @@ static const rss_hal_ops_t mock_ops = {
 	.isp_get_max_again = (void *)mock_isp_get_u32,
 	.isp_get_max_dgain = (void *)mock_isp_get_u32,
 	.isp_get_sensor_fps = mock_isp_get_sensor_fps,
+	.isp_get_sensor_attr = mock_isp_get_sensor_attr,
 	.isp_get_direct_sensors = mock_isp_get_direct_sensors,
 	.isp_get_sinter_strength = (void *)mock_isp_get_u8,
 	.isp_get_temper_strength = (void *)mock_isp_get_u8,
