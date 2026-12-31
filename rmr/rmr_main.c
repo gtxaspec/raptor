@@ -1658,37 +1658,38 @@ static int track_service(rmr_state_t *st, rmr_track_t *t)
 	return n;
 }
 
-static void audio_ring_params(rmr_state_t *st)
+static void audio_ring_params(rmr_state_t *st, const rss_stream_info_t *si)
 {
-	const rss_ring_header_t *ahdr = rss_ring_get_header(st->audio_ring);
-	st->audio_codec = ahdr->codec;
-	st->audio_sample_rate = ahdr->fps_num;
-	st->audio_aot = ahdr->profile;
+	st->audio_codec = si->codec;
+	st->audio_sample_rate = si->fps_num;
+	st->audio_aot = si->profile;
 	st->audio_bps =
 		(st->audio_codec == RMR_AUDIO_PCMU || st->audio_codec == RMR_AUDIO_PCMA) ? 1 : 2;
 	st->audio_samples_per_frame = 0;
 	/* HE-AAC frames carry 2048 samples; the producer declares the size
 	 * in the ring header. */
 	if (st->audio_codec == RMR_AUDIO_AAC)
-		st->audio_samples_per_frame = ahdr->width ? ahdr->width : 1024;
+		st->audio_samples_per_frame = si->width ? si->width : 1024;
 	else if (st->audio_codec == RMR_AUDIO_OPUS)
 		st->audio_samples_per_frame = st->audio_sample_rate / 50;
 }
 
 /* The producer writes the stream parameters just after it creates the ring:
- * one without a sample rate is not ready yet. */
+ * one without a sample rate is not ready yet. They are read as one set, or
+ * the rate could come with a profile that is not written yet. */
 static bool audio_attach(rmr_state_t *st)
 {
 	rss_ring_t *ring = rss_ring_open("audio");
 	if (!ring)
 		return false;
-	if (rss_ring_get_header(ring)->fps_num == 0) {
+	rss_stream_info_t si;
+	if (rss_ring_get_stream_info(ring, &si) != 0 || si.fps_num == 0) {
 		rss_ring_close(ring);
 		return false;
 	}
 	rss_ring_check_version(ring, "audio");
 	st->audio_ring = ring;
-	audio_ring_params(st);
+	audio_ring_params(st, &si);
 	st->audio_idle_since_us = rss_timestamp_us();
 	return true;
 }
