@@ -11,6 +11,11 @@
 # pre-roll, beside its picture and never from before the ring went away. A
 # clip already open when the ring comes is replaced by one with the track.
 #
+# A killed rad leaves the file of its ring behind, and rmr attaches that again
+# every few seconds. create_rings --audio-only, killed with SIGKILL, stands in
+# for it. Checks: the dead ring's last frame is not taken for sound, the dead
+# ring cuts no file and asks for no keyframe.
+#
 # Runs in a private user, mount and network namespace (own /dev/shm, /run).
 # Requires: asan-out (./build-asan.sh), python3, ffprobe.
 #
@@ -49,6 +54,7 @@ fi
 PASS=0
 FAIL=0
 RINGS_PID=
+RAD_PID=
 RMR_PID=
 
 pass() { echo "  PASS  $1"; PASS=$((PASS + 1)); }
@@ -59,9 +65,9 @@ stop_pid() { # pid -> its exit status
 	kill "$1" 2> /dev/null
 	wait "$1" 2> /dev/null
 }
-trap 'stop_pid "$RMR_PID"; stop_pid "$RINGS_PID"' EXIT
+trap 'stop_pid "$RMR_PID"; stop_pid "$RINGS_PID"; stop_pid "$RAD_PID"' EXIT
 
-conf() { # leg mode audio_enabled
+conf() { # leg mode audio_enabled [segment_seconds]
 	mkdir -p "$WORK/$1/clips"
 	cat > "$WORK/$1.conf" << EOF
 [audio]
@@ -73,7 +79,7 @@ audio = true
 mode = $2
 stream = 0
 storage_path = $WORK/$1
-segment_seconds = 600
+segment_seconds = ${4:-600}
 prebuffer_sec = 5
 clip_length_sec = 60
 
@@ -94,15 +100,79 @@ leg() { # name mode audio_enabled: fresh rings without audio, then rmr
 	RMR_PID=$!
 }
 
-leg_end() {
-	stop_pid "$RMR_PID" && pass "$LEG: rmr exits cleanly" || fail "$LEG: rmr exit status"
+# The audio ring alone, from a producer of its own, as rad's is
+rad() { # [codec]
+	"$OUT/create_rings" --audio-only "$@" >> "$WORK/rad-$LEG.log" 2>&1 &
+	RAD_PID=$!
+}
+
+rad_kill() { # the file of its ring stays in /dev/shm
+	kill -9 "$RAD_PID"
+	wait "$RAD_PID" 2> /dev/null
+	RAD_PID=
+}
+
+# The next rad. The dead ring's file goes first: a ring made anew in that file
+# while rmr has it attached is another fault, and not what these legs are for.
+rad_back() { # [codec]
+	rm -f /dev/shm/rss_ring_audio
+	rad "$@"
+}
+
+# name [dead]: video and audio rings from two producers, then rmr, mode both;
+# with "dead", rad is killed before rmr starts. A keyframe every 0.4 s, so that
+# a file opens soon after it is asked for. These legs count files: the
+# segments are a day long, and a leg waits when the day's boundary would fall
+# inside it.
+leg_rad() {
+	local left=$((86400 - $(date +%s) % 86400))
+	[ $left -gt 60 ] || sleep $left
+	echo "--- $1 ---"
+	LEG=$1
+	rm -rf "${WORK:?}/$1" "$WORK/rad-$1.log"
+	conf "$1" both true 86400
+	"$OUT/create_rings" --no-audio --gop 10 --log-idr > "$WORK/rings-$1.log" 2>&1 &
+	RINGS_PID=$!
+	rad
+	sleep 1
+	[ -z "${2:-}" ] || rad_kill
+	"$OUT/rmr" -c "$WORK/$1.conf" -f -d > "$WORK/rmr-$1.log" 2>&1 &
+	RMR_PID=$!
+}
+
+leg_stop() { # -> rmr's exit status
+	local rc
+	stop_pid "$RMR_PID"
+	rc=$?
 	RMR_PID=
 	stop_pid "$RINGS_PID"
 	RINGS_PID=
+	stop_pid "$RAD_PID"
+	RAD_PID=
+	rm -f /dev/shm/rss_ring_audio # what a killed producer left
 	if grep -q "Sanitizer\|runtime error:" "$WORK/rmr-$LEG.log"; then
 		fail "$LEG: sanitizer report"
 		grep -A20 "Sanitizer\|runtime error" "$WORK/rmr-$LEG.log" | head -40
 	fi
+	return $rc
+}
+
+leg_end() {
+	leg_stop && pass "$LEG: rmr exits cleanly" || fail "$LEG: rmr exit status"
+}
+
+# A leg that must act within a moment of rmr's, the two seconds for which it
+# keeps a dead ring attached or closed, returns 2 when it came too late. That
+# says nothing about rmr: the leg is run again, three times at most.
+in_time() { # leg function
+	local n
+	for n in 1 2 3; do
+		"$1"
+		[ $? = 2 ] || return 0
+		leg_stop || fail "$LEG: rmr exit status"
+		echo "  note  $LEG: missed its moment (try $n)"
+	done
+	fail "$LEG: missed its moment three times: timing, not rmr"
 }
 
 ctl() { "$OUT/raptorctl" -j "{\"daemon\":\"rmr\",\"cmd\":\"$1\"}" 2> /dev/null; }
@@ -125,12 +195,33 @@ wait_for() { # seconds python-condition
 	return 1
 }
 
-wait_log() { # seconds pattern
+wait_log() { # seconds pattern [count]: rmr has logged the line, count times
 	for _ in $(seq $(($1 * 10))); do
-		grep -q "$2" "$WORK/rmr-$LEG.log" && return 0
+		[ "$(grep -c "$2" "$WORK/rmr-$LEG.log")" -ge "${3:-1}" ] && return 0
 		sleep 0.1
 	done
 	return 1
+}
+
+# in_window what from until: in rmr's log, after the first line with "from", a
+# line with "what" comes before any with "until". Tells that the leg did what
+# it set out to do at the moment it meant to.
+in_window() {
+	awk -v w="$1" -v f="$2" -v u="$3" '
+		!on { on = index($0, f) > 0; next }
+		index($0, u) { exit }
+		index($0, w) { ok = 1; exit }
+		END { exit !ok }' "$WORK/rmr-$LEG.log"
+}
+
+idrs() { grep -c "IDR requested" "$WORK/rings-$LEG.log"; }
+
+# What makes rmr ask for a keyframe on a machine too slow for it: a ring that
+# lapped it, a writer that fell behind. True when the leg had none of it.
+no_idr_cause() {
+	[ "$(st_get "d['dropped'] + d['frames_lost']")" = 0 ] && ! grep -q \
+		"main loop stalled\|storage behind\|frame overwritten\|video ring active" \
+		"$WORK/rmr-$LEG.log"
 }
 
 # "v_start v_end a_start a_end behind" of a file, or "video only". behind is
@@ -173,7 +264,8 @@ sys.exit(0 if $2 else 1)"
 }
 
 segments() { find "$WORK/$LEG" -path '*/clips' -prune -o -name '*.mp4' -print | sort; }
-newest_clip() { find "$WORK/$LEG/clips" -name '*.mp4' | sort | tail -1; }
+clips() { find "$WORK/$LEG/clips" -name '*.mp4' | sort; }
+newest_clip() { clips | tail -1; }
 
 make_clip() { # seconds: records one and waits until it is closed
 	ctl start > /dev/null
@@ -250,6 +342,67 @@ CLIP=$(newest_clip)
 holds "$CLIP" "ve > 5 and as_ > 2 and abs(ve - ae) < 0.5" &&
 	pass "the new clip has the pre-roll again, and sound from when it came" ||
 	fail "new clip: $(probe "$CLIP")"
+
+rad_dead_at_start() {
+	leg_rad rad-dead-at-start dead
+	wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+	ctl start > /dev/null # a clip, while rmr has the dead ring from its start
+	wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
+	in_window "motion clip started" "audio: codec=" "audio ring idle" || return 2
+	sleep 1
+	ctl stop > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+	wait_log 8 "audio ring attached (late)" || fail "$LEG: rmr did not attach the dead ring"
+	leg_end
+	grep -q "audio ring live" "$WORK/rmr-$LEG.log" &&
+		fail "a dead ring's last frame is taken for sound at startup" ||
+		pass "a dead ring is no sound at startup"
+	SOUND=
+	for f in $(segments) $(clips); do
+		[ "$(probe "$f")" = "video only" ] || SOUND="$SOUND $(basename "$f"): $(probe "$f")"
+	done
+	[ -z "$SOUND" ] && pass "and its last frame is in no file" ||
+		fail "a dead ring's frame in a file:$SOUND"
+	return 0
+}
+in_time rad_dead_at_start
+
+rad_is_killed() {
+	leg_rad rad-is-killed
+	wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+	sleep 3
+	rad_kill
+	wait_log 6 "audio ring idle" || fail "$LEG: rmr kept the dead ring"
+	local idrs0 cause=
+	idrs0=$(idrs)
+	ctl pause > /dev/null # a new segment and a clip, opened while the ring is closed
+	ctl resume > /dev/null
+	ctl start > /dev/null
+	wait_log 6 "audio ring attached (late)" || fail "$LEG: the dead ring was not attached again"
+	in_window "recording segment:" "audio ring idle" "audio ring attached (late)" &&
+		in_window "motion clip started" "audio ring idle" "audio ring attached (late)" ||
+		return 2
+	wait_log 12 "audio ring attached (late)" 3 || fail "$LEG: the dead ring was not attached again"
+	sleep 1
+	ctl stop > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+	sleep 0.5
+	no_idr_cause || cause=yes
+	idrs0=$(($(idrs) - idrs0))
+	leg_end
+	FILES="$(segments | wc -l) segments, $(clips | wc -l) clips"
+	[ "$FILES" = "2 segments, 1 clips" ] && ! grep -q "audio arrived" "$WORK/rmr-$LEG.log" &&
+		pass "a dead ring does not cut the recording" || fail "with a dead ring: $FILES"
+	if [ "$idrs0" = 0 ]; then
+		pass "nor asks for a keyframe"
+	elif [ -n "$cause" ]; then
+		echo "  note  $idrs0 keyframes asked for, rmr was behind: not judged"
+	else
+		fail "$idrs0 keyframes asked for while rad was down"
+	fi
+	return 0
+}
+in_time rad_is_killed
 
 leg audio-off continuous false
 T0=$(date +%s%N)

@@ -138,6 +138,7 @@ struct rmr_state {
 
 	/* Audio, shared: written into every track's files */
 	rss_ring_t *audio_ring;
+	bool audio_live; /* a frame was read since the ring was attached */
 	uint64_t audio_read_seq;
 	uint32_t audio_codec;
 	uint32_t audio_sample_rate;

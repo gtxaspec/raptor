@@ -1337,7 +1337,7 @@ static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
 			/* A file gets its tracks when it is opened: one opened
 			 * while the audio ring was away ends here, or it would
 			 * stay silent to its last frame. */
-			bool gains_audio = st->audio_ring && !t->seg_audio;
+			bool gains_audio = st->audio_live && !t->seg_audio;
 			if (gains_audio)
 				RSS_INFO("%s: audio arrived, next segment has its track",
 					 t->ring_name);
@@ -1395,7 +1395,7 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 
 	/* A clip opened while the audio ring was away: replaced by one with
 	 * the audio track, which gets the pre-roll again */
-	if (t->clip_mux && st->audio_ring && !t->clip_audio) {
+	if (t->clip_mux && st->audio_live && !t->clip_audio) {
 		RSS_INFO("%s: audio arrived, the clip reopens with its track", t->ring_name);
 		t->replaying = false;
 		close_clip(t);
@@ -1721,6 +1721,28 @@ static void audio_prebuf_drop(rmr_state_t *st)
 		st->audio_pb->count = 0;
 }
 
+/* Read on from after the ring's newest frame. That frame is not new sound:
+ * in a dead ring it is the last one of a rad that is gone. */
+static void audio_skip_old(rmr_state_t *st)
+{
+	st->audio_read_seq = atomic_load(&rss_ring_get_header(st->audio_ring)->write_seq) + 1;
+}
+
+/* Sound is there when a frame was read, not when the ring was attached: a
+ * killed rad leaves the file of its ring behind, and rmr attaches that every
+ * few seconds without a frame ever coming. Files without an audio track end
+ * at their next keyframe. */
+static void audio_arrived(rmr_state_t *st)
+{
+	RSS_DEBUG("audio ring live");
+	st->audio_live = true;
+	for (int i = 0; i < st->track_count; i++) {
+		rmr_track_t *t = &st->tracks[i];
+		if (t->ring && t->mux && !t->seg_audio)
+			rss_ring_request_idr(t->ring);
+	}
+}
+
 /* One audio ring feeds every track's files. Returns frames consumed. */
 static int audio_service(rmr_state_t *st)
 {
@@ -1732,18 +1754,11 @@ static int audio_service(rmr_state_t *st)
 		st->audio_retry_us = now + AUDIO_RETRY_US;
 		if (!audio_attach(st))
 			return 0;
-		/* Start reading from current position (skip stale frames) */
-		st->audio_read_seq = atomic_load(&rss_ring_get_header(st->audio_ring)->write_seq);
+		audio_skip_old(st);
 		st->audio_last_ws = 0;
 		RSS_DEBUG("audio ring attached (late): codec=%u rate=%u frame_samples=%u aot=%u",
 			  st->audio_codec, st->audio_sample_rate, st->audio_samples_per_frame,
 			  st->audio_aot);
-		/* files without an audio track end at their next keyframe */
-		for (int i = 0; i < st->track_count; i++) {
-			rmr_track_t *t = &st->tracks[i];
-			if (t->ring && t->mux && !t->seg_audio)
-				rss_ring_request_idr(t->ring);
-		}
 	}
 
 	int n = 0;
@@ -1755,6 +1770,8 @@ static int audio_service(rmr_state_t *st)
 		if (ret != 0)
 			break;
 		n++;
+		if (!st->audio_live)
+			audio_arrived(st);
 		if (st->audio_pb)
 			rmr_prebuf_push(st->audio_pb, st->audio_buf, alen, ameta.timestamp, 0);
 		audio_write_tracks(st, st->audio_buf, alen, audio_frame_samples(st, alen),
@@ -1770,6 +1787,7 @@ static int audio_service(rmr_state_t *st)
 		RSS_DEBUG("audio ring idle, closing");
 		rss_ring_close(st->audio_ring);
 		st->audio_ring = NULL;
+		st->audio_live = false;
 		audio_prebuf_drop(st);
 		st->audio_retry_us = now + AUDIO_RETRY_US;
 	}
@@ -1790,6 +1808,11 @@ static void record_loop(rmr_state_t *st)
 {
 	int ctrl_fd = st->ctrl ? rss_ctrl_get_fd(st->ctrl) : -1;
 	bool standby = false; /* no writable destination: detached from rings */
+
+	/* The ring attached at startup: its frames so far are from before the
+	 * first file */
+	if (st->audio_ring)
+		audio_skip_old(st);
 
 	int64_t iter_us = rss_timestamp_us();
 	while (rss_running(st->running)) {
@@ -1828,6 +1851,7 @@ static void record_loop(rmr_state_t *st)
 				if (st->audio_ring) {
 					rss_ring_close(st->audio_ring);
 					st->audio_ring = NULL;
+					st->audio_live = false;
 				}
 				audio_prebuf_drop(st);
 				RSS_WARN("no writable storage: standing by, rings released");
