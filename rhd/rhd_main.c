@@ -901,13 +901,28 @@ static void server_run(rhd_server_t *srv)
 				audio_idle_count = 0;
 			}
 
+			/* A position more than one past the newest frame is from an
+			 * older ring: the request handler can open one too */
+			if (audio_read_seq > audio_last_write_seq + 1)
+				audio_read_seq = audio_last_write_seq;
+
 			/* Drain all available audio frames */
 			for (int af = 0; af < 20 && srv->audio_ring; af++) {
 				uint32_t alen;
 				rss_ring_slot_t meta;
+				uint64_t pre_seq = audio_read_seq;
 				int ret = rss_ring_read(srv->audio_ring, &audio_read_seq, audio_buf,
 							sizeof(audio_buf), &alen, &meta);
 				if (ret == RSS_EOVERFLOW) {
+					if (audio_read_seq == pre_seq) {
+						/* RAD was killed, and its successor
+						 * recreated the ring in the same file:
+						 * reads overflow until it is reopened */
+						RSS_INFO("audio ring recreated, reopening");
+						rss_ring_close(srv->audio_ring);
+						srv->audio_ring = NULL;
+						break;
+					}
 					audio_read_seq = ahdr->write_seq;
 					continue;
 				}

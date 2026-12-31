@@ -371,6 +371,80 @@ def http_legs():
     check("http daemon exits cleanly (rc=%s)" % rc, rc == 0)
 
 
+def audio_legs():
+    """RAD restarts: /audio has sound again, for whoever listened meanwhile and for
+    whoever comes later"""
+    print("-- audio, its producer restarted", flush=True)
+    d = Rhd("audio")
+
+    def listen():
+        s = raw_conn()
+        s.settimeout(60)  # sits out the silence
+        s.sendall(b"GET /audio HTTP/1.0\r\n\r\n")
+        got = [0]
+
+        def count():
+            try:
+                while True:
+                    n = len(s.recv(65536))
+                    if not n:
+                        break
+                    got[0] += n
+            except OSError:
+                pass
+
+        threading.Thread(target=count, daemon=True).start()
+        return s, got
+
+    def leave(s):
+        s.shutdown(socket.SHUT_RDWR)  # close() alone waits for the recv() in count()
+        s.close()
+
+    def plays(got):
+        """Half a second of 16 kHz L16 arrives within 6 s"""
+        n0 = got[0]
+        return wait_for(lambda: got[0] - n0 > 16000, 6)
+
+    def start_producer():
+        d.rings = subprocess.Popen(d.rings.args, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.STDOUT, env=ENV)
+        time.sleep(1)  # what was queued has arrived
+
+    s, heard = listen()
+    check("a listener has sound", plays(heard))
+    time.sleep(8)  # the longer the old ring ran, the longer its read position misleads
+    d.rings.terminate()
+    d.rings.wait()
+    check("the ring of a producer that has ended is closed",
+          wait_for(lambda: "audio ring idle" in d.logtext(), 8))
+    leave(s)
+    check("the listener's slot comes back", wait_for(lambda: client_count() == 0, 8))
+    start_producer()
+    s, heard = listen()
+    check("one who comes when the producer is back has sound", plays(heard))
+
+    d.rings.terminate()
+    d.rings.wait()
+    start_producer()
+    check("one who stayed while the producer restarted has sound again", plays(heard))
+
+    # SIGKILL leaves the ring file, and the next producer recreates the ring in it
+    d.rings.kill()
+    d.rings.wait()
+    check("the ring file of a killed producer stays", os.path.exists("/dev/shm/rss_ring_audio"))
+    start_producer()
+    check("the listener has sound again after its producer was killed", plays(heard))
+    late, heard = listen()
+    check("so has a new one", plays(heard))
+    leave(late)
+    leave(s)
+
+    rc = d.stop()
+    rep = d.sanitizer_report()
+    check("no sanitizer report from the audio daemon", rep is None, rep or "")
+    check("audio daemon exits cleanly (rc=%s)" % rc, rc == 0)
+
+
 def closed(c):
     c.settimeout(0.05)
     try:
@@ -390,6 +464,8 @@ def main():
         http_legs()
     if which in ("all", "failclosed"):
         failclosed_legs()
+    if which in ("all", "audio"):
+        audio_legs()
     print("%d passed, %d failed" % (PASS, len(FAILED)))
     for n in FAILED:
         print("  FAILED: " + n)
