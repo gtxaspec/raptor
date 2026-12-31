@@ -256,6 +256,8 @@ static int handle_add_element(rod_state_t *st, const char *cmd_json, char *resp,
 	return rss_ctrl_resp_ok(resp, resp_size);
 }
 
+static int send_show(int s, const char *name, bool show);
+
 static int handle_remove_element(rod_state_t *st, const char *cmd_json, char *resp, int resp_size)
 {
 	char name[ROD_ELEM_NAME_LEN] = "";
@@ -263,9 +265,14 @@ static int handle_remove_element(rod_state_t *st, const char *cmd_json, char *re
 	if (!name[0])
 		return rss_ctrl_resp_error(resp, resp_size, "need name");
 
-	if (!rod_find_element(st, name))
+	rod_element_t *e = rod_find_element(st, name);
+	if (!e)
 		return rss_ctrl_resp_error(resp, resp_size, "not found");
 
+	/* RVD keeps the region of an element that is gone: have it left out */
+	for (int s = 0; s < st->stream_count; s++)
+		if (e->streams[s].shm && send_show(s, name, false) < 0)
+			break;
 	rod_remove_element(st, name);
 	RSS_INFO("remove-element: %s", name);
 	return rss_ctrl_resp_ok(resp, resp_size);
@@ -438,6 +445,89 @@ static int handle_receipt_clear(rod_state_t *st, const char *cmd_json, char *res
 	return rss_ctrl_resp_ok(resp, resp_size);
 }
 
+/* Tell RVD to show a region or to leave it out: 1 done, 0 refused, -1 no answer. */
+static int send_show(int s, const char *name, bool show)
+{
+	char fwd[128], resp[256];
+	cJSON *j = cJSON_CreateObject();
+	if (!j)
+		return -1;
+	cJSON_AddStringToObject(j, "cmd", "osd-show");
+	cJSON_AddNumberToObject(j, "stream", s);
+	cJSON_AddStringToObject(j, "region", name);
+	cJSON_AddNumberToObject(j, "show", show ? 1 : 0);
+	cJSON_PrintPreallocated(j, fwd, sizeof(fwd), 0);
+	cJSON_Delete(j);
+	resp[0] = '\0';
+	if (rss_ctrl_send_command(RSS_RUN_DIR "/rvd.sock", fwd, resp, sizeof(resp), 1000) < 0)
+		return -1;
+	return strstr(resp, "\"ok\"") ? 1 : 0;
+}
+
+/*
+ * RVD shows every region it finds, and the vendor library works on each one
+ * for every frame, also one with nothing drawn in it: for the full-frame layer
+ * of the detection boxes that is a whole frame of pixels, 25 times a second.
+ * So have RVD leave out what has nothing to show.
+ *
+ * RVD refuses until it has picked a new region up, which takes seconds, and
+ * for good if the stream has no OSD: a refusal is tried again once a second
+ * for half a minute. RVD forgets the state when it recreates its regions,
+ * hence the repeat once a minute.
+ *
+ * The privacy text is RVD's own to show and hide. Overlays other than the
+ * detection boxes are drawn by somebody else and stay as they are.
+ */
+void rod_sync_regions(rod_state_t *st)
+{
+	int64_t now = rss_timestamp_us();
+	if (now < st->region_wait_ts)
+		return;
+	if (!st->region_repeat_ts)
+		st->region_repeat_ts = now;
+	bool repeat = now - st->region_repeat_ts >= 60000000;
+	bool retry = now - st->region_retry_ts >= 900000;
+
+	if (retry)
+		st->region_retry_ts = now;
+
+	for (int i = 0; i < st->elem_count; i++) {
+		rod_element_t *e = &st->elements[i];
+		if (!e->active || strcmp(e->name, "privacy") == 0)
+			continue;
+		bool boxes = st->detect_enabled && strcmp(e->name, "detect") == 0;
+		bool hide = st->paused || !e->visible || (boxes && !e->has_boxes);
+		int want = hide ? ROD_REGION_HIDDEN : ROD_REGION_SHOWN;
+
+		for (int s = 0; s < st->stream_count; s++) {
+			if (!e->streams[s].shm)
+				continue;
+			if ((int)e->region[s] == want && !(hide && repeat))
+				continue;
+			if (e->region[s] == ROD_REGION_UNKNOWN && !retry)
+				continue;
+			if (!e->region_since)
+				e->region_since = now;
+			int done = send_show(s, e->name, !hide);
+			if (done < 0) {
+				st->region_wait_ts = rss_timestamp_us() + 3000000;
+				return; /* the repeat stays due */
+			}
+			/* RVD knew the region and has lost it: it is looking for it again */
+			if (!done && e->region[s] != ROD_REGION_UNKNOWN && !e->region_refused[s])
+				e->region_since = now;
+			if (done || now - e->region_since >= 30000000) {
+				e->region[s] = want;
+				e->region_refused[s] = !done;
+			} else {
+				e->region[s] = ROD_REGION_UNKNOWN;
+			}
+		}
+	}
+	if (repeat)
+		st->region_repeat_ts = now;
+}
+
 static int handle_show_hide(rod_state_t *st, const char *cmd_json, char *resp, int resp_size,
 			    bool show)
 {
@@ -453,19 +543,10 @@ static int handle_show_hide(rod_state_t *st, const char *cmd_json, char *resp, i
 	e->visible = show;
 
 	for (int s = 0; s < st->stream_count; s++) {
-		char fwd[128];
-		cJSON *j = cJSON_CreateObject();
-		if (!j)
-			continue;
-		cJSON_AddStringToObject(j, "cmd", "osd-show");
-		cJSON_AddNumberToObject(j, "stream", s);
-		cJSON_AddStringToObject(j, "region", name);
-		cJSON_AddNumberToObject(j, "show", show ? 1 : 0);
-		cJSON_PrintPreallocated(j, fwd, sizeof(fwd), 0);
-		cJSON_Delete(j);
-		char rvd_resp[256];
-		rss_ctrl_send_command(RSS_RUN_DIR "/rvd.sock", fwd, rvd_resp, sizeof(rvd_resp),
-				      1000);
+		if (send_show(s, name, show) > 0)
+			e->region[s] = show ? ROD_REGION_SHOWN : ROD_REGION_HIDDEN;
+		else
+			e->region[s] = ROD_REGION_UNKNOWN; /* rod_sync_regions() goes on */
 	}
 	return rss_ctrl_resp_ok(resp, resp_size);
 }

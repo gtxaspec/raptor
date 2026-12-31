@@ -120,6 +120,19 @@ typedef struct {
 		uint32_t bg_color;
 	} receipt;
 
+	/* Detection boxes: the layer has something to show */
+	bool has_boxes;
+
+	/* What RVD was told about the region on each stream. Unknown to begin
+	 * with: RVD outlives ROD and remembers what it was told before. */
+	enum {
+		ROD_REGION_UNKNOWN = 0,
+		ROD_REGION_SHOWN,
+		ROD_REGION_HIDDEN
+	} region[ROD_MAX_STREAMS];
+	bool region_refused[ROD_MAX_STREAMS]; /* for half a minute; once a minute since */
+	int64_t region_since; /* first told; RVD takes seconds to find a new region */
+
 	rod_elem_stream_t streams[ROD_MAX_STREAMS];
 } rod_element_t;
 
@@ -165,6 +178,9 @@ typedef struct {
 	bool detect_enabled;
 	bool paused;
 	int64_t tick_interval;
+	int64_t region_repeat_ts;
+	int64_t region_retry_ts;
+	int64_t region_wait_ts; /* RVD did not answer: leave it alone until then */
 
 	rss_ctrl_t *ctrl;
 	rss_config_t *cfg;
@@ -213,6 +229,7 @@ void load_config(rod_state_t *st);
 void init_elements_from_config(rod_state_t *st);
 
 /* rod_ctrl.c */
+void rod_sync_regions(rod_state_t *st);
 int rod_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
 
 #endif /* ROD_H */

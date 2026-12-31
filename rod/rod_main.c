@@ -82,6 +82,11 @@ static void render_detections(rod_state_t *st, rod_element_t *e)
 	if (count > 20)
 		count = 20;
 
+	/* Nothing to draw, and nothing left to wipe */
+	if (count == 0 && !e->has_boxes)
+		return;
+	e->has_boxes = count > 0;
+
 	for (int s = 0; s < st->stream_count; s++) {
 		if (e->sub_streams_only && s == 0)
 			continue;
@@ -115,10 +120,13 @@ static void render_detections(rod_state_t *st, rod_element_t *e)
 	publish:
 		rss_osd_publish(es->shm);
 	}
+	rod_sync_regions(st);
 }
 
 static void render_tick(rod_state_t *st)
 {
+	rod_sync_regions(st);
+
 	if (st->paused)
 		goto heartbeat;
 
