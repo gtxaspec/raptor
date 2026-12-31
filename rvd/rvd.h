@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
+#include "rvd_bitrate.h"
 #include "rvd_ivs_raw.h"
 
 #include "rvd_osd_pos.h"
@@ -69,6 +70,8 @@ typedef struct {
 				     * never persisted, so the configured rate in
 				     * enc_cfg/config stays the camera's truth. */
 	uint32_t active_fps_den;
+	_Atomic uint32_t pub_bytes; /* published so far (wraps), by the encoder thread */
+	rvd_bitrate_t avg_bitrate;  /* main thread only */
 } rvd_stream_t;
 
 /* Per-OSD-region state (dynamic, name-based) */

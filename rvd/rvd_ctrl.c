@@ -162,6 +162,12 @@ static const char *rvd_persist_key(const rvd_stream_t *s, const char *key)
 	return NULL;
 }
 
+/* What the stream publishes, in bits per second (rvd_bitrate.h) */
+static double stream_avg_bitrate(const rvd_stream_t *s)
+{
+	return rvd_bitrate_get(&s->avg_bitrate, atomic_load(&s->pub_bytes), rss_timestamp_us());
+}
+
 /* ── Encoder commands ── */
 
 static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
@@ -326,14 +332,12 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 	if (strcmp(cmd, "get-bitrate") == 0) {
 		if (rss_json_get_int(cmd_json, "channel", &chn) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
-			uint32_t avg = 0;
-			RSS_HAL_CALL(st->ops, enc_get_avg_bitrate, st->hal_ctx,
-				     st->streams[chn].chn, &avg);
 			cJSON *r = cJSON_CreateObject();
 			cJSON_AddStringToObject(r, "status", "ok");
 			cJSON_AddNumberToObject(r, "bitrate",
 						(double)st->streams[chn].enc_cfg.bitrate);
-			cJSON_AddNumberToObject(r, "avg_bitrate", (double)avg);
+			cJSON_AddNumberToObject(r, "avg_bitrate",
+						stream_avg_bitrate(&st->streams[chn]));
 			return rss_ctrl_resp_json(resp, resp_size, r);
 		}
 		return rss_ctrl_resp_error(resp, resp_size, "need channel");
@@ -2779,15 +2783,13 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 		cJSON *arr = cJSON_AddArrayToObject(cfg, "streams");
 		for (int i = 0; i < st->stream_count; i++) {
 			rvd_stream_t *s = &st->streams[i];
-			uint32_t avg_br = 0;
-			RSS_HAL_CALL(st->ops, enc_get_avg_bitrate, st->hal_ctx, s->chn, &avg_br);
 			cJSON *item = cJSON_CreateObject();
 			cJSON_AddNumberToObject(item, "chn", (double)s->chn);
 			cJSON_AddNumberToObject(item, "w", (double)s->enc_cfg.width);
 			cJSON_AddNumberToObject(item, "h", (double)s->enc_cfg.height);
 			cJSON_AddNumberToObject(item, "codec", (double)s->enc_cfg.codec);
 			cJSON_AddNumberToObject(item, "bitrate", (double)s->enc_cfg.bitrate);
-			cJSON_AddNumberToObject(item, "avg_bitrate", (double)avg_br);
+			cJSON_AddNumberToObject(item, "avg_bitrate", stream_avg_bitrate(s));
 			cJSON_AddNumberToObject(item, "gop", (double)s->enc_cfg.gop_length);
 			cJSON_AddNumberToObject(item, "fps", (double)s->enc_cfg.fps_num);
 			cJSON_AddNumberToObject(item, "min_qp", (double)s->enc_cfg.min_qp);
@@ -2857,9 +2859,6 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 		cJSON_AddStringToObject(r, "status", "ok");
 		cJSON *arr = cJSON_AddArrayToObject(r, "streams");
 		for (int i = 0; i < st->stream_count; i++) {
-			uint32_t avg_br = 0;
-			RSS_HAL_CALL(st->ops, enc_get_avg_bitrate, st->hal_ctx, st->streams[i].chn,
-				     &avg_br);
 			cJSON *item = cJSON_CreateObject();
 			cJSON_AddNumberToObject(item, "chn", (double)st->streams[i].chn);
 			cJSON_AddNumberToObject(item, "w", (double)st->streams[i].enc_cfg.width);
@@ -2868,7 +2867,8 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 						(double)st->streams[i].enc_cfg.codec);
 			cJSON_AddNumberToObject(item, "bitrate",
 						(double)st->streams[i].enc_cfg.bitrate);
-			cJSON_AddNumberToObject(item, "avg_bitrate", (double)avg_br);
+			cJSON_AddNumberToObject(item, "avg_bitrate",
+						stream_avg_bitrate(&st->streams[i]));
 			cJSON_AddNumberToObject(item, "gop",
 						(double)st->streams[i].enc_cfg.gop_length);
 			cJSON_AddNumberToObject(item, "fps",

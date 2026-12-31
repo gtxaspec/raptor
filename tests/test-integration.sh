@@ -514,6 +514,8 @@ check_contains "raptorctl rvd status" "status" "$OUT/raptorctl" rvd status
 
 # Encoder getters
 check_contains "get-bitrate" "bitrate" "$OUT/raptorctl" rvd get-bitrate 0
+check "avg_bitrate is the rate of the frames published" \
+    sh -c "'$OUT/raptorctl' rvd get-bitrate 0 | grep -Eq '\"avg_bitrate\":[ ]*[0-9]{4}'"
 check_contains "get-fps" "fps_num" "$OUT/raptorctl" rvd get-fps 0
 check_contains "get-gop" "gop" "$OUT/raptorctl" rvd get-gop 0
 check_contains "get-rc-mode" "rc_mode" "$OUT/raptorctl" rvd get-rc-mode 0
@@ -2714,6 +2716,15 @@ a1=$(ring_field aux "Write seq")
 sleep 1
 a2=$(ring_field aux "Write seq")
 check "aux pauses once the linger runs out" test -n "$a1" -a "$a1" = "$a2"
+avg_of() { "$OUT/raptorctl" rvd get-bitrate "$1" | sed -n 's/.*"avg_bitrate":[ ]*\([0-9]*\).*/\1/p'; }
+check "avg_bitrate still has the frames aux published" test "$(avg_of 4)" -gt 0
+r=1
+for _ in $(seq 1 20); do
+    r=$(avg_of 4)
+    [ "$r" = 0 ] && break
+    sleep 1
+done
+check "avg_bitrate of a paused stream falls to 0" test "$r" = 0
 check "main keeps running beside aux" main_moves
 
 check_contains "aux takes a runtime bitrate" "ok" "$OUT/raptorctl" rvd set-bitrate 4 800000
@@ -2735,6 +2746,18 @@ else
     fail "aux is re-attached after main restarts" "no new 'extra [stream2]: attached' line"
 fi
 check "main runs after its restart" main_moves
+# 0 in a stream's first second; a slow runner may need another try to ask in time
+for _ in 1 2 3; do
+    "$OUT/raptorctl" rvd stream-restart 0 > /dev/null || true
+    r=$(avg_of 0)
+    [ "$r" = 0 ] && break
+    sleep 2
+done
+check "a restart starts avg_bitrate again" test "$r" = 0
+sleep 2
+r=$(avg_of 0)
+check "avg_bitrate after a restart leaves out what came before it" \
+    test "${r:-0}" -gt 0 -a "${r:-0}" -lt 400000
 AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
 if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
     pass "aux delivers frames after main restarts"

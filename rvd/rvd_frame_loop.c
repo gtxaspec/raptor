@@ -453,6 +453,8 @@ void *rvd_encoder_thread(void *arg)
 						 idx, ret, buf_idx, frame.is_key ? 1 : 0,
 						 (unsigned long long)total_len64);
 				}
+			} else {
+				atomic_fetch_add(&s->pub_bytes, (uint32_t)total_len64);
 			}
 		} else {
 		embedded_publish:
@@ -463,9 +465,11 @@ void *rvd_encoder_thread(void *arg)
 				RSS_WARN("stream%d: frame has %u NALs, truncating to 16", idx, cnt);
 				cnt = 16;
 			}
+			uint32_t iov_len = 0;
 			for (uint32_t n = 0; n < cnt; n++) {
 				iov[n].data = frame.nals[n].data;
 				iov[n].length = frame.nals[n].length;
+				iov_len += iov[n].length;
 			}
 			ret = rss_ring_publish_iov(s->ring, iov, cnt, frame.timestamp,
 						   primary_nal_type(&frame), frame.is_key ? 1 : 0,
@@ -479,6 +483,8 @@ void *rvd_encoder_thread(void *arg)
 					RSS_WARN("stream%d: publish_iov failed (%d), key=%d", idx,
 						 ret, frame.is_key ? 1 : 0);
 				}
+			} else {
+				atomic_fetch_add(&s->pub_bytes, iov_len);
 			}
 		}
 
@@ -628,6 +634,12 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 			}
 		} else {
 			usleep(100000);
+		}
+
+		int64_t rate_now = rss_timestamp_us();
+		for (int i = 0; i < st->stream_count; i++) {
+			rvd_stream_t *s = &st->streams[i];
+			rvd_bitrate_sample(&s->avg_bitrate, atomic_load(&s->pub_bytes), rate_now);
 		}
 	}
 
