@@ -739,6 +739,11 @@ static int mock_audio_read_frame(void *ctx, int dev, int chn, rss_audio_frame_t 
 	next.tv_nsec = (long)(next_ns % 1000000000);
 	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
 
+	/* RSS_MOCK_TONE=1: a square wave instead of silence */
+	if (seq == 0 && getenv("RSS_MOCK_TONE"))
+		for (size_t i = 0; i < sizeof(pcm_buf) / sizeof(pcm_buf[0]); i++)
+			pcm_buf[i] = i / 8 % 2 ? 8000 : -8000;
+
 	frame->data = pcm_buf;
 	frame->length = sizeof(pcm_buf);
 	frame->timestamp = (int64_t)seq * 20000;
