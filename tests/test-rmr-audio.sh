@@ -14,7 +14,8 @@
 # A killed rad leaves the file of its ring behind, and rmr attaches that again
 # every few seconds. create_rings --audio-only, killed with SIGKILL, stands in
 # for it. Checks: the dead ring's last frame is not taken for sound, the dead
-# ring cuts no file and asks for no keyframe.
+# ring cuts no file and asks for no keyframe, and a clip opened over it gets
+# its first sound beside the picture once rad is back.
 #
 # Runs in a private user, mount and network namespace (own /dev/shm, /run).
 # Requires: asan-out (./build-asan.sh), python3, ffprobe.
@@ -224,8 +225,9 @@ no_idr_cause() {
 		"$WORK/rmr-$LEG.log"
 }
 
-# "v_start v_end a_start a_end behind" of a file, or "video only". behind is
-# how far, reading the file from its start, the picture gets ahead of the sound.
+# "v_start v_end a_start a_end behind first" of a file, or "video only". behind
+# is how far, reading the file from its start, the picture gets ahead of the
+# sound; first is how far ahead of the first sound the picture before it is.
 probe() {
 	ffprobe -v quiet -show_entries stream=index,codec_type \
 		-show_entries packet=stream_index,pts_time,duration_time,pos -of json "$1" |
@@ -241,23 +243,26 @@ v, a = pk["video"], pk["audio"]
 if "audio" not in kind.values() or not a:
     print("video only")
     sys.exit()
-seen, behind = 0.0, 0.0
+seen, behind, shown, first = 0.0, 0.0, 0.0, None
 for pos, start, end, video in sorted([x + (True,) for x in v] + [x + (False,) for x in a]):
     if video:
         behind = max(behind, end - seen)
+        shown = max(shown, end)
     else:
         seen = max(seen, end)
-print("%.2f %.2f %.2f %.2f %.2f" % (min(x[1] for x in v), max(x[2] for x in v),
-                                    min(x[1] for x in a), max(x[2] for x in a), behind))'
+        if first is None:
+            first = shown - start
+print("%.2f %.2f %.2f %.2f %.2f %.2f" % (min(x[1] for x in v), max(x[2] for x in v),
+                                         min(x[1] for x in a), max(x[2] for x in a), behind, first))'
 }
 
-# holds "file" "python condition over vs ve as_ ae behind"
+# holds "file" "python condition over vs ve as_ ae behind first"
 holds() {
 	[ -n "$1" ] || return 1
 	probe "$1" | python3 -c "
 import sys
 try:
-    vs, ve, as_, ae, behind = map(float, sys.stdin.read().split())
+    vs, ve, as_, ae, behind, first = map(float, sys.stdin.read().split())
 except ValueError:
     sys.exit(1)
 sys.exit(0 if $2 else 1)"
@@ -403,6 +408,34 @@ rad_is_killed() {
 	return 0
 }
 in_time rad_is_killed
+
+clip_while_rad_is_down() {
+	leg_rad clip-while-rad-is-down
+	wait_for 15 "d['frames'] > 0" || fail "$LEG: not recording"
+	sleep 7
+	rad_kill
+	wait_log 8 "audio ring attached (late)" || fail "$LEG: rmr did not attach the dead ring"
+	ctl start > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] != ''" || fail "$LEG: no clip opened"
+	in_window "motion clip started" "audio ring attached (late)" "audio ring idle" || return 2
+	sleep 0.5
+	rad_back # while rmr has the dead ring attached; after that is as good
+	wait_log 12 "audio ring live" 2 || fail "$LEG: no sound from the new rad"
+	sleep 4
+	ctl stop > /dev/null
+	wait_for 5 "d['tracks'][0]['clip'] == ''" || fail "$LEG: clip still open"
+	sleep 0.5
+	leg_end
+	[ "$(clips | wc -l)" = 1 ] || fail "$LEG: $(clips | wc -l) clips"
+	CLIP=$(newest_clip)
+	holds "$CLIP" "ve > 9 and as_ > 7 and first < 1" &&
+		pass "a clip's first sound after rad is back is beside its picture" ||
+		fail "clip, first sound: $(probe "$CLIP")"
+	holds "$CLIP" "abs(ve - ae) < 0.5" && pass "and ends with it" ||
+		fail "clip, end of sound: $(probe "$CLIP")"
+	return 0
+}
+in_time clip_while_rad_is_down
 
 leg audio-off continuous false
 T0=$(date +%s%N)

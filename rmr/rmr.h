@@ -94,6 +94,7 @@ typedef struct {
 	uint32_t clip_stamp;
 	rmr_sign_stream_t sign_clip;
 	int64_t clip_v_ts_base;
+	int64_t clip_v_ts_last; /* the newest video timestamp in the clip */
 	int64_t clip_a_dts;
 	int64_t clip_a_ts_base;
 	int64_t clip_start_us; /* monotonic, when the clip opened */

@@ -562,6 +562,7 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 
 	if (t->clip_v_ts_base < 0)
 		t->clip_v_ts_base = timestamp;
+	t->clip_v_ts_last = timestamp;
 
 	int64_t v_dts = (timestamp - t->clip_v_ts_base) * 90 / 1000;
 	rmr_video_sample_t vs = {
@@ -1708,8 +1709,15 @@ static void audio_write_tracks(rmr_state_t *st, const uint8_t *data, uint32_t le
 			rmr_mux_write_audio(t->mux, &as);
 			t->a_dts += samples;
 		}
-		if (!t->replaying) /* the replay writes the clip's audio from the pre-buffer */
-			clip_write_audio(t, data, len, samples, ts);
+		if (t->replaying) /* the replay writes the clip's audio from the pre-buffer */
+			continue;
+		/* A clip opened while rad was down has picture and no sound yet.
+		 * Its first sound goes beside the newest picture: left at the
+		 * time the clip opened, it would run ahead to the clip's end. */
+		if (t->clip_mux && t->clip_a_ts_base < 0 && t->clip_v_ts_base >= 0)
+			t->clip_a_dts = (t->clip_v_ts_last - t->clip_v_ts_base) *
+					st->audio_sample_rate / 1000000;
+		clip_write_audio(t, data, len, samples, ts);
 	}
 }
 
