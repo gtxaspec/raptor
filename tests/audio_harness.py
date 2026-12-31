@@ -169,7 +169,7 @@ class Rwd(Reader):
     def __init__(self):
         cert, key, _ = rwd.make_cert("rwd")
         super().__init__("[webrtc]\nenabled = true\nudp_port = %d\nhttp_port = %d\ncert = %s\n"
-                         "key = %s\nlocal_ip = 127.0.0.1\nhttps = false\n"
+                         "key = %s\nlocal_ip = 127.0.0.1\nhttps = false\naudio_mode = pcmu\n"
                          % (rwd.UDP_PORT, rwd.HTTP_PORT, cert, key))
         wait_for(lambda: "http" in self.logtext().lower(), 20)
         time.sleep(1)
