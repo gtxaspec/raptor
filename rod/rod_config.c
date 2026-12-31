@@ -218,6 +218,10 @@ void init_elements_from_config(rod_state_t *st)
 		if (e)
 			e->visible = false;
 	}
+	/* Privacy that was on before a restart is still on (rvd_privacy.c) */
+	rod_element_t *priv = rod_find_element(st, "privacy");
+	if (priv && access(RSS_RUN_DIR "/privacy", F_OK) == 0)
+		priv->visible = true;
 
 	if (st->detect_enabled && !rod_find_element(st, "detect")) {
 		rod_add_element(st, "detect", ROD_ELEM_OVERLAY, NULL, "0,0", 0, 0, 0,
