@@ -11,6 +11,10 @@
  *   create_rings              # all rings, L16 audio (default)
  *   create_rings --skip-video # audio/JPEG/speaker only (RVD owns video)
  *   create_rings --hold-idr F # no SPS/PPS until file F exists and an IDR was requested
+ *   create_rings --hold-audio F # audio ring exists only while file F does
+ *   create_rings --audio-only # the audio ring alone, stamped as rad stamps it
+ *   create_rings --gop N      # a keyframe every N frames (default 50)
+ *   create_rings --log-idr    # log every IDR request on the main ring
  *   create_rings --jpeg-kb N  # jpeg0 frames of N KB (COM padding after SOI)
  *   create_rings pcmu         # G.711 mu-law audio
  *   create_rings pcma         # G.711 A-law audio
@@ -25,6 +29,9 @@
 #include <stdbool.h>
 #include <rss_ipc.h>
 #include <rss_common.h>
+
+/* Video frames between the audio ring and its stream parameters (0.5 s) */
+#define AUDIO_INFO_DELAY 12
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -163,6 +170,10 @@ int main(int argc, char **argv)
 	const char *codec_arg = NULL;
 	int jpeg_kb = 0;
 	const char *hold_idr = NULL;
+	const char *hold_audio = NULL;
+	bool audio_only = false;
+	bool log_idr = false;
+	int gop = 50;
 	bool idr_asked = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--no-audio") == 0)
@@ -171,14 +182,22 @@ int main(int argc, char **argv)
 			jpeg_kb = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--hold-idr") == 0 && i + 1 < argc)
 			hold_idr = argv[++i];
+		else if (strcmp(argv[i], "--hold-audio") == 0 && i + 1 < argc)
+			hold_audio = argv[++i];
 		else if (strcmp(argv[i], "--skip-video") == 0)
 			skip_video = true;
+		else if (strcmp(argv[i], "--audio-only") == 0)
+			skip_video = audio_only = true;
+		else if (strcmp(argv[i], "--gop") == 0 && i + 1 < argc)
+			gop = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--log-idr") == 0)
+			log_idr = true;
 		else
 			codec_arg = argv[i];
 	}
 
 	int audio_codec = parse_codec(codec_arg);
-	if (audio_codec < 0)
+	if (audio_codec < 0 || gop < 1)
 		return 1;
 
 	int sample_rate = audio_sample_rate(audio_codec);
@@ -196,17 +215,19 @@ int main(int argc, char **argv)
 	}
 
 	/* Create JPEG rings */
-	rss_ring_t *jpeg0 = rss_ring_create("jpeg0", 4, 512 * 1024);
+	rss_ring_t *jpeg0 = audio_only ? NULL : rss_ring_create("jpeg0", 4, 512 * 1024);
 	if (jpeg0)
 		rss_ring_set_stream_info(jpeg0, 32, 2, 1920, 1080, 1, 1, 0, 0);
 
-	rss_ring_t *jpeg1 = rss_ring_create("jpeg1", 4, 64 * 1024);
+	rss_ring_t *jpeg1 = audio_only ? NULL : rss_ring_create("jpeg1", 4, 64 * 1024);
 	if (jpeg1)
 		rss_ring_set_stream_info(jpeg1, 33, 2, 640, 360, 1, 1, 0, 0);
 
 	/* Create audio ring (skip if RAD handles audio) */
 	rss_ring_t *audio = NULL;
-	if (!no_audio) {
+	bool audio_ready = !hold_audio;
+	uint32_t audio_info_at = 0;
+	if (!no_audio && !hold_audio) {
 		audio = rss_ring_create("audio", 64, 256 * 1024);
 		if (audio)
 			rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate, 1, 0,
@@ -214,7 +235,7 @@ int main(int argc, char **argv)
 	}
 
 	/* Create speaker ring (for RAD output / backchannel) */
-	rss_ring_t *speaker = rss_ring_create("speaker", 32, 128 * 1024);
+	rss_ring_t *speaker = audio_only ? NULL : rss_ring_create("speaker", 32, 128 * 1024);
 	if (speaker)
 		rss_ring_set_stream_info(speaker, 65, CODEC_L16, 0, 0, 16000, 1, 0, 0);
 
@@ -258,7 +279,8 @@ int main(int argc, char **argv)
 	uint8_t audio_frame[4096];
 
 	int64_t vts = 0; /* video timestamp (us) */
-	int64_t ats = 0; /* audio timestamp (us) */
+	/* audio timestamp (us); rad's is from the monotonic clock */
+	int64_t ats = audio_only ? rss_timestamp_us() : 0;
 	uint32_t frame_num = 0;
 	uint32_t big_len = 0;
 	uint8_t *big_jpeg = jpeg_kb > 0 ? make_big_jpeg(jpeg_kb, &big_len) : NULL;
@@ -267,9 +289,12 @@ int main(int argc, char **argv)
 		 skip_video ? " auxiliary rings" : " fake H.264+audio", audio_codec);
 
 	while (g_running) {
-		bool is_key = (frame_num % 50 == 0);
+		bool is_key = (frame_num % (uint32_t)gop == 0);
+		bool idr_req = (hold_idr || log_idr) && main_ring && rss_ring_check_idr(main_ring);
+		if (idr_req && log_idr)
+			RSS_INFO("IDR requested");
 		if (hold_idr) {
-			if (main_ring && rss_ring_check_idr(main_ring))
+			if (idr_req)
 				idr_asked = true;
 			if (idr_asked && access(hold_idr, F_OK) == 0) {
 				is_key = true;
@@ -307,11 +332,30 @@ int main(int argc, char **argv)
 						     RSS_SRC_SEQ_NONE);
 		}
 
+		/* The ring exists while the file does. As with rad, it is there
+		 * before its stream parameters are, only for longer. */
+		if (hold_audio && !no_audio) {
+			bool want = access(hold_audio, F_OK) == 0;
+			if (want && !audio) {
+				audio = rss_ring_create("audio", 64, 256 * 1024);
+				audio_info_at = frame_num + AUDIO_INFO_DELAY;
+			} else if (!want && audio) {
+				rss_ring_destroy(audio);
+				audio = NULL;
+				audio_ready = false;
+			}
+			if (audio && !audio_ready && frame_num >= audio_info_at) {
+				rss_ring_set_stream_info(audio, 64, audio_codec, 0, 0, sample_rate,
+							 1, 0, 0);
+				audio_ready = true;
+			}
+		}
+
 		/* 2 audio frames per video frame (20ms audio x 2 = 40ms = 1 video frame) */
 		for (int a = 0; a < 2; a++) {
 			int alen = make_audio_frame(audio_frame, sizeof(audio_frame), audio_codec,
 						    frame_num * 2 + a);
-			if (alen > 0 && audio) {
+			if (alen > 0 && audio && audio_ready) {
 				rss_iov_t aiov = {.data = audio_frame, .length = (uint32_t)alen};
 				rss_ring_publish_iov(audio, &aiov, 1, ats, audio_codec, 0,
 						     RSS_SRC_SEQ_NONE);

@@ -69,6 +69,7 @@ typedef struct {
 
 	/* Continuous segment */
 	rmr_mux_t *mux;
+	bool seg_audio; /* has an audio track, of the format rad has now */
 	int segment_fd;
 	uint64_t segment_bytes; /* file offset for GPS records */
 	char segment_path[256];
@@ -87,11 +88,13 @@ typedef struct {
 
 	/* Motion clip */
 	rmr_mux_t *clip_mux;
+	bool clip_audio; /* has an audio track, of the format rad has now */
 	int clip_fd;
 	char clip_path[256];
 	uint32_t clip_stamp;
 	rmr_sign_stream_t sign_clip;
 	int64_t clip_v_ts_base;
+	int64_t clip_v_ts_last; /* the newest video timestamp in the clip */
 	int64_t clip_a_dts;
 	int64_t clip_a_ts_base;
 	int64_t clip_start_us; /* monotonic, when the clip opened */
@@ -100,6 +103,8 @@ typedef struct {
 	 * has room beyond what the segments need, never waiting for it */
 	bool replaying;
 	uint32_t replay_v;	  /* next video pre-buffer index */
+	uint32_t replay_a;	  /* next audio pre-buffer index */
+	int64_t replay_a_us;	  /* where that frame sits, from replay_first_ts */
 	int64_t replay_first_ts;  /* the pre-roll's first keyframe */
 	int64_t replay_last_ts;	  /* the newest frame replayed */
 	uint32_t last_frag_bytes; /* the segment's last fragment */
@@ -134,6 +139,7 @@ struct rmr_state {
 
 	/* Audio, shared: written into every track's files */
 	rss_ring_t *audio_ring;
+	bool audio_live; /* a frame was read since the ring was attached */
 	uint64_t audio_read_seq;
 	uint32_t audio_codec;
 	uint32_t audio_sample_rate;
