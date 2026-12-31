@@ -46,7 +46,7 @@ typedef struct {
 	int fs_chn;	   /* framesource channel (sensor*RVD_FS_PER_SENSOR + local) */
 	int sensor_idx;	   /* which sensor (0, 1, 2) */
 	char cfg_sect[32]; /* config section name (e.g. "stream0", "sensor1_stream0") */
-	bool enabled;
+	_Atomic bool enabled; /* written by the stream's encoder thread, read by the main loop */
 	bool nr_vbs_auto;	    /* nr_vbs came from the default, not the config */
 	bool vbs_fallback_tried;    /* one-shot single-buffer fallback consumed */
 	/* framesource enable refused at the last start: fall back without the grace */
