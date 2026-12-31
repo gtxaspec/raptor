@@ -237,6 +237,33 @@ static void set_isp_mask(rvd_state_t *st, int s, bool enable)
 		RSS_WARN("stream%d: privacy mask %s failed: %d", s, enable ? "on" : "off", ret);
 }
 
+/* The framesource of stream s runs, its encoder not yet. A mask set before the sensor
+ * has run draws nothing, though the call succeeds (seen on a T41), and at rvd's start
+ * that is when rvd_osd_init_stream sets it. */
+void rvd_osd_fs_enabled(rvd_state_t *st, int s)
+{
+	if (!STREAM_ISP_OSD(st, s) || !st->privacy[s])
+		return;
+	pthread_mutex_lock(&st->osd_lock);
+	set_isp_mask(st, s, true);
+	pthread_mutex_unlock(&st->osd_lock);
+}
+
+/* The video that stream idx is, or takes its snapshots from, if it starts private under
+ * a mask of the ISP; otherwise NULL. */
+rvd_stream_t *rvd_osd_masked(rvd_state_t *st, int idx)
+{
+	for (int s = 0; s < st->stream_count; s++) {
+		rvd_stream_t *v = &st->streams[s];
+		if (!v->is_jpeg && v->fs_chn == st->streams[idx].fs_chn)
+			return STREAM_ISP_OSD(st, s) &&
+					       __atomic_load_n(&st->privacy[s], __ATOMIC_RELAXED)
+				       ? v
+				       : NULL;
+	}
+	return NULL;
+}
+
 /*
  * Create initial OSD regions by probing for known element SHMs.
  * Also scans /dev/shm for any ROD-created regions we don't know about.

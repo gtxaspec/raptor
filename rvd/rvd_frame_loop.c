@@ -105,6 +105,11 @@ void *rvd_encoder_thread(void *arg)
 	bool had_readers = false; /* pulse pacing applies to held demand only */
 	bool lingering = false;	  /* on demand: no readers, encoder kept warm */
 	int64_t idle_since_us = 0;
+	/* The T23 draws the ISP's privacy mask two frames late, whatever the sensor's
+	 * rate. Five leave a margin. Snapshots may come once a second, so one that is
+	 * later than the video's five is good too. */
+	int mask_frames = a->masked ? 5 : 0;
+	bool mask_key = a->masked == s;
 	/* The source frame counter stamped into the ring: the encoder's own
 	 * sequence for video channels, so consumers can split source loss
 	 * from ring overflow. JPEG channels pass none: pulse and on-demand
@@ -281,6 +286,23 @@ void *rvd_encoder_thread(void *arg)
 				 ret);
 			continue;
 		}
+
+		/* The ISP's privacy mask is not in the first frames yet. The ring then
+		 * starts with a keyframe made after them. */
+		uint32_t frame_ms = (uint32_t)(frame.timestamp / 1000);
+		if (s->is_jpeg && mask_frames > 0 && !atomic_load(&a->masked->mask_pending) &&
+		    (int32_t)(frame_ms - atomic_load(&a->masked->mask_end_ms)) > 0)
+			mask_frames = 0;
+		if (mask_frames > 0 || (mask_key && !frame.is_key)) {
+			if (mask_frames > 0 && --mask_frames == 0 && mask_key) {
+				atomic_store(&s->mask_end_ms, frame_ms);
+				atomic_store(&s->mask_pending, false);
+				RSS_HAL_CALL(st->ops, enc_request_idr, st->hal_ctx, s->chn);
+			}
+			RSS_HAL_CALL(st->ops, enc_release_frame, st->hal_ctx, s->chn, &frame);
+			continue;
+		}
+		mask_key = false;
 
 		/* The ISP feeds the encoder BT.601 full-range YUV, but the
 		 * SPS VUI the encoder writes declares limited-range BT.709,

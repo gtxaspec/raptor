@@ -20,6 +20,7 @@ static struct {
 	int cover_show; /* what the last show call asked for */
 	int mask;
 	int mask_w, mask_h;
+	int masks; /* calls that set it */
 } drv;
 
 static int t_create(void *ctx, int *handle, const rss_osd_region_t *attr)
@@ -90,6 +91,7 @@ static int t_mask(void *ctx, int sensornum, int chx, int pinum, int enable, int 
 	drv.mask = enable;
 	drv.mask_w = w;
 	drv.mask_h = h;
+	drv.masks++;
 	return RSS_OK;
 }
 
@@ -209,10 +211,49 @@ TEST the_isp_mask_needs_no_osd(void)
 	PASS();
 }
 
+/* Between the framesource and the encoder the mask is set once more. The video and its
+ * snapshots are the ones whose first frames come before it. */
+TEST the_isp_mask_is_set_again_for_the_first_frames(void)
+{
+	rvd_state_t *st = stream(true);
+
+	st->stream_count = S + 3;
+	st->streams[S + 1].fs_chn = RVD_FS_PER_SENSOR + 1;
+	st->streams[S + 2].fs_chn = RVD_FS_PER_SENSOR;
+	st->streams[S + 2].is_jpeg = true;
+	priv_init_stream(st, S);
+	drv.masks = 0;
+	rvd_osd_fs_enabled(st, S);
+	ASSERT_EQ(0, drv.masks);
+	ASSERT_EQ(NULL, rvd_osd_masked(st, S));
+	ASSERT_EQ(NULL, rvd_osd_masked(st, S + 2));
+
+	priv_set_privacy(st, true, S);
+	drv.masks = 0;
+	rvd_osd_fs_enabled(st, S);
+	ASSERT_EQ(1, drv.masks);
+	ASSERT_EQ(1, drv.mask);
+	ASSERT_EQ(&st->streams[S], rvd_osd_masked(st, S));
+	ASSERT_EQm("the sub has no mask", NULL, rvd_osd_masked(st, S + 1));
+	ASSERT_EQm("the snapshots of main", &st->streams[S], rvd_osd_masked(st, S + 2));
+	priv_deinit_stream(st, S);
+
+	st = stream(false);
+	priv_init_stream(st, S);
+	priv_set_privacy(st, true, -1);
+	drv.masks = 0;
+	rvd_osd_fs_enabled(st, S);
+	ASSERT_EQ(0, drv.masks);
+	ASSERT_EQ(NULL, rvd_osd_masked(st, S));
+	priv_deinit_stream(st, S);
+	PASS();
+}
+
 SUITE(osd_privacy_suite)
 {
 	RUN_TEST(the_cover_starts_hidden);
 	RUN_TEST(a_restart_under_privacy_keeps_the_cover);
 	RUN_TEST(a_restart_under_privacy_keeps_the_isp_mask);
 	RUN_TEST(the_isp_mask_needs_no_osd);
+	RUN_TEST(the_isp_mask_is_set_again_for_the_first_frames);
 }

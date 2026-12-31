@@ -2252,6 +2252,9 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 
 	s->started_us = rss_timestamp_us();
 	s->fs_enable_failed = false;
+	rvd_stream_t *masked = rvd_osd_masked(st, idx);
+	if (!s->is_jpeg)
+		atomic_store(&s->mask_pending, masked != NULL);
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start
 	 * encoder here — the encoder thread handles start/stop based on
@@ -2267,6 +2270,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 			RSS_ERROR("stream%d: framesource enable failed: %d", idx, fret);
 			return fret;
 		}
+		rvd_osd_fs_enabled(st, idx);
 		s->enabled = false;
 	} else {
 		if (!s->is_jpeg) {
@@ -2276,6 +2280,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 				RSS_WARN("stream%d: framesource enable failed: %d", idx, fret);
 				s->fs_enable_failed = true;
 			}
+			rvd_osd_fs_enabled(st, idx);
 		}
 		int start_ret = RSS_HAL_CALL(st->ops, enc_start, st->hal_ctx, s->chn);
 		if (start_ret != RSS_OK && start_ret != RSS_ERR_NOTSUP) {
@@ -2287,7 +2292,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 
 	/* Launch encoder thread */
 	atomic_store(&st->stream_active[idx], true);
-	st->enc_args[idx] = (rvd_enc_thread_arg_t){.st = st, .idx = idx};
+	st->enc_args[idx] = (rvd_enc_thread_arg_t){.st = st, .idx = idx, .masked = masked};
 
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);

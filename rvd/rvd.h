@@ -60,6 +60,8 @@ typedef struct {
 	bool no_osd;		    /* no OSD group: no overlays, privacy stops the encoder */
 	char ring_type[16];	    /* video ring name before the sensor prefix */
 	uint32_t linger_ms;	    /* on demand: keep encoding this long after the last reader */
+	_Atomic bool mask_pending;  /* its first frames come before the ISP's privacy mask */
+	_Atomic uint32_t mask_end_ms;	  /* the last one dropped for that (frame time, wraps) */
 	_Atomic uint32_t demand_start_ms; /* on demand: encoder last started (ms, wraps) */
 	int64_t pulse_next_us;	    /* jpeg_pulse: earliest next RecvPic start */
 	uintptr_t enc_buf_addrs[8]; /* refmode: unique virAddr bases seen */
@@ -95,6 +97,7 @@ typedef struct rvd_state rvd_state_t;
 typedef struct {
 	rvd_state_t *st;
 	int idx;
+	rvd_stream_t *masked; /* see rvd_osd_masked() */
 } rvd_enc_thread_arg_t;
 
 struct rvd_state {
@@ -283,6 +286,8 @@ void rvd_osd_deinit_stream(rvd_state_t *st, int idx);
 void rvd_osd_check(rvd_state_t *st);
 void *rvd_osd_thread(void *arg);
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
+void rvd_osd_fs_enabled(rvd_state_t *st, int s); /* before the encoder starts */
+rvd_stream_t *rvd_osd_masked(rvd_state_t *st, int idx);
 
 /* rvd_privacy.c */
 #ifndef RSS_PRIVACY_FILE
