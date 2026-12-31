@@ -95,7 +95,7 @@ static int parse_codec(const char *name)
 
 static int audio_sample_rate(int codec)
 {
-	if (codec == CODEC_OPUS)
+	if (codec == CODEC_OPUS || codec == CODEC_AAC)
 		return 48000;
 	return 16000;
 }
@@ -258,7 +258,8 @@ int main(int argc, char **argv)
 	uint8_t audio_frame[4096];
 
 	int64_t vts = 0; /* video timestamp (us) */
-	int64_t ats = 0; /* audio timestamp (us) */
+	/* audio timestamp (us); RAD's comes from the monotonic clock */
+	int64_t ats = getenv("RINGS_AUDIO_CLOCK") ? rss_timestamp_us() : 0;
 	uint32_t frame_num = 0;
 	uint32_t big_len = 0;
 	uint8_t *big_jpeg = jpeg_kb > 0 ? make_big_jpeg(jpeg_kb, &big_len) : NULL;

@@ -8,7 +8,8 @@
 #   3. Unit tests (host x86, ASAN)
 #   4. Integration tests (daemons + curl/ffprobe), then the ric
 #      behavior suite (stub rvd + fake sysfs GPIO, test-ric.sh),
-#      the rac beep suite, the rsd and rwd security suites, the rhd
+#      the rac beep suite, the audio-ring readers across a restart of
+#      rad, the rsd and rwd security suites, the rhd
 #      client-handling suite, the S31raptor hook suite, the pre-auth parser fuzzers, and the
 #      net-fallback suite
 #   5. Leak/race detection (lifecycle soak)
@@ -53,6 +54,7 @@ ric       ric           ric behavior suite
 media     rac           rac beep suite
 media     rcd           rcd external cameras
 media     rmr           rmr front + rear recording
+media     audio         audio across a restart of rad
 security  rsd           rsd security suite
 security  rwd           rwd security suite
 security  rhd           rhd client handling suite
@@ -164,6 +166,7 @@ stage_ric() { run_suite test-ric.sh "ric behavior suite"; }
 stage_rac() { run_suite test-rac.sh "rac beep suite"; }
 stage_rcd() { run_suite test-rcd.sh "rcd external cameras"; }
 stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
+stage_audio() { run_suite test-audio-restart.sh "audio across a restart of rad"; }
 stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
 stage_rwd() { run_suite test-rwd.sh "rwd security suite"; }
 stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }
