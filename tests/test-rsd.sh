@@ -1,8 +1,8 @@
 #!/bin/sh
 # Security behavior suite for rsd against the real daemon: stalled players,
-# endpoint aliases, RTSPS, request framing and connection slots. Everything
-# runs in a private user, mount and network namespace (own ports,
-# /dev/shm, /run).
+# endpoint aliases, RTSPS, request framing, connection slots, and rings that
+# appear late. Everything runs in a private user, mount and network namespace
+# (own ports, /dev/shm, /run).
 #
 # Prerequisites: ./build-asan.sh (asan-out/rsd, asan-out/create_rings),
 # openssl and python3.
