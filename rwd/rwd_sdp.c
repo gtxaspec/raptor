@@ -376,7 +376,8 @@ int rwd_sdp_generate_answer(rwd_client_t *c, const rwd_server_t *srv, char *buf,
 	 * Fall back to Opus (always offered by WebRTC clients) if not. */
 	if (c->offer.has_audio && c->offer.audio_pt >= 0) {
 		int wc = srv->wire_codec;
-		int wpt = srv->wire_pt;
+		/* Opus has no static number: answer with the client's own */
+		int wpt = wc == RWD_CODEC_OPUS ? c->offer.audio_pt : srv->wire_pt;
 		/* Verify browser offered our wire codec — all WebRTC browsers
 		 * offer PCMU (mandatory per RFC 7874), but check anyway. If
 		 * not offered, fall back to Opus in SDP. Note: the audio

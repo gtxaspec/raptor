@@ -3,7 +3,8 @@
 # pinning, CORS, WebTorrent offer authentication, signaling that stalls
 # without stopping media, and
 # the tracker/signaling race. Everything runs in a private user, mount and
-# network namespace (own ports, /dev/shm, /run).
+# network namespace (own ports, /dev/shm, /run). Also the RTP payload type
+# that each viewer's sound is answered and sent under.
 #
 # Prerequisites: ./build-asan.sh (asan-out/rwd, asan-out/create_rings),
 # openssl and python3.
