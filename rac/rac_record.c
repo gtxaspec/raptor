@@ -225,7 +225,8 @@ int cmd_record(const char *dest, int max_seconds)
 			sample_rate);
 
 	uint64_t read_seq = 0;
-	uint8_t *frame_buf = malloc(rss_ring_max_frame_size(ring));
+	uint32_t frame_max = rss_ring_max_frame_size(ring);
+	uint8_t *frame_buf = malloc(frame_max);
 	if (!frame_buf) {
 		fprintf(stderr, "rac: malloc failed\n");
 		rss_ring_close(ring);
@@ -252,7 +253,7 @@ int cmd_record(const char *dest, int max_seconds)
 		ogg_crc_init();
 		ogg_serial = (uint32_t)(rss_timestamp_us() & 0xFFFFFFFF);
 		ogg_page_seq = write_opus_headers(out, ogg_serial, sample_rate);
-		ogg_pending = malloc(rss_ring_max_frame_size(ring));
+		ogg_pending = malloc(frame_max);
 		if (!ogg_pending) {
 			fprintf(stderr, "rac: malloc failed\n");
 			free(frame_buf);
@@ -266,6 +267,7 @@ int cmd_record(const char *dest, int max_seconds)
 	int64_t start_time = rss_timestamp_us();
 	int64_t max_us = max_seconds > 0 ? (int64_t)max_seconds * 1000000 : 0;
 	uint64_t total_bytes = 0;
+	int rc = 0;
 
 	while (g_running) {
 		if (max_us > 0 && (rss_timestamp_us() - start_time) >= max_us)
@@ -273,17 +275,41 @@ int cmd_record(const char *dest, int max_seconds)
 
 		uint32_t length = 0;
 		rss_ring_slot_t meta;
-		int ret = rss_ring_read(ring, &read_seq, frame_buf, rss_ring_max_frame_size(ring),
-					&length, &meta);
+		uint64_t pre_seq = read_seq;
+		bool replaced = false;
+		int ret = rss_ring_read(ring, &read_seq, frame_buf, frame_max, &length, &meta);
 		/* Try the ring first; only block when it's actually empty.
 		 * Without this, frames published in rapid succession (rad
 		 * publishes pairs 1ms apart) get lost: ring_wait blocks for
 		 * the next publish even though one is already queued. */
 		if (ret == -EAGAIN) {
-			if (rss_ring_wait(ring, 200) != 0)
+			if (rss_ring_wait(ring, 200) == 0)
+				ret = rss_ring_read(ring, &read_seq, frame_buf, frame_max, &length,
+						    &meta);
+			else
+				replaced = rss_ring_stale(ring); /* RAD exited */
+		}
+		/* An overflow that does not move the position is not a lap: RAD was
+		 * killed and the next one recreated the ring */
+		if (replaced || (ret == RSS_EOVERFLOW && read_seq == pre_seq)) {
+			rss_ring_t *next = rss_ring_open("audio");
+			if (!next || rss_ring_get_header(next)->write_seq == 0) {
+				/* RAD is not back, or has not set the stream info */
+				rss_ring_close(next);
+				usleep(200000);
 				continue;
-			ret = rss_ring_read(ring, &read_seq, frame_buf,
-					    rss_ring_max_frame_size(ring), &length, &meta);
+			}
+			hdr = rss_ring_get_header(next);
+			bool same = (int)hdr->codec == codec && (int)hdr->fps_num == sample_rate;
+			rss_ring_close(ring);
+			ring = next;
+			read_seq = 0;
+			if (!same) {
+				fprintf(stderr, "rac: RAD restarted with another format\n");
+				rc = 1;
+				break;
+			}
+			continue;
 		}
 		if (ret != 0)
 			continue;
@@ -358,5 +384,5 @@ int cmd_record(const char *dest, int max_seconds)
 			(unsigned long long)total_bytes, codec_name(codec));
 	}
 
-	return 0;
+	return rc;
 }
