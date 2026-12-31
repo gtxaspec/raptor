@@ -25,6 +25,7 @@
 #define ROD_EXPANDED_LEN      256
 #define ROD_RECEIPT_MAX_LINES 32
 #define ROD_RECEIPT_MAX_LINE  80
+#define ROD_MAX_HIDES	      16 /* regions of removed elements RVD has yet to leave out */
 
 typedef enum {
 	ROD_ELEM_TEXT,
@@ -120,8 +121,28 @@ typedef struct {
 		uint32_t bg_color;
 	} receipt;
 
+	/* Detection boxes: the layer has something to show */
+	bool has_boxes;
+
+	/* What RVD was told about the region on each stream. Unknown to begin
+	 * with: RVD outlives ROD and remembers what it was told before. */
+	enum {
+		ROD_REGION_UNKNOWN = 0,
+		ROD_REGION_SHOWN,
+		ROD_REGION_HIDDEN
+	} region[ROD_MAX_STREAMS];
+	bool region_refused[ROD_MAX_STREAMS]; /* for half a minute; once a minute since */
+	int64_t region_since; /* first told; RVD takes seconds to find a new region */
+
 	rod_elem_stream_t streams[ROD_MAX_STREAMS];
 } rod_element_t;
+
+/* A region of an element that is gone, still to be left out by RVD */
+typedef struct {
+	char name[ROD_ELEM_NAME_LEN]; /* empty: the slot is free */
+	int stream;
+	int64_t retry_ts; /* not before */
+} rod_hide_t;
 
 /* Custom template variable */
 typedef struct {
@@ -153,6 +174,7 @@ typedef struct {
 
 	rod_element_t elements[ROD_MAX_ELEMENTS];
 	int elem_count;
+	rod_hide_t hides[ROD_MAX_HIDES];
 
 	rod_var_t vars[ROD_MAX_VARS];
 	int var_count;
@@ -165,6 +187,9 @@ typedef struct {
 	bool detect_enabled;
 	bool paused;
 	int64_t tick_interval;
+	int64_t region_repeat_ts;
+	int64_t region_retry_ts;
+	int64_t region_wait_ts; /* RVD did not answer: leave it alone until then */
 
 	rss_ctrl_t *ctrl;
 	rss_config_t *cfg;
@@ -213,6 +238,7 @@ void load_config(rod_state_t *st);
 void init_elements_from_config(rod_state_t *st);
 
 /* rod_ctrl.c */
+void rod_sync_regions(rod_state_t *st);
 int rod_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
 
 #endif /* ROD_H */

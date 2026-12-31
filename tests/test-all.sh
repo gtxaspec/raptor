@@ -9,7 +9,7 @@
 #   4. Integration tests (daemons + curl/ffprobe), then the ric
 #      behavior suite (stub rvd + fake sysfs GPIO, test-ric.sh),
 #      the rac beep suite, the rsd and rwd security suites, the rhd
-#      client-handling suite, the S31raptor hook suite, the pre-auth parser fuzzers, and the
+#      client-handling suite, the rod overlay suite, the S31raptor hook suite, the pre-auth parser fuzzers, and the
 #      net-fallback suite
 #   5. Leak/race detection (lifecycle soak)
 #
@@ -53,6 +53,7 @@ ric       ric           ric behavior suite
 media     rac           rac beep suite
 media     rcd           rcd external cameras
 media     rmr           rmr front + rear recording
+media     rod           rod overlay suite
 security  rsd           rsd security suite
 security  rwd           rwd security suite
 security  rhd           rhd client handling suite
@@ -167,6 +168,7 @@ stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
 stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
 stage_rwd() { run_suite test-rwd.sh "rwd security suite"; }
 stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }
+stage_rod() { run_suite test-rod.sh "rod overlay suite"; }
 stage_s31raptor() { run_suite test-s31raptor.sh "S31raptor hooks"; }
 stage_fuzz() { run_suite test-fuzz.sh "fuzz (pre-auth parsers)"; }
 stage_net_fallback() { run_suite test-net-fallback.sh "net fallback (IPv6-first, IPv4 fallback)"; }
