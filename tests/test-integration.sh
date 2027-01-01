@@ -115,6 +115,10 @@ mkdir -p "$LOG_DIR"
 touch "$LOG_DIR/.suite-start"
 DAEMON_PIDS=""
 
+# The config below asks for [ring] refmode. rvd makes a frame region only with
+# a framesource pipeline, which the mock HAL reports on request.
+export RSS_MOCK_FRAMESOURCE=1
+
 # Use a test config
 cat > "$LOG_DIR/test.conf" << 'CONF'
 [sensor]
@@ -232,7 +236,7 @@ V4L2_CONFIG="$LOG_DIR/test-v4l2.conf"
 # Clean stale state from previous runs
 mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
 rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null
-rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null
+rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* /dev/shm/rss_enc_* 2>/dev/null
 
 # Kill any lingering daemons from previous runs
 for d in rvd rsd rhd rod ric rtd rmr rwd; do
@@ -504,6 +508,15 @@ else
 fi
 
 # ── Tests ──
+
+# rvd puts the frames inside the ring when it gets no region, and every other
+# check here passes that way too.
+echo ""
+echo "=== Refmode ==="
+check "refmode: main has a frame region" test -s /dev/shm/rss_enc_main
+check "refmode: sub has a frame region" test -s /dev/shm/rss_enc_sub
+check "refmode: rsd has main's frame region mapped" \
+    sh -c "grep -q /rss_enc_main /proc/\$(pgrep -f '^$OUT/rsd ')/maps"
 
 echo ""
 echo "=== raptorctl tests ==="
@@ -2740,6 +2753,57 @@ if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
     pass "aux delivers frames after main restarts"
 else
     fail "aux delivers frames after main restarts" "no aux frames"
+fi
+
+# rvd rebuilds a stream with a single buffer when it runs for 6 s without a
+# frame. aux, on demand, runs from its first reader on, here long after the
+# start, and its first frame takes longer than rvd's next look at it.
+aux_rvd RSS_MOCK_IDR_DELAY=4:2500
+sleep 5
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    fail "aux keeps its buffers when its first reader comes late" "$(grep -m1 'single DMA buffer' "$LOG_DIR/rvd.log")"
+elif [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux keeps its buffers when its first reader comes late"
+else
+    fail "aux keeps its buffers when its first reader comes late" "no aux frames"
+fi
+
+# One that really has no frame for that long is rebuilt. Its encoder thread is
+# still held up when the check is over, so wait for this rvd to be gone.
+aux_rvd RSS_MOCK_IDR_DELAY=4:9000
+timeout 12 "$OUT/ringdump" aux -f -n 3 >/dev/null 2>&1 || true
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    pass "aux without a frame for 6 s is rebuilt with one buffer"
+else
+    fail "aux without a frame for 6 s is rebuilt with one buffer" "no 'single DMA buffer' line"
+fi
+pkill -f "$OUT/rvd" 2>/dev/null || true
+for _ in $(seq 1 20); do
+    pgrep -f "$OUT/rvd" >/dev/null 2>&1 || break
+    sleep 1
+done
+
+# A healthy stream that is always on keeps its buffers too. It has no OSD to
+# cover it, so privacy, which needs [osd] on, stops its encoder; a restart then
+# gives it a new, empty ring.
+awk '/^\[/ { sect = $0 }
+     sect == "[osd]" && /^enabled *=/ { $0 = "enabled = true" }
+     sect == "[stream2]" && /^linger *=/ { $0 = "on_demand = false" }
+     { print }' "$AUX_CONF" > "$AUX_CONF.always"
+AUX_CONF="$AUX_CONF.always" aux_rvd RSS_MOCK_IDR_DELAY=4:2500
+"$OUT/raptorctl" rvd privacy on >/dev/null 2>&1 || true
+"$OUT/raptorctl" rvd stream-restart 4 >/dev/null 2>&1 || true
+sleep 7
+AUX_SEQ=$(ring_field aux "Write seq")
+"$OUT/raptorctl" rvd privacy off >/dev/null 2>&1 || true
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    fail "aux keeps its buffers after privacy" "$(grep -m1 'single DMA buffer' "$LOG_DIR/rvd.log")"
+elif [ "$AUX_SEQ" = 0 ] && [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux keeps its buffers after privacy"
+else
+    fail "aux keeps its buffers after privacy" "frame ${AUX_SEQ:-none} in privacy, or none after it"
 fi
 
 # No encoder memory for aux at all: rvd runs without it, main untouched
