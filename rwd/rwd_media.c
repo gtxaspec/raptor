@@ -788,25 +788,51 @@ void *rwd_video_reader_thread(void *arg)
 		/* Poll all rings (short timeout so we alternate quickly) */
 		bool any_polled = false;
 		for (int s = 0; s < RWD_STREAM_COUNT; s++) {
+			/* Skip rings with no active clients — polling an
+			 * unwatched ring wastes the timeout and causes the
+			 * reader to fall behind on rings that DO have clients.
+			 * Close them too: an encoder restart replaces a refmode
+			 * ring's frame region, and an open handle keeps the
+			 * memory of the old one until it reads again. */
+			bool has_clients = false;
+			rss_ring_t *unwatched = NULL;
+			pthread_mutex_lock(&srv->clients_lock);
+			for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
+				if (srv->clients[i] && srv->clients[i]->sending &&
+				    srv->clients[i]->stream_idx == s) {
+					has_clients = true;
+					break;
+				}
+			}
+			if (!has_clients) {
+				unwatched = srv->video_rings[s];
+				srv->video_rings[s] = NULL;
+			}
+			pthread_mutex_unlock(&srv->clients_lock);
+			if (!has_clients) {
+				rss_ring_close(unwatched);
+				srv->video_last_codec[s] = UINT32_MAX; /* no viewer has one */
+				stream_active[s] = false;
+				continue;
+			}
+
 			/* Reconnect closed rings */
 			if (!srv->video_rings[s] && srv->video_bufs[s]) {
-				srv->video_rings[s] = rss_ring_open(ring_names[s]);
-				if (srv->video_rings[s]) {
+				rss_ring_t *ring = rss_ring_open(ring_names[s]);
+				if (ring) {
 					{
 						char vname[24];
 						snprintf(vname, sizeof(vname), "video[%d]", s);
-						rss_ring_check_version(srv->video_rings[s], vname);
+						rss_ring_check_version(ring, vname);
 					}
-					const rss_ring_header_t *h =
-						rss_ring_get_header(srv->video_rings[s]);
-					uint32_t ds = rss_ring_max_frame_size(srv->video_rings[s]);
+					const rss_ring_header_t *h = rss_ring_get_header(ring);
+					uint32_t ds = rss_ring_max_frame_size(ring);
 					if (ds < 256 * 1024)
 						ds = 256 * 1024;
 					if (ds > srv->video_buf_sizes[s]) {
 						uint8_t *new_buf = malloc(ds);
 						if (!new_buf) {
-							rss_ring_close(srv->video_rings[s]);
-							srv->video_rings[s] = NULL;
+							rss_ring_close(ring);
 							srv->video_buf_sizes[s] = 0;
 							continue;
 						}
@@ -814,6 +840,10 @@ void *rwd_video_reader_thread(void *arg)
 						srv->video_bufs[s] = new_buf;
 						srv->video_buf_sizes[s] = ds;
 					}
+					/* A client's setup reads the pointer on another thread */
+					pthread_mutex_lock(&srv->clients_lock);
+					srv->video_rings[s] = ring;
+					pthread_mutex_unlock(&srv->clients_lock);
 					srv->video_read_seq[s] = h->write_seq;
 					last_ws[s] = 0;
 					idle[s] = 0;
@@ -823,7 +853,9 @@ void *rwd_video_reader_thread(void *arg)
 					/* Detect codec change — disconnect clients
 					 * if codec switched (WebRTC can't renegotiate
 					 * mid-session, and H.265 isn't supported). */
-					bool codec_changed = (h->codec != srv->video_last_codec[s]);
+					bool codec_changed =
+						srv->video_last_codec[s] != UINT32_MAX &&
+						h->codec != srv->video_last_codec[s];
 					srv->video_last_codec[s] = h->codec;
 					if (codec_changed) {
 						pthread_mutex_lock(&srv->clients_lock);
@@ -850,26 +882,13 @@ void *rwd_video_reader_thread(void *arg)
 			if (!srv->video_rings[s] || !srv->video_bufs[s])
 				continue;
 
-			/* Skip rings with no active clients — polling an
-			 * unwatched ring wastes the timeout and causes the
-			 * reader to fall behind on rings that DO have clients. */
-			bool has_clients = false;
-			pthread_mutex_lock(&srv->clients_lock);
-			for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
-				if (srv->clients[i] && srv->clients[i]->sending &&
-				    srv->clients[i]->stream_idx == s) {
-					has_clients = true;
-					break;
-				}
-			}
-			pthread_mutex_unlock(&srv->clients_lock);
-			if (!has_clients) {
-				stream_active[s] = false;
-				continue;
-			}
 			if (!stream_active[s]) {
 				rss_media_clock_init(&video_clock[s]);
 				stream_active[s] = true;
+				/* The client's setup found no open ring to ask
+				 * for its keyframe (bypass cooldown, as there) */
+				srv->last_idr_us[s] = rss_timestamp_us();
+				rss_ring_request_idr(srv->video_rings[s]);
 			}
 
 			any_polled = true;

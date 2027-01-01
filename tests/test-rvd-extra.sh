@@ -81,6 +81,9 @@ refmode = true
 level = debug
 EOF
 
+# rvd makes the frame regions of [ring] refmode only with a framesource
+# pipeline, which the mock HAL reports on request.
+RSS_MOCK_FRAMESOURCE=1 \
 ASAN_OPTIONS="abort_on_error=0:detect_leaks=1:log_path=$WORK/san" \
 TSAN_OPTIONS="log_path=$WORK/san" \
     "$OUT/rvd" -c "$WORK/rvd.conf" -f -d > "$WORK/rvd.log" 2>&1 &
@@ -109,6 +112,7 @@ ctl() { timeout 20 "$OUT/raptorctl" rvd "$@" > /dev/null 2>&1 || true; }
 
 echo "=== rvd extra streams under stress ($ROUNDS rounds) ==="
 check "aux attached" grep -q "extra \[stream2\]: attached" "$WORK/rvd.log"
+check "aux in refmode has a frame region" test -s /dev/shm/rss_enc_aux
 
 # a reader keeps the extra stream's encoder running
 "$OUT/ringdump" aux -f -n 1000000 > /dev/null 2>&1 &
@@ -135,6 +139,7 @@ done
 check "rvd survives $ROUNDS rounds" kill -0 "$RVD"
 check "aux attached again after the last round" \
     test "$(grep -c "extra \[stream2\]: attached" "$WORK/rvd.log")" -ge 2
+check "aux has a frame region after the last round" test -s /dev/shm/rss_enc_aux
 
 kill "$RVD" 2>/dev/null || true
 wait "$RVD" 2>/dev/null || true
