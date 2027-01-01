@@ -179,6 +179,55 @@ TEST a_picture_is_shown_when_only_the_other_has_no_memory(void)
 	PASS();
 }
 
+/* Whichever of the two checks is the first to notice */
+TEST the_picture_goes_with_its_producer(void)
+{
+	static rvd_state_t st;
+	rvd_osd_region_t *reg = &st.osd_regions[0][0];
+	int left = 0;
+
+	for (int tick = 0; tick < RVD_OSD_RETRY_INTERVAL; tick++) {
+		set_up(&st, reg);
+		publish(0xFF00FF00);
+		try_open_shm(&st, 0, reg);
+		rss_osd_destroy(shm);
+		shm = NULL;
+		st.osd_retry_counter = tick;
+		for (int i = 0; i < 10; i++)
+			rvd_osd_check(&st);
+		left += on_screen != 0;
+		tear_down(&st, reg);
+	}
+	ASSERT_EQ(0, left);
+	PASS();
+}
+
+/* The old file goes: its memory is freed only when nobody has it open */
+TEST a_new_file_takes_the_place_of_the_old(void)
+{
+	static rvd_state_t st;
+	rvd_osd_region_t *reg = &st.osd_regions[0][0];
+	char file[64];
+
+	set_up(&st, reg);
+	snprintf(file, sizeof(file), "osd_0_%s", reg->name);
+	publish(0xFF00FF00);
+	try_open_shm(&st, 0, reg);
+	int old = rss_osd_get_fd(reg->shm);
+	struct stat was, now;
+	fstat(old, &was);
+	rss_osd_destroy(shm);
+	shm = rss_osd_create(file, W, H);
+	publish(0xFF0000FF);
+	try_open_shm(&st, 0, reg);
+	bool open = fstat(old, &now) == 0 && now.st_ino == was.st_ino;
+
+	tear_down(&st, reg);
+	ASSERT_EQ(0xFF0000FFu, on_screen);
+	ASSERT_FALSE(open);
+	PASS();
+}
+
 TEST zeros_are_as_many_as_asked_for(void)
 {
 	static const size_t sizes[] = {4096, 64 << 20, 4096, 65 << 20};
@@ -198,5 +247,7 @@ SUITE(osd_dirty_suite)
 	RUN_TESTp(a_picture_published_during_a_push_is_shown_next, false);
 	RUN_TEST(a_picture_without_memory_is_blank_and_stays_without);
 	RUN_TEST(a_picture_is_shown_when_only_the_other_has_no_memory);
+	RUN_TEST(the_picture_goes_with_its_producer);
+	RUN_TEST(a_new_file_takes_the_place_of_the_old);
 	RUN_TEST(zeros_are_as_many_as_asked_for);
 }

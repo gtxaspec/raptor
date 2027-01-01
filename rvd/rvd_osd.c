@@ -483,12 +483,12 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		if (!shm_is_stale(reg->shm, s, reg->name))
 			return;
 		RSS_INFO("osd shm %s: producer restarted, reopening", name);
-		rss_osd_close(reg->shm);
-		reg->shm = NULL;
 	}
-	reg->shm = rss_osd_open(name);
-	if (!reg->shm)
-		return;
+	rss_osd_shm_t *shm = rss_osd_open(name);
+	if (!shm)
+		return; /* no new one: the staleness check closes the old and clears the picture */
+	rss_osd_close(reg->shm);
+	reg->shm = shm;
 	RSS_DEBUG("opened osd shm %s", name);
 
 	/* Handle SHM dimension changes (font size change) */
