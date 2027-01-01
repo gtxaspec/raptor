@@ -772,6 +772,47 @@ TEST sensor_fps_zero_restores_base(void)
 	PASS();
 }
 
+/* A stream stopped while the sensor was slow is set back with the rest:
+ * nothing sends its rate and GOP when it starts again. */
+TEST sensor_fps_restore_reaches_stopped_stream(void)
+{
+	sensor_fps_setup();
+	call("{\"cmd\":\"set-sensor-fps\",\"value\":12}");
+	ASSERT_EQ(12, (int)rec.set_fps_num);
+	ASSERT_EQ(12, (int)st.streams[0].active_fps_num);
+	st.streams[0].enabled = false; /* stream-stop, or its last reader left */
+	st.streams[1].enabled = false;
+	call("{\"cmd\":\"set-sensor-fps\",\"value\":0}");
+	ASSERT(strstr(resp, "\"status\":\"ok\"") != NULL);
+	ASSERT_EQ_FMT(3, rec.last_chn, "%d");
+	ASSERT_EQ(15, (int)rec.set_fps_num);
+	ASSERT_EQ(30, (int)rec.set_gop);
+	ASSERT_EQ(0, (int)st.streams[0].active_fps_num);
+	ASSERT_EQ(0, (int)st.streams[1].active_fps_num);
+	ASSERT(strstr(resp, "{\"channel\":0,\"fps\":25}") != NULL);
+	ASSERT(strstr(resp, "{\"channel\":1,\"fps\":15}") != NULL);
+	teardown();
+	PASS();
+}
+
+/* One that is idle when the sensor slows starts at the slow rate, with
+ * the GOP that keeps its seconds. */
+TEST sensor_fps_reaches_idle_stream(void)
+{
+	sensor_fps_setup();
+	st.streams[1].enabled = false;
+	call("{\"cmd\":\"set-sensor-fps\",\"value\":12}");
+	ASSERT_EQ_FMT(3, rec.last_chn, "%d");
+	ASSERT_EQ(12, (int)rec.set_fps_num);
+	ASSERT_EQ(24, (int)rec.set_gop);
+	ASSERT_EQ(12, (int)st.streams[1].active_fps_num);
+	ASSERT_FALSE(st.streams[1].enabled);
+	ASSERT_EQ_FMT(2, rec.publish_count, "%d");
+	ASSERT(strstr(resp, "\"channel\":2") == NULL); /* the snapshot stream */
+	teardown();
+	PASS();
+}
+
 /* No baseline (backend can't report) -> restore is refused, loudly. */
 TEST sensor_fps_zero_without_base_errors(void)
 {
@@ -1684,6 +1725,8 @@ SUITE(ctrl_suite)
 	RUN_TEST(sensor_fps_applies_min_rule_and_rescales_gop);
 	RUN_TEST(sensor_fps_decimated_substream_keeps_rate);
 	RUN_TEST(sensor_fps_zero_restores_base);
+	RUN_TEST(sensor_fps_restore_reaches_stopped_stream);
+	RUN_TEST(sensor_fps_reaches_idle_stream);
 	RUN_TEST(sensor_fps_zero_without_base_errors);
 	RUN_TEST(sensor_fps_sensor_reject_aborts_everything);
 	RUN_TEST(set_fps_clears_active_override);
