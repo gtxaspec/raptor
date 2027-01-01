@@ -581,7 +581,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 				if (s->is_jpeg || !s->enabled || !s->ring || !s->nr_vbs_auto ||
 				    s->vbs_fallback_tried || s->fs_cfg.nr_vbs <= 1)
 					continue;
-				if (vbs_now - s->started_us < 6000000)
+				if (vbs_now - s->started_us < 6000000 && !s->fs_enable_failed)
 					continue;
 				if (s->on_demand &&
 				    (uint32_t)(vbs_now / 1000) - atomic_load(&s->demand_start_ms) <

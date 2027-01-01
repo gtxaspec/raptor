@@ -19,6 +19,9 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <glob.h>
+#include <limits.h>
+#include <sound/asound.h>
 
 #include <rss_ipc.h>
 #include <rss_common.h>
@@ -60,6 +63,13 @@ typedef struct {
 	uint64_t read_seq;
 	uint8_t *frame_buf;
 	uint32_t frame_buf_size;
+	uint32_t max_frame; /* largest frame seen */
+	uint32_t dropped;   /* frames larger than a UVC buffer */
+	uint32_t sent, overruns, tx_errors;
+	bool need_key;	    /* H.264: the chain broke, hold until an IDR */
+	int second_key;	    /* frames to go until the second start-up IDR */
+	uint32_t free_bufs; /* bitmap of buffers not queued to the driver */
+	rss_ring_t *held;   /* the ring we tell rvd we read */
 
 	/* Video ring idle tracking */
 	uint64_t jpeg_last_ws;
@@ -73,6 +83,7 @@ typedef struct {
 
 	/* Audio */
 	int mic_fd;
+	bool mic_pcm;
 	rss_ring_t *audio_ring;
 	uint64_t audio_seq;
 	uint8_t *audio_buf;
@@ -84,6 +95,39 @@ typedef struct {
 	/* Control socket */
 	rss_ctrl_t *ctrl;
 } rwc_state_t;
+
+/*
+ * A mainline UVC gadget streams isochronously: a payload is at most what the
+ * endpoint moves in one microframe, which configfs reports as
+ * streaming_maxpacket. The patched 3.10/4.4 gadgets stream bulk, 64 KiB.
+ */
+static bool uvc_isoc;
+
+static uint32_t uvc_payload_size(void)
+{
+	static uint32_t size;
+	glob_t g;
+	FILE *f;
+
+	if (size)
+		return size;
+	size = 64 * 1024;
+	if (glob("/sys/kernel/config/usb_gadget/*/functions/uvc.*/streaming_maxpacket", 0, NULL,
+		 &g))
+		return size;
+	f = fopen(g.gl_pathv[0], "r");
+	if (f) {
+		unsigned int mp;
+
+		if (fscanf(f, "%u", &mp) == 1 && mp) {
+			size = mp;
+			uvc_isoc = true;
+		}
+		fclose(f);
+	}
+	globfree(&g);
+	return size;
+}
 
 static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t format_idx,
 				   uint8_t frame_idx, uint32_t interval)
@@ -99,6 +143,9 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 		frame_idx = RWC_FRAME_1080P;
 	ctrl->bFrameIndex = frame_idx;
 
+	/* H.264 frames cannot be left out, the pipe has to take the stream rate */
+	if (format_idx == RWC_FMT_H264)
+		interval = RWC_INTERVAL_30FPS;
 	if (interval <= RWC_INTERVAL_30FPS)
 		interval = RWC_INTERVAL_30FPS;
 	else if (interval <= RWC_INTERVAL_25FPS)
@@ -108,7 +155,7 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 	ctrl->dwFrameInterval = interval;
 
 	ctrl->dwMaxVideoFrameSize = rwc_frames[frame_idx].max_size;
-	ctrl->dwMaxPayloadTransferSize = 64 * 1024;
+	ctrl->dwMaxPayloadTransferSize = uvc_payload_size();
 	ctrl->bmFramingInfo = 3;
 	ctrl->bPreferedVersion = 1;
 	ctrl->bMinVersion = 1;
@@ -116,6 +163,7 @@ static void fill_streaming_control(struct uvc_streaming_control *ctrl, uint8_t f
 }
 
 static int start_streaming(rwc_state_t *st);
+static void queue_placeholder(rwc_state_t *st, int index);
 static void stop_streaming(rwc_state_t *st);
 static int uvc_open(rwc_state_t *st);
 
@@ -203,7 +251,8 @@ static void handle_data_event(rwc_state_t *st, const struct uvc_request_data *da
 		  target->bFrameIndex, target->dwFrameInterval);
 
 	/* Bulk mode: start/restart streaming after COMMIT (no STREAMON event) */
-	if (st->last_cs == UVC_VS_COMMIT_CONTROL) {
+	uvc_payload_size();
+	if (st->last_cs == UVC_VS_COMMIT_CONTROL && !uvc_isoc) {
 		if (st->streaming)
 			stop_streaming(st);
 		RSS_INFO("COMMIT received, starting streaming");
@@ -247,7 +296,13 @@ static int start_streaming(rwc_state_t *st)
 	fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
 	fmt.fmt.pix.width = rwc_frames[st->cur_frame].width;
 	fmt.fmt.pix.height = rwc_frames[st->cur_frame].height;
-	fmt.fmt.pix.sizeimage = st->frame_buf_size;
+	/* Compressed frames stay far below one byte per pixel: half of it is
+	 * well above the largest 1080p JPEG seen, and a frame that still does
+	 * not fit is dropped and counted. */
+	uint32_t vb_size = rwc_frames[st->cur_frame].width * rwc_frames[st->cur_frame].height / 2;
+	if (vb_size < 256 * 1024)
+		vb_size = 256 * 1024;
+	fmt.fmt.pix.sizeimage = vb_size;
 	fmt.fmt.pix.field = V4L2_FIELD_NONE;
 
 	if (ioctl(st->uvc_fd, VIDIOC_S_FMT, &fmt) < 0)
@@ -255,6 +310,13 @@ static int start_streaming(rwc_state_t *st)
 	else
 		RSS_DEBUG("V4L2 format: %ux%u sizeimage=%u", fmt.fmt.pix.width, fmt.fmt.pix.height,
 			  fmt.fmt.pix.sizeimage);
+
+	/* The gadget paces each frame over this interval, 15 fps unless told */
+	struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT};
+	parm.parm.output.timeperframe.numerator = st->cur_interval;
+	parm.parm.output.timeperframe.denominator = 10000000;
+	if (ioctl(st->uvc_fd, VIDIOC_S_PARM, &parm) < 0)
+		RSS_WARN("VIDIOC_S_PARM: %s", strerror(errno));
 
 	memset(&rb, 0, sizeof(rb));
 	rb.count = st->buf_count;
@@ -288,14 +350,6 @@ static int start_streaming(rwc_state_t *st)
 			RSS_ERROR("mmap buffer %d: %s", i, strerror(errno));
 			goto err_unmap;
 		}
-
-		/* Queue with bytesused=1 to avoid vb2 zero-bytesused warning.
-		 * The actual payload is set when deliver_frame fills the buffer. */
-		buf.bytesused = 1;
-		if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0) {
-			RSS_ERROR("VIDIOC_QBUF %d: %s", i, strerror(errno));
-			goto err_unmap;
-		}
 	}
 
 	int type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -304,7 +358,13 @@ static int start_streaming(rwc_state_t *st)
 		goto err_unmap;
 	}
 
+	/* Isochronous: every buffer starts out ours, only real frames are queued.
+	 * Bulk: all are queued with one byte and stay in flight. */
+	st->free_bufs = (1u << st->buf_count) - 1;
+	for (int i = 0; !uvc_isoc && i < st->buf_count; i++)
+		queue_placeholder(st, i);
 	st->read_seq = 0;
+	st->need_key = uvc_isoc;
 	st->eagain_count = 0;
 	st->streaming = true;
 
@@ -331,8 +391,21 @@ err_unmap:
 	return -1;
 }
 
+/* An idle-capable JPEG encoder runs only while its ring has a reader */
+static void hold_ring(rwc_state_t *st, rss_ring_t *ring)
+{
+	if (st->held == ring)
+		return;
+	if (st->held)
+		rss_ring_release(st->held);
+	if (ring)
+		rss_ring_acquire(ring);
+	st->held = ring;
+}
+
 static void stop_streaming(rwc_state_t *st)
 {
+	hold_ring(st, NULL);
 	if (!st->streaming)
 		return;
 
@@ -407,73 +480,118 @@ static void process_events(rwc_state_t *st)
  * Video frame delivery
  */
 
+/* Bulk only: give a buffer back to the driver without a frame in it */
+static void queue_placeholder(rwc_state_t *st, int index)
+{
+	struct v4l2_buffer buf = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+				  .memory = V4L2_MEMORY_MMAP,
+				  .index = index,
+				  .bytesused = 1};
+
+	if (!uvc_isoc && ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) == 0)
+		st->free_bufs &= ~(1u << index);
+}
+
+/* A frame the host will not get: H.264 cannot go on before the next IDR.
+ * Bulk gadgets (the patched g_webcam kernels) keep sending every frame. */
+static void video_gap(rwc_state_t *st, rss_ring_t *ring)
+{
+	if (st->cur_format != RWC_FMT_H264 || st->need_key)
+		return;
+	st->need_key = uvc_isoc;
+	rss_ring_request_idr(ring);
+}
+
+/* Index of a buffer we own, taking a finished one back from the driver */
+static int free_buffer(rwc_state_t *st, rss_ring_t *ring)
+{
+	struct v4l2_buffer buf;
+
+	if (!st->free_bufs) {
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(st->uvc_fd, VIDIOC_DQBUF, &buf) < 0) {
+			if (errno != EAGAIN) {
+				RSS_DEBUG("VIDIOC_DQBUF: %s", strerror(errno));
+			} else if (++st->eagain_count >= 100) {
+				RSS_INFO("no host consumer, stopping streaming");
+				stop_streaming(st);
+			}
+			return -1;
+		}
+		st->eagain_count = 0;
+		if (buf.index >= (unsigned)st->buf_count) {
+			RSS_ERROR("DQBUF index %u out of range", buf.index);
+			return -1;
+		}
+		if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+			st->tx_errors++;
+			video_gap(st, ring);
+		}
+		st->free_bufs |= 1u << buf.index;
+	}
+	return __builtin_ctz(st->free_bufs);
+}
+
 static void deliver_frame(rwc_state_t *st)
 {
 	rss_ring_t *ring;
 	uint32_t length = 0;
 	rss_ring_slot_t meta;
 	struct v4l2_buffer buf;
-	uint32_t copy_len;
-	int ret;
+	const uint8_t *frame_data;
+	int index, ret;
 
 	bool use_sub = (st->cur_frame == RWC_FRAME_360P);
 	if (st->cur_format == RWC_FMT_H264)
 		ring = use_sub ? st->video_sub_ring : st->video_ring;
 	else
 		ring = use_sub ? st->jpeg_sub_ring : st->jpeg_ring;
+	hold_ring(st, ring);
 	if (!ring)
 		return;
 
 	const rss_ring_header_t *rhdr = rss_ring_get_header(ring);
 	uint64_t wseq =
 		atomic_load_explicit((_Atomic uint64_t *)&rhdr->write_seq, memory_order_acquire);
-	if (st->read_seq >= wseq)
-		return;
-
-	memset(&buf, 0, sizeof(buf));
-	buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	buf.memory = V4L2_MEMORY_MMAP;
-
-	if (ioctl(st->uvc_fd, VIDIOC_DQBUF, &buf) < 0) {
-		if (errno == EAGAIN) {
-			if (++st->eagain_count >= 100) {
-				RSS_INFO("no host consumer, stopping streaming");
-				stop_streaming(st);
-			}
-		} else {
-			RSS_DEBUG("VIDIOC_DQBUF: %s", strerror(errno));
+	/* Start at the newest frame, also after the producer recreated the ring */
+	if (uvc_isoc && (!st->read_seq || st->read_seq > wseq + 1)) {
+		st->read_seq = wseq;
+		if (st->cur_format == RWC_FMT_H264) {
+			rss_ring_request_idr(ring);
+			/* The host may not be listening for this one yet */
+			st->second_key = 10;
 		}
-		return;
 	}
-	st->eagain_count = 0;
+	/* Stay a frame behind: an encoder library may still be writing the
+	 * newest frame's slice header. */
+	if (!wseq || st->read_seq >= wseq)
+		return;
 
-	if (buf.index >= (unsigned)st->buf_count) {
-		RSS_ERROR("DQBUF index %u out of range", buf.index);
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+	index = free_buffer(st, ring);
+	if (index < 0)
 		return;
-	}
 
 	/* Peek (zero-copy) for refmode rings, copy for embedded rings */
-	const uint8_t *frame_data;
 	bool use_peek = (rhdr->flags & RSS_RING_FLAG_REFMODE);
-	bool peeked = false;
 
 	if (use_peek) {
 		ret = rss_ring_peek(ring, &st->read_seq, &frame_data, &length, &meta);
-		peeked = (ret == 0);
 	} else {
 		ret = rss_ring_read(ring, &st->read_seq, st->frame_buf, st->frame_buf_size, &length,
 				    &meta);
 		frame_data = st->frame_buf;
 	}
-	if (ret == RSS_EOVERFLOW && st->read_seq > 0) {
+	/* Bulk: an overrun takes the frame before the newest one instead */
+	if (ret == RSS_EOVERFLOW && !uvc_isoc && st->read_seq > 0) {
 		st->read_seq--;
 		if (use_peek) {
 			ret = rss_ring_peek(ring, &st->read_seq, &frame_data, &length, &meta);
-			peeked = (ret == 0);
 		} else {
 			ret = rss_ring_read(ring, &st->read_seq, st->frame_buf, st->frame_buf_size,
 					    &length, &meta);
+			frame_data = st->frame_buf;
 		}
 	}
 	if (ret == -ENOSPC) {
@@ -488,41 +606,150 @@ static void deliver_frame(rwc_state_t *st)
 		}
 	}
 	if (ret != 0 || length == 0) {
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+		if (ret == RSS_EOVERFLOW || ret == -ENOSPC) {
+			st->overruns++;
+			video_gap(st, ring);
+		}
+		queue_placeholder(st, index);
 		return;
 	}
 
-	if (st->cur_format == RWC_FMT_MJPEG &&
-	    (length < 2 || frame_data[0] != 0xFF || frame_data[1] != 0xD8)) {
-		RSS_DEBUG("bad JPEG (len=%u hdr=%02x%02x)", length, length > 0 ? frame_data[0] : 0,
-			  length > 1 ? frame_data[1] : 0);
-		if (peeked)
-			rss_ring_peek_done(ring, &meta);
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
+	bool wanted = true;
+	if (st->cur_format == RWC_FMT_MJPEG)
+		wanted = length >= 2 && frame_data[0] == 0xFF && frame_data[1] == 0xD8;
+	else if (st->need_key)
+		wanted = meta.is_key;
+
+	if (length > st->max_frame)
+		st->max_frame = length;
+	if (wanted && length > st->buffers[index].length) {
+		if (!(st->dropped++ % 100))
+			RSS_WARN("frame dropped: %u > %zu (%u so far, largest %u)", length,
+				 st->buffers[index].length, st->dropped, st->max_frame);
+		video_gap(st, ring);
+		wanted = false;
+	}
+
+	if (wanted)
+		memcpy(st->buffers[index].start, frame_data, length);
+	if (use_peek && rss_ring_peek_done(ring, &meta) == RSS_EOVERFLOW && wanted) {
+		/* The writer lapped the peek mid-copy: the copy is torn */
+		st->overruns++;
+		video_gap(st, ring);
+		wanted = false;
+	}
+	if (!wanted) {
+		queue_placeholder(st, index);
 		return;
 	}
 
-	copy_len = length;
-	if (copy_len > st->buffers[buf.index].length) {
-		RSS_WARN("frame truncated: %u > %zu", length, st->buffers[buf.index].length);
-		copy_len = st->buffers[buf.index].length;
-	}
-
-	memcpy(st->buffers[buf.index].start, frame_data, copy_len);
-	if (peeked && rss_ring_peek_done(ring, &meta) == RSS_EOVERFLOW) {
-		/* The writer lapped the peek mid-copy: the copy is torn.
-		 * Hand the host a placeholder and recover on a fresh IDR. */
-		rss_ring_request_idr(ring);
-		buf.bytesused = 1;
-		ioctl(st->uvc_fd, VIDIOC_QBUF, &buf);
-		return;
-	}
-	buf.bytesused = copy_len;
-
-	if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0)
+	memset(&buf, 0, sizeof(buf));
+	buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	buf.memory = V4L2_MEMORY_MMAP;
+	buf.index = index;
+	buf.bytesused = length;
+	if (ioctl(st->uvc_fd, VIDIOC_QBUF, &buf) < 0) {
 		RSS_WARN("VIDIOC_QBUF: %s", strerror(errno));
+		video_gap(st, ring);
+		return;
+	}
+	st->free_bufs &= ~(1u << index);
+	st->need_key = false;
+	st->sent++;
+	/* Not sooner: the encoder folds it into the first request */
+	if (st->second_key && !--st->second_key && st->cur_format == RWC_FMT_H264)
+		rss_ring_request_idr(ring);
+}
+
+/* --------------------------------------------------------------------------
+ * USB microphone through the gadget's own sound card (mainline f_uac1): the
+ * card the function creates is written to with plain PCM ioctls, no alsa-lib.
+ */
+
+#define RWC_PCM_RATE 16000
+
+static void pcm_any(struct snd_pcm_hw_params *p)
+{
+	memset(p, 0, sizeof(*p));
+	for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
+		memset(p->masks[i].bits, 0xff, sizeof(p->masks[i].bits));
+	for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL;
+	     i++) {
+		p->intervals[i].min = 0;
+		p->intervals[i].max = UINT_MAX;
+	}
+	p->rmask = ~0U;
+	p->info = ~0U;
+}
+
+static void pcm_mask(struct snd_pcm_hw_params *p, int param, unsigned int bit)
+{
+	struct snd_mask *m = &p->masks[param - SNDRV_PCM_HW_PARAM_FIRST_MASK];
+
+	memset(m->bits, 0, sizeof(m->bits));
+	m->bits[bit >> 5] = 1U << (bit & 31);
+}
+
+static void pcm_interval(struct snd_pcm_hw_params *p, int param, unsigned int v)
+{
+	struct snd_interval *i = &p->intervals[param - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+
+	i->min = i->max = v;
+	i->integer = 1;
+}
+
+/* The playback device of the card named UAC1Gadget: mono S16_LE, 16 kHz */
+static int pcm_open_gadget(void)
+{
+	char path[64], id[32];
+	struct snd_pcm_hw_params hw;
+	struct snd_pcm_sw_params sw;
+	int fd = -1;
+
+	for (int c = 0; c < 8 && fd < 0; c++) {
+		FILE *f;
+
+		snprintf(path, sizeof(path), "/proc/asound/card%d/id", c);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (fgets(id, sizeof(id), f) && !strncmp(id, "UAC1Gadget", 10)) {
+			snprintf(path, sizeof(path), "/dev/snd/pcmC%dD0p", c);
+			fd = open(path, O_WRONLY | O_NONBLOCK);
+		}
+		fclose(f);
+	}
+	if (fd < 0)
+		return -1;
+
+	pcm_any(&hw);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+	pcm_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
+	pcm_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 1);
+	pcm_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, RWC_PCM_RATE);
+	if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
+		RSS_WARN("pcm hw_params: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+
+	memset(&sw, 0, sizeof(sw));
+	sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+	sw.period_step = 1;
+	sw.avail_min = 1;
+	sw.start_threshold = 1;
+	sw.stop_threshold =
+		hw.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]
+			.min;
+	sw.boundary = sw.stop_threshold;
+	if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 ||
+	    ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+		RSS_WARN("pcm sw_params/prepare: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
 }
 
 /* --------------------------------------------------------------------------
@@ -555,7 +782,9 @@ static void feed_audio(rwc_state_t *st)
 			samples[s] = __builtin_bswap16(samples[s]);
 
 		ssize_t nw = write(st->mic_fd, st->audio_buf, alen);
-		if (nw < 0 && errno != EAGAIN)
+		if (nw < 0 && st->mic_pcm && errno == EPIPE)
+			ioctl(st->mic_fd, SNDRV_PCM_IOCTL_PREPARE);
+		else if (nw < 0 && errno != EAGAIN)
 			RSS_DEBUG("uac_mic write: %s", strerror(errno));
 	}
 }
@@ -577,7 +806,8 @@ static rss_ring_t *try_open_ring(const char *name)
 }
 
 /* Check ring for idle (no new writes) and close after threshold */
-static void check_ring_idle(rss_ring_t **ring, uint64_t *last_ws, int *idle_count, const char *name)
+static void check_ring_idle(rwc_state_t *st, rss_ring_t **ring, uint64_t *last_ws, int *idle_count,
+			    const char *name)
 {
 	if (!*ring)
 		return;
@@ -594,6 +824,9 @@ static void check_ring_idle(rss_ring_t **ring, uint64_t *last_ws, int *idle_coun
 
 	if (*idle_count >= 10) {
 		RSS_DEBUG("%s ring idle, closing", name);
+		/* Registered only while open; taken again with the next frame */
+		if (*ring == st->held)
+			hold_ring(st, NULL);
 		rss_ring_close(*ring);
 		*ring = NULL;
 		*idle_count = 0;
@@ -640,6 +873,51 @@ static int uvc_open(rwc_state_t *st)
  * Control socket handler
  */
 
+/* Two buffers where the SoC has less than 64 MB of memory, else four */
+static int default_buffers(void)
+{
+	char line[128];
+	FILE *f = fopen("/proc/meminfo", "r");
+	unsigned long kb = 0;
+
+	if (!f)
+		return 4;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "MemTotal: %lu kB", &kb) == 1)
+			break;
+	fclose(f);
+	return kb && kb < 64 * 1024 ? 2 : 4;
+}
+
+/*
+ * The UVC gadget names its video device after the controller it sits on
+ * (13500000.usb); a kernel with a V4L2 ISP has other video nodes before it.
+ * Without a [webcam] device, take the node whose name is a UDC.
+ */
+static void find_uvc_device(char *out, size_t len)
+{
+	rss_strlcpy(out, "/dev/video0", len);
+	for (int i = 0; i < 64; i++) {
+		char path[96], name[64], udc[96];
+		FILE *f;
+
+		snprintf(path, sizeof(path), "/sys/class/video4linux/video%d/name", i);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (fgets(name, sizeof(name), f)) {
+			name[strcspn(name, "\n")] = 0;
+			snprintf(udc, sizeof(udc), "/sys/class/udc/%s", name);
+			if (access(udc, F_OK) == 0) {
+				snprintf(out, len, "/dev/video%d", i);
+				fclose(f);
+				return;
+			}
+		}
+		fclose(f);
+	}
+}
+
 static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *ud)
 {
 	rwc_state_t *st = ud;
@@ -662,6 +940,11 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
 	cJSON_AddStringToObject(r, "resolution", res_str);
 	cJSON_AddNumberToObject(r, "fps", st->cur_interval ? 10000000 / st->cur_interval : 0);
 	cJSON_AddBoolToObject(r, "audio", st->audio_enabled);
+	cJSON_AddNumberToObject(r, "max_frame", st->max_frame);
+	cJSON_AddNumberToObject(r, "dropped", st->dropped);
+	cJSON_AddNumberToObject(r, "sent", st->sent);
+	cJSON_AddNumberToObject(r, "overruns", st->overruns);
+	cJSON_AddNumberToObject(r, "tx_errors", st->tx_errors);
 	return rss_ctrl_resp_json(resp, resp_size, r);
 }
 
@@ -669,13 +952,20 @@ static int ctrl_handler(const char *cmd_json, char *resp, int resp_size, void *u
  * Audio setup
  */
 
+/* rad's codec id for linear PCM in the ring header */
+#define RWC_RING_CODEC_L16 11
+
 static void audio_init(rwc_state_t *st, const char *ring_name)
 {
 	/* Check for /dev/uac_mic first — no point waiting for ring if
 	 * the kernel UAC function isn't loaded */
 	st->mic_fd = open("/dev/uac_mic", O_WRONLY | O_NONBLOCK);
 	if (st->mic_fd < 0) {
-		RSS_INFO("no /dev/uac_mic (audio disabled)");
+		st->mic_fd = pcm_open_gadget();
+		st->mic_pcm = st->mic_fd >= 0;
+	}
+	if (st->mic_fd < 0) {
+		RSS_INFO("no /dev/uac_mic and no UAC1Gadget sound card (audio disabled)");
 		goto disable;
 	}
 
@@ -689,7 +979,12 @@ static void audio_init(rwc_state_t *st, const char *ring_name)
 	}
 
 	if (!st->audio_ring) {
-		RSS_WARN("audio ring not available (audio disabled)");
+		RSS_WARN("audio ring not available, microphone off: it needs [audio] codec = l16");
+		goto disable;
+	}
+	/* The host gets the ring's bytes as PCM samples */
+	if (rss_ring_get_header(st->audio_ring)->codec != RWC_RING_CODEC_L16) {
+		RSS_WARN("audio is compressed, microphone off: it needs [audio] codec = l16");
 		goto disable;
 	}
 
@@ -700,7 +995,7 @@ static void audio_init(rwc_state_t *st, const char *ring_name)
 		goto disable;
 	}
 
-	RSS_INFO("audio: %s → /dev/uac_mic", ring_name);
+	RSS_INFO("audio: %s → %s", ring_name, st->mic_pcm ? "UAC1Gadget card" : "/dev/uac_mic");
 	return;
 
 disable:
@@ -742,10 +1037,13 @@ int main(int argc, char **argv)
 	st.mic_fd = -1;
 
 	/* Config */
-	const char *dev = rss_config_get_str(ctx.cfg, "webcam", "device", "/dev/video0");
-	rss_strlcpy(st.uvc_device, dev, sizeof(st.uvc_device));
+	const char *dev = rss_config_get_str(ctx.cfg, "webcam", "device", "auto");
+	if (!strcmp(dev, "auto"))
+		find_uvc_device(st.uvc_device, sizeof(st.uvc_device));
+	else
+		rss_strlcpy(st.uvc_device, dev, sizeof(st.uvc_device));
 
-	st.buf_count = rss_config_get_int(ctx.cfg, "webcam", "buffers", 4);
+	st.buf_count = rss_config_get_int(ctx.cfg, "webcam", "buffers", default_buffers());
 	if (st.buf_count < 2)
 		st.buf_count = 2;
 	if (st.buf_count > RWC_MAX_BUFFERS)
@@ -827,7 +1125,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		int timeout = st.streaming ? 5 : 500;
+		int timeout = st.streaming ? 5 : (st.audio_ring ? 20 : 500);
 		int n = poll(fds, nfds, timeout);
 
 		if (n < 0) {
@@ -843,11 +1141,11 @@ int main(int argc, char **argv)
 		if (nfds > 1 && (fds[1].revents & POLLIN))
 			rss_ctrl_accept_and_handle(st.ctrl, ctrl_handler, &st);
 
-		if (st.streaming) {
+		if (st.streaming)
 			deliver_frame(&st);
-			if (st.audio_enabled)
-				feed_audio(&st);
-		}
+		/* The microphone is a device of its own: it plays without video */
+		if (st.audio_enabled)
+			feed_audio(&st);
 
 		/* Ring reconnection (~every 2s at 50ms/tick when streaming) */
 		if (++reconnect_tick >= 40) {
@@ -864,15 +1162,17 @@ int main(int argc, char **argv)
 			if (st.audio_enabled && !st.audio_ring)
 				st.audio_ring = try_open_ring(audio_name);
 
-			check_ring_idle(&st.jpeg_ring, &st.jpeg_last_ws, &st.jpeg_idle, "jpeg");
-			check_ring_idle(&st.video_ring, &st.video_last_ws, &st.video_idle, "video");
-			check_ring_idle(&st.jpeg_sub_ring, &st.jpeg_sub_last_ws, &st.jpeg_sub_idle,
-					"jpeg_sub");
-			check_ring_idle(&st.video_sub_ring, &st.video_sub_last_ws,
+			check_ring_idle(&st, &st.jpeg_ring, &st.jpeg_last_ws, &st.jpeg_idle,
+					"jpeg");
+			check_ring_idle(&st, &st.video_ring, &st.video_last_ws, &st.video_idle,
+					"video");
+			check_ring_idle(&st, &st.jpeg_sub_ring, &st.jpeg_sub_last_ws,
+					&st.jpeg_sub_idle, "jpeg_sub");
+			check_ring_idle(&st, &st.video_sub_ring, &st.video_sub_last_ws,
 					&st.video_sub_idle, "video_sub");
 			if (st.audio_enabled)
-				check_ring_idle(&st.audio_ring, &st.audio_last_ws, &st.audio_idle,
-						"audio");
+				check_ring_idle(&st, &st.audio_ring, &st.audio_last_ws,
+						&st.audio_idle, "audio");
 		}
 	}
 

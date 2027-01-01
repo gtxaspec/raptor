@@ -88,7 +88,14 @@ typedef struct {
 typedef struct rsd_conn_writer {
 	Compy_Writer inner;
 	struct rsd_client *client;
+	/* Packets of one NAL unit, gathered so that the network stack runs once
+	 * for all of them. Only used, and never left filled, under write_lock. */
+	char *batch;
+	size_t batch_len;
+	bool batching;
 } rsd_conn_writer_t;
+
+#define RSD_BATCH_SIZE	 (16 * 1024) /* also the largest TLS record */
 
 #define RSD_WAIT_REQUEST 1 /* a buffered request awaits write_lock */
 #define RSD_WAIT_RECORD	 2 /* TLS: the next record is not all here yet */
@@ -345,6 +352,8 @@ void rsd_server_deinit(rsd_server_t *srv);
  * again. */
 bool rsd_handle_rtsp_data(rsd_client_t *client);
 void rsd_conn_writer_init(rsd_client_t *client);
+void rsd_conn_batch_begin(rsd_client_t *client);
+bool rsd_conn_batch_end(rsd_client_t *client);
 void rsd_client_abort(rsd_client_t *client, bool stalled);
 void rsd_endpoints_load(rsd_server_t *srv, rss_config_t *cfg);
 

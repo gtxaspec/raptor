@@ -223,9 +223,13 @@ static void rsd_send_video_interleaved(rsd_client_t *c, const uint8_t *data, uin
 			pthread_mutex_unlock(&c->write_lock);
 			return;
 		}
+		rsd_conn_batch_begin(c);
 		(void)!Compy_NalTransport_send_packet(c->video.nal, Compy_RtpTimestamp_Raw(rtp_ts),
 						      nalu);
+		bool sent = rsd_conn_batch_end(c);
 		pthread_mutex_unlock(&c->write_lock);
+		if (!sent)
+			return;
 
 		nalu_count++;
 		p = nalu_end;
@@ -738,8 +742,13 @@ static void rsd_send_jpeg_frame(rsd_client_t *c, const uint8_t *data, uint32_t l
 		pthread_mutex_unlock(&c->write_lock);
 		return;
 	}
+	rsd_conn_batch_begin(c);
 	(void)!Compy_JpegTransport_send_frame(c->video.jpeg, Compy_RtpTimestamp_Raw(rtp_ts),
 					      U8Slice99_new((uint8_t *)data, len));
+	if (!rsd_conn_batch_end(c)) {
+		pthread_mutex_unlock(&c->write_lock);
+		return;
+	}
 	Compy_RtpTransport_set_clock_reference(c->video.rtp, rtp_ts, (uint64_t)capture_us);
 
 	if (c->srv->rtcp_sr) {
