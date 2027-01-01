@@ -122,7 +122,8 @@ static int t_isp_create(void *ctx, int sensornum, int *handle)
 
 /* As the T32's libimp does it: a region cannot change its size, setting its attributes
  * takes it off the list of what is on, unnoticed until the next call for any region,
- * which has the ISP follow the list. */
+ * which has the ISP follow the list. The first bitmap of a region can need the others
+ * moved in libimp's memory, and then the ISP follows at once. */
 static int t_isp_attr(void *ctx, int sensornum, int handle, int chx, const rss_osd_region_t *attr)
 {
 	(void)sensornum;
@@ -132,6 +133,8 @@ static int t_isp_attr(void *ctx, int sensornum, int handle, int chx, const rss_o
 	if (drv.w[handle] && (drv.w[handle] != attr->width || drv.h[handle] != attr->height))
 		return -1;
 	drv.stored[handle] = false;
+	if (!drv.w[handle])
+		memcpy(drv.shown, drv.stored, sizeof(drv.shown));
 	return t_attr(ctx, handle, attr);
 }
 
@@ -214,6 +217,19 @@ static void seconds(int n)
 	}
 }
 
+/* What the osd-show command does */
+static void osd_show(const char *name, bool show)
+{
+	rvd_osd_region_t *r = rgn_find_region(&st, S, name);
+	if (STREAM_ISP_OSD(&st, S))
+		t_isp_show(NULL, 1, r->hal_handle, show);
+	else
+		t_show(NULL, r->hal_handle, S, show, r->layer + 1);
+	r->shown = show;
+	r->want_hidden = !show;
+	rvd_osd_show_isp(&st, S);
+}
+
 /* Long enough for a rescan */
 #define SETTLE 12
 
@@ -256,8 +272,8 @@ static void up(bool isp)
 	st.streams[S].fs_chn = RVD_FS_PER_SENSOR;
 	st.streams[S].sensor_idx = 1;
 	pthread_mutex_init(&st.osd_lock, NULL);
-	add(NOTE);
 	add(PRIVACY);
+	add(NOTE); /* the newest is found first */
 	rgn_init_stream(&st, S);
 	seconds(SETTLE);
 }
@@ -279,6 +295,71 @@ static void clean_up(void *arg)
 		drop(e);
 	rss_config_free(st.cfg);
 	pthread_mutex_destroy(&st.osd_lock);
+}
+
+/* The ISP OSD forgets what else is on with every region that comes or is hidden */
+TEST the_other_isp_regions_stay_on(void)
+{
+	up(true);
+	add(OTHER);
+	seconds(SETTLE);
+	ASSERT(shown("other"));
+	ASSERTm("one more took another out", shown("note"));
+	return down();
+}
+
+TEST the_other_isp_regions_survive_a_hidden_one(void)
+{
+	up(true);
+	add(OTHER);
+	seconds(SETTLE);
+	osd_show("other", false);
+	ASSERTm("out until the next check", shown("note"));
+	seconds(1);
+	ASSERT(shown("note"));
+	ASSERT_FALSE(shown("other"));
+	add(TIME);
+	seconds(SETTLE);
+	ASSERT_FALSEm("a hidden element came back shown", shown("other"));
+	osd_show("other", true);
+	ASSERTm("out until the next check", shown("note"));
+	seconds(1);
+	ASSERT(shown("note"));
+	ASSERT(shown("other"));
+	return down();
+}
+
+TEST the_other_isp_regions_survive_privacy(void)
+{
+	up(true);
+	for (int i = 0; i < 2; i++) {
+		int which = i ? S : -1; /* all streams, then this one */
+		rgn_set_privacy(&st, true, which);
+		ASSERTm("out until the next check", shown("note"));
+		ASSERT(shown("privacy"));
+		rgn_check(&st); /* before its text is drawn anew */
+		seconds(1);
+		ASSERT(shown("note"));
+		ASSERT(shown("privacy"));
+		add(OTHER);
+		seconds(SETTLE);
+		drop(OTHER);
+		seconds(SETTLE);
+		ASSERT(shown("note"));
+		ASSERTm("privacy's text is out of the picture", shown("privacy"));
+		rgn_set_privacy(&st, false, which);
+		ASSERTm("out until the next check", shown("note"));
+		ASSERT_FALSE(shown("privacy"));
+		seconds(1);
+		ASSERT(shown("note"));
+		ASSERT_FALSEm("privacy's text without privacy", shown("privacy"));
+		add(OTHER);
+		seconds(SETTLE);
+		drop(OTHER);
+		seconds(SETTLE);
+		ASSERT_FALSEm("privacy's text without privacy", shown("privacy"));
+	}
+	return down();
 }
 
 /* The driver has to know how wide the time is when uptime moves in */
@@ -315,12 +396,16 @@ TEST an_isp_time_does_not_grow(void)
 	ASSERT_EQ(w, region("time")->width);
 	ASSERT(region("uptime")->hal_handle >= 0);
 	ASSERT(shown("uptime"));
+	ASSERT(shown("time"));
 	return down();
 }
 
 SUITE(osd_regions_suite)
 {
 	SET_TEARDOWN(clean_up, NULL);
+	RUN_TEST(the_other_isp_regions_stay_on);
+	RUN_TEST(the_other_isp_regions_survive_a_hidden_one);
+	RUN_TEST(the_other_isp_regions_survive_privacy);
 	RUN_TEST(the_time_grows_for_uptime);
 	RUN_TEST(an_isp_time_does_not_grow);
 	SET_TEARDOWN(NULL, NULL);

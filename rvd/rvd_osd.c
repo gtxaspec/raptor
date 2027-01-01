@@ -532,6 +532,8 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	reg->no_update_ticks = 0;
 	read_shm_and_push(st, s, reg);
 	rss_osd_clear_dirty(reg->shm);
+	/* Not only for a show: a first bitmap can have libimp move the others */
+	st->osd_reshow[s] = true;
 
 	/* Privacy stays hidden until activated */
 	if (!reg->shown && strcmp(reg->name, "privacy") == 0 && !st->privacy[s])
@@ -790,8 +792,12 @@ push_updates:
 						     reg->hal_handle, grp, 1, reg->layer + 1);
 				}
 				reg->shown = true;
+				st->osd_reshow[s] = true;
 			}
 		}
+		if (st->osd_reshow[s])
+			rvd_osd_show_isp(st, s);
+		st->osd_reshow[s] = false;
 	}
 
 	pthread_mutex_unlock(&st->osd_lock);
@@ -850,10 +856,13 @@ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
 	pthread_mutex_lock(&st->osd_lock);
 	if (stream >= 0 && stream < st->stream_count) {
 		set_privacy_stream(st, stream, enable);
+		rvd_osd_show_isp(st, stream);
 		RSS_INFO("privacy stream %d %s", stream, enable ? "ON" : "OFF");
 	} else {
-		for (int s = 0; s < st->stream_count; s++)
+		for (int s = 0; s < st->stream_count; s++) {
 			set_privacy_stream(st, s, enable);
+			rvd_osd_show_isp(st, s);
+		}
 		RSS_INFO("privacy %s (all streams)", enable ? "ON" : "OFF");
 	}
 	pthread_mutex_unlock(&st->osd_lock);

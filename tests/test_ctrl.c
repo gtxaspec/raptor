@@ -1180,6 +1180,33 @@ TEST osd_hide_marks_the_region_as_wanted_hidden(void)
 	PASS();
 }
 
+static int isp_on; /* a bit for each region, as the ISP has them */
+
+static int t_isp_show(void *ctx, int sensor, int handle, int show)
+{
+	(void)ctx;
+	(void)sensor;
+	/* the T32's libimp forgets those whose bitmap is newer */
+	isp_on = show ? isp_on | 1 << handle : 0;
+	return 0;
+}
+
+TEST osd_hide_keeps_the_other_isp_regions(void)
+{
+	setup();
+	ops.isp_osd_show_region = t_isp_show;
+	st.use_isp_osd = true;
+	st.osd_region_count[0] = 1;
+	st.osd_regions[0][0] =
+		(rvd_osd_region_t){.name = "time", .active = true, .hal_handle = 2, .shown = true};
+	test_region = (rvd_osd_region_t){.active = true, .hal_handle = 1, .shown = true};
+	isp_on = 1 << 1 | 1 << 2;
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"logo\",\"show\":0}");
+	ASSERT_EQ(1 << 2, isp_on);
+	teardown();
+	PASS();
+}
+
 TEST osd_show_clears_the_wanted_hidden_mark(void)
 {
 	setup();
@@ -1728,6 +1755,7 @@ SUITE(ctrl_suite)
 
 	/* osd-show intent */
 	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);
+	RUN_TEST(osd_hide_keeps_the_other_isp_regions);
 	RUN_TEST(osd_show_clears_the_wanted_hidden_mark);
 	RUN_TEST(osd_show_on_an_unknown_region_says_so);
 
