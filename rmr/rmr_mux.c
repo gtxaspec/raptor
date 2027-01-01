@@ -77,7 +77,9 @@ struct rmr_mux {
 	uint32_t a_data_cap;
 
 	/* Running totals for duration tracking */
-	int64_t v_duration; /* total video duration in timescale */
+	int64_t v_duration; /* from the first video sample to the last one's end */
+	int64_t v_first_dts;
+	bool v_seen; /* v_first_dts is set */
 	int64_t a_duration;
 
 	/* Scratch buffer for building boxes */
@@ -107,6 +109,7 @@ struct rmr_mux {
 	uint64_t sidx_first_off;   /* bytes between the sidx and its first reference */
 	uint64_t sidx_group_ticks; /* reference length, 0 = one per fragment */
 	uint64_t sidx_open_dur;	   /* duration in the open reference */
+	int64_t sidx_end;	   /* where the last fragment's samples end */
 	bool sidx_done;		   /* the index has ended */
 	struct {
 		uint32_t size;	   /* moof + mdat bytes */
@@ -840,6 +843,25 @@ static void sidx_fill(const rmr_mux_t *m, uint8_t *p, uint32_t count)
 	}
 }
 
+/* A reference lasts until the next one starts (ISO 14496-12, 8.16.3), so
+ * time without samples before a fragment at `start` belongs to the open
+ * reference. A fragment's last sample has no successor to take its duration
+ * from, so its own samples cannot say this. A start before the open
+ * reference's own, or too far after it for 32 bits, ends the index here. */
+static void sidx_extend_to(rmr_mux_t *m, int64_t start)
+{
+	if (m->sidx_count == 0)
+		return;
+	int64_t lost = start - m->sidx_end;
+	int64_t d = (int64_t)m->sidx_refs[m->sidx_count - 1].duration + lost;
+	if (d < 0 || d > UINT32_MAX) {
+		m->sidx_done = true;
+		return;
+	}
+	m->sidx_refs[m->sidx_count - 1].duration = (uint32_t)d;
+	m->sidx_open_dur = (uint64_t)d;
+}
+
 /* Add one fragment (its moof through mdat, `ref_size` bytes, `dur` on the
  * reference track's clock) to the index. A reference covers a run of
  * fragments: a new one starts on a sync sample once the open one holds
@@ -873,11 +895,8 @@ static void sidx_add_fragment(rmr_mux_t *m, uint64_t ref_size, uint64_t dur, boo
 		}
 		if (m->sidx_count == 0) {
 			/* earliest presentation time: the first sample's pts */
-			if (m->has_video && m->v_count > 0)
+			if (m->has_video)
 				m->sidx_ept = m->v_base_dts + m->v_samples[0].cts_offset;
-			else if (m->has_video)
-				m->sidx_ept = (int64_t)((uint64_t)m->a_base_dts *
-							m->video.timescale / m->audio.sample_rate);
 			else
 				m->sidx_ept = m->a_base_dts;
 		}
@@ -891,6 +910,21 @@ static void sidx_add_fragment(rmr_mux_t *m, uint64_t ref_size, uint64_t dur, boo
 		m->sidx_refs[m->sidx_count - 1].duration += (uint32_t)dur;
 		m->sidx_open_dur += dur;
 	}
+}
+
+/* Add `len` bytes that are no indexed fragment: they belong to the reference
+ * before them, or move first_offset when there is none yet. */
+static void sidx_add_bytes(rmr_mux_t *m, uint64_t len)
+{
+	if (m->sidx_count == 0) {
+		m->sidx_first_off += len;
+		return;
+	}
+	uint64_t sz = m->sidx_refs[m->sidx_count - 1].size + len;
+	if (sz > 0x7FFFFFFFu)
+		m->sidx_done = true;
+	else
+		m->sidx_refs[m->sidx_count - 1].size = (uint32_t)sz;
 }
 
 static int write_fragment(rmr_mux_t *m)
@@ -1038,34 +1072,48 @@ static int write_fragment(rmr_mux_t *m)
 
 	/* Index entry for this fragment, recorded only now that its bytes are
 	 * written: from its moof to the end of its mdat, with its duration on the
-	 * reference track's clock (video's when there is video; an audio-only
-	 * fragment is converted to it, and is no sync sample for the video
-	 * track). A fragment the 31-bit size or the 32-bit duration cannot
-	 * describe ends the index here, so the entries stay contiguous. */
+	 * reference track's clock (video's when there is video). A fragment the
+	 * 31-bit size or the 32-bit duration cannot describe ends the index
+	 * here, so the entries stay contiguous.
+	 * In a file with video, a fragment whose video is missing has nothing
+	 * of the reference track: it is only bytes between the others. Its
+	 * audio's time says nothing either, as that can be seconds behind the
+	 * video, or have no track and no sample rate, when rad came up late. */
 	if (m->sidx_refs && !m->sidx_done) {
 		uint64_t ref_size =
 			(uint64_t)moof_size + mdat_header + m->v_data_len + m->a_data_len;
 		uint64_t dur = 0;
-		bool sap = true; /* every audio sample is a sync sample */
-		if (m->has_video && m->v_count > 0) {
-			for (uint32_t i = 0; i < m->v_count; i++)
-				dur += m->v_samples[i].duration;
-			sap = m->v_samples[0].flags == 0x02000000;
-		} else if (m->has_video) {
-			for (uint32_t i = 0; i < m->a_count; i++)
-				dur += m->a_samples[i].duration;
-			dur = dur * m->video.timescale / m->audio.sample_rate;
-			sap = false;
+		if (m->has_video && m->v_count == 0) {
+			sidx_add_bytes(m, ref_size);
 		} else {
-			for (uint32_t i = 0; i < m->a_count; i++)
-				dur += m->a_samples[i].duration;
+			int64_t start = m->has_video ? m->v_base_dts : m->a_base_dts;
+			bool sap = true; /* every audio sample is a sync sample */
+			if (m->has_video) {
+				for (uint32_t i = 0; i < m->v_count; i++)
+					dur += m->v_samples[i].duration;
+				sap = m->v_samples[0].flags == 0x02000000;
+			} else {
+				for (uint32_t i = 0; i < m->a_count; i++)
+					dur += m->a_samples[i].duration;
+			}
+			sidx_extend_to(m, start);
+			if (!m->sidx_done)
+				sidx_add_fragment(m, ref_size, dur, sap);
+			m->sidx_end = start + (int64_t)dur;
 		}
-		sidx_add_fragment(m, ref_size, dur, sap);
 	}
 
 	/* Update running durations */
-	for (uint32_t i = 0; i < m->v_count; i++)
-		m->v_duration += m->v_samples[i].duration;
+	if (m->v_count > 0) {
+		if (!m->v_seen) {
+			m->v_seen = true;
+			m->v_first_dts = m->v_base_dts;
+		}
+		int64_t end = m->v_base_dts - m->v_first_dts;
+		for (uint32_t i = 0; i < m->v_count; i++)
+			end += m->v_samples[i].duration;
+		m->v_duration = end > 0 ? end : 0;
+	}
 	for (uint32_t i = 0; i < m->a_count; i++)
 		m->a_duration += m->a_samples[i].duration;
 
@@ -1413,15 +1461,7 @@ void rmr_mux_note_extra(rmr_mux_t *mux, uint32_t len)
 	mux->bytes_written += len;
 	if (!mux->sidx_refs || mux->sidx_done)
 		return;
-	if (mux->sidx_count == 0) {
-		mux->sidx_first_off += len;
-		return;
-	}
-	uint64_t sz = (uint64_t)mux->sidx_refs[mux->sidx_count - 1].size + len;
-	if (sz > 0x7FFFFFFFu)
-		mux->sidx_done = true;
-	else
-		mux->sidx_refs[mux->sidx_count - 1].size = (uint32_t)sz;
+	sidx_add_bytes(mux, len);
 }
 
 int rmr_mux_enable_index(rmr_mux_t *mux, uint32_t max_refs, uint32_t group_ms)
