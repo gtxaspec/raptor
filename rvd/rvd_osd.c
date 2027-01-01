@@ -29,7 +29,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -380,6 +382,39 @@ static bool shm_is_stale(rss_osd_shm_t *shm, int s, const char *name)
 	return cur.st_ino != ours.st_ino;
 }
 
+/* As much of it as asked for, and no memory: each page is the kernel's zero page */
+static const uint8_t *zeros(size_t size)
+{
+	static void *map;
+	static size_t mapped;
+
+	if (size > mapped) {
+		if (mapped)
+			munmap(map, mapped);
+		map = mmap(NULL, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		mapped = map == MAP_FAILED ? 0 : size;
+	}
+	return mapped ? map : NULL;
+}
+
+/*
+ * The picture to show. rod may have given the memory of its two pictures, the
+ * end of the file, back to the system. They read as blank, but a read takes the
+ * memory again, and is a SIGBUS when /dev/shm is full: such a one is not read.
+ */
+static const uint8_t *active_picture(rss_osd_shm_t *shm, uint32_t *w, uint32_t *h)
+{
+	const uint8_t *bitmap = rss_osd_get_active_buffer(shm, w, h);
+	size_t size = (size_t)*w * *h * 4;
+	struct stat sb;
+	int fd = rss_osd_get_fd(shm);
+
+	if (bitmap && fstat(fd, &sb) == 0 && lseek(fd, sb.st_size - 2 * size, SEEK_DATA) < 0 &&
+	    errno == ENXIO)
+		return zeros(size);
+	return bitmap;
+}
+
 static void push_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 {
 	if (!reg->active || !reg->local_buf)
@@ -418,7 +453,7 @@ static void read_shm_and_push(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	uint32_t w, h;
 	/* The dirty flag is cleared before this, and has to be seen so */
 	atomic_thread_fence(memory_order_seq_cst);
-	const uint8_t *bitmap = rss_osd_get_active_buffer(reg->shm, &w, &h);
+	const uint8_t *bitmap = active_picture(reg->shm, &w, &h);
 	if (!bitmap || w > reg->width || h > reg->height)
 		return;
 
