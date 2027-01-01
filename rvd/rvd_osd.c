@@ -25,6 +25,7 @@
  *   -> [runtime] UpdateRgnAttrData with heap buffer -> ShowRgn from thread
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -415,6 +416,8 @@ static void read_shm_and_push(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	if (!reg->local_buf)
 		return;
 	uint32_t w, h;
+	/* The dirty flag is cleared before this, and has to be seen so */
+	atomic_thread_fence(memory_order_seq_cst);
 	const uint8_t *bitmap = rss_osd_get_active_buffer(reg->shm, &w, &h);
 	if (!bitmap || w > reg->width || h > reg->height)
 		return;
@@ -526,8 +529,9 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		return;
 
 	reg->no_update_ticks = 0;
-	read_shm_and_push(st, s, reg);
+	/* Before the read: a picture published during it is the next one */
 	rss_osd_clear_dirty(reg->shm);
+	read_shm_and_push(st, s, reg);
 
 	/* Privacy stays hidden until activated */
 	if (!reg->shown && strcmp(reg->name, "privacy") == 0 && !st->privacy[s])
@@ -735,8 +739,9 @@ push_updates:
 			}
 		do_update:
 			reg->no_update_ticks = 0;
-			read_shm_and_push(st, s, reg);
+			/* Before the read: a picture published during it is the next one */
 			rss_osd_clear_dirty(reg->shm);
+			read_shm_and_push(st, s, reg);
 
 			/* Composite merged uptime into TIME region */
 			if (strcmp(reg->name, "time") == 0) {
