@@ -27,6 +27,8 @@ WORK = os.environ.get("RWD_TEST_WORK", "/tmp/rwd-test")
 UDP_PORT = 8443
 HTTP_PORT = 8554
 TRACKER_PORT = 9443
+SAN_MARKERS = ("ERROR: AddressSanitizer", "WARNING: ThreadSanitizer", "ERROR: ThreadSanitizer",
+               "ERROR: LeakSanitizer", "runtime error:")
 
 PASS = 0
 FAILED = []
@@ -75,7 +77,7 @@ def offer(ufrag="atk1", fp=ZERO_FP, cands=""):
 
 
 class Daemon:
-    def __init__(self, name, maxc=2, auth="", extra="", https=False):
+    def __init__(self, name, maxc=2, auth="", extra="", https=False, rings_args=None):
         self.log = os.path.join(WORK, name + ".rwd.log")
         conf = os.path.join(WORK, name + ".conf")
         cert, key, _ = make_cert("rwd-" + name)
@@ -88,7 +90,7 @@ class Daemon:
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "abort_on_error=0:detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
-        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")],
+        self.rings = subprocess.Popen([os.path.join(OUT, "create_rings")] + (rings_args or []),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                                       env=env)
         time.sleep(1.0)
@@ -115,6 +117,7 @@ class Daemon:
             return f.read()
 
     def stop(self):
+        """Stop rwd; that it ran without a sanitizer report is a check of every daemon."""
         self.proc.terminate()
         try:
             self.proc.wait(10)
@@ -122,11 +125,17 @@ class Daemon:
             self.proc.kill()
         self.rings.terminate()
         self.rings.wait()
+        rep = self.sanitizer_report()
+        check(os.path.basename(self.log) + ": no sanitizer report", rep is None, str(rep))
         return self.proc.returncode
 
     def sanitizer_report(self):
-        i = self.logtext().find("ERROR: AddressSanitizer")
-        return None if i < 0 else self.logtext()[i:i + 1500]
+        return sanitizer_report(self.logtext())
+
+
+def sanitizer_report(text):
+    found = [i for i in map(text.find, SAN_MARKERS) if i >= 0]
+    return text[min(found):min(found) + 1500] if found else None
 
 
 def http_request(method, path, body=None, headers=None, tls=False):
@@ -696,6 +705,46 @@ def scenario_stall():
     check("busy workers are logged once", log.count("requests in progress") >= 1)
 
 
+def scenario_audio_ring():
+    """The audio reader opens the ring and picks the wire codec on its own
+    thread, while offers are answered on others."""
+    print("an answer's audio follows the audio ring")
+    cert, key, fp = make_cert("peer-audio-ring")
+
+    def answered():
+        st, _, body = http_request("POST", "/whip", offer().replace("111 0", "111 0 8"))
+        audio = body[body.index("m=audio"):] if st == 201 else ""
+        return re.findall(r"a=(sendrecv|recvonly|rtpmap:.*)\r\n", audio)
+
+    d = Daemon("audio-ring", auth="audio_mode = auto", rings_args=["--no-audio"])
+    got = answered()
+    check("no audio ring: recvonly", got[:1] == ["recvonly"], str(got))
+    rad = subprocess.Popen([os.path.join(OUT, "create_rings"), "--skip-video", "pcma"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    check("an audio ring that comes later is opened", wait_log(d, "audio PCMA passthrough"))
+    got = answered()
+    check("from then on: sendrecv, in the ring's codec",
+          got == ["sendrecv", "rtpmap:8 PCMA/8000"], str(got))
+
+    # The reader closes a ring that stands still only while somebody watches
+    _, info = whip(offer(fp=fp))
+    t = threading.Thread(target=dtls_peer, args=(info, cert, key, 12))
+    t.start()
+    check("a viewer is set up", wait_log(d, "SRTP stack ready"))
+    rad.terminate()
+    rad.wait()
+    check("the audio ring stands still: closed", wait_log(d, "audio ring idle, closing"))
+    # rwd logs that line just before it closes the ring
+    end = time.time() + 3
+    got = answered()
+    while got[:1] != ["recvonly"] and time.time() < end:
+        time.sleep(0.1)
+        got = answered()
+    check("from then on: recvonly again", got[:1] == ["recvonly"], str(got))
+    t.join()
+    d.stop()
+
+
 def scenario_missing_cert():
     print("no usable certificate: serve nothing, and say so in the exit status")
     conf = os.path.join(WORK, "nocert.conf")
@@ -730,6 +779,8 @@ def scenario_missing_cert():
     check("missing certificate: the start fails with a non-zero status", rc not in (0, None),
           "rc=%s" % rc)
     check("missing certificate: the reason is logged", "DTLS init failed" in text, text[-300:])
+    rep = sanitizer_report(text)
+    check("missing certificate: no sanitizer report", rep is None, str(rep))
 
 
 def main():
@@ -740,6 +791,8 @@ def main():
                scenario_missing_cert):
         if only == [""] or sc.__name__[9:] in only:
             sc()
+    if only == [""] or "audio_ring" in only:
+        scenario_audio_ring()
     for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race):
         if only == [""] or sc.__name__[9:] in only:
             sc(cert, key)
