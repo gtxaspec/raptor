@@ -2766,6 +2766,23 @@ else
 fi
 check "main runs after a refused aux resize" main_moves
 
+# Motion detection holds sub at its size. Refusing to change it must not
+# take aux down: nothing would attach it again.
+MOTION_CONF="$LOG_DIR/aux-motion.conf"
+awk '/^\[/ { sect = $0 } sect == "[motion]" && /^enabled *=/ { $0 = "enabled = true" } { print }' \
+    "$AUX_CONF" > "$MOTION_CONF"
+AUX_CONF="$MOTION_CONF" aux_rvd
+check_contains "sub refuses a new size while motion detection uses it" \
+    "motion detection uses this stream" "$OUT/raptorctl" rvd set-resolution 1 320 180
+check_contains "the refusal leaves aux a channel" '"ring":"aux"' "$OUT/raptorctl" rvd status
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux still delivers frames after the refusal"
+else
+    fail "aux still delivers frames after the refusal" "no aux frames"
+fi
+check_contains "aux restarts after the refusal" "ok" "$OUT/raptorctl" rvd stream-restart 4
+
 # No ring key: the ring is named after the section. A name a base stream
 # or another daemon owns is refused and the default used instead.
 sed 's/^ring = aux$/ring = main/' "$AUX_CONF" > "$AUX_CONF.tmp" && mv "$AUX_CONF.tmp" "$AUX_CONF"
