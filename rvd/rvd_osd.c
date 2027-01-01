@@ -25,10 +25,13 @@
  *   -> [runtime] UpdateRgnAttrData with heap buffer -> ShowRgn from thread
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -379,6 +382,39 @@ static bool shm_is_stale(rss_osd_shm_t *shm, int s, const char *name)
 	return cur.st_ino != ours.st_ino;
 }
 
+/* As much of it as asked for, and no memory: each page is the kernel's zero page */
+static const uint8_t *zeros(size_t size)
+{
+	static void *map;
+	static size_t mapped;
+
+	if (size > mapped) {
+		if (mapped)
+			munmap(map, mapped);
+		map = mmap(NULL, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		mapped = map == MAP_FAILED ? 0 : size;
+	}
+	return mapped ? map : NULL;
+}
+
+/*
+ * The picture to show. rod may have given the memory of its two pictures, the
+ * end of the file, back to the system. They read as blank, but a read takes the
+ * memory again, and is a SIGBUS when /dev/shm is full: such a one is not read.
+ */
+static const uint8_t *active_picture(rss_osd_shm_t *shm, uint32_t *w, uint32_t *h)
+{
+	const uint8_t *bitmap = rss_osd_get_active_buffer(shm, w, h);
+	size_t size = (size_t)*w * *h * 4;
+	struct stat sb;
+	int fd = rss_osd_get_fd(shm);
+
+	if (bitmap && fstat(fd, &sb) == 0 && lseek(fd, sb.st_size - 2 * size, SEEK_DATA) < 0 &&
+	    errno == ENXIO)
+		return zeros(size);
+	return bitmap;
+}
+
 static void push_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 {
 	if (!reg->active || !reg->local_buf)
@@ -415,7 +451,9 @@ static void read_shm_and_push(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	if (!reg->local_buf)
 		return;
 	uint32_t w, h;
-	const uint8_t *bitmap = rss_osd_get_active_buffer(reg->shm, &w, &h);
+	/* The dirty flag is cleared before this, and has to be seen so */
+	atomic_thread_fence(memory_order_seq_cst);
+	const uint8_t *bitmap = active_picture(reg->shm, &w, &h);
 	if (!bitmap || w > reg->width || h > reg->height)
 		return;
 
@@ -445,12 +483,12 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		if (!shm_is_stale(reg->shm, s, reg->name))
 			return;
 		RSS_INFO("osd shm %s: producer restarted, reopening", name);
-		rss_osd_close(reg->shm);
-		reg->shm = NULL;
 	}
-	reg->shm = rss_osd_open(name);
-	if (!reg->shm)
-		return;
+	rss_osd_shm_t *shm = rss_osd_open(name);
+	if (!shm)
+		return; /* no new one: the staleness check closes the old and clears the picture */
+	rss_osd_close(reg->shm);
+	reg->shm = shm;
 	RSS_DEBUG("opened osd shm %s", name);
 
 	/* Handle SHM dimension changes (font size change) */
@@ -526,8 +564,9 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		return;
 
 	reg->no_update_ticks = 0;
-	read_shm_and_push(st, s, reg);
+	/* Before the read: a picture published during it is the next one */
 	rss_osd_clear_dirty(reg->shm);
+	read_shm_and_push(st, s, reg);
 
 	/* Privacy stays hidden until activated */
 	if (!reg->shown && strcmp(reg->name, "privacy") == 0 && !st->privacy[s])
@@ -735,8 +774,9 @@ push_updates:
 			}
 		do_update:
 			reg->no_update_ticks = 0;
-			read_shm_and_push(st, s, reg);
+			/* Before the read: a picture published during it is the next one */
 			rss_osd_clear_dirty(reg->shm);
+			read_shm_and_push(st, s, reg);
 
 			/* Composite merged uptime into TIME region */
 			if (strcmp(reg->name, "time") == 0) {

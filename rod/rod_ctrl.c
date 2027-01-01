@@ -16,7 +16,7 @@ static uint32_t calc_osd_pool_kb(rod_state_t *st)
 		if (!e->active)
 			continue;
 		for (int s = 0; s < st->stream_count; s++) {
-			if (e->streams[s].shm)
+			if (e->streams[s].shm || e->streams[s].no_room)
 				total += e->streams[s].width * e->streams[s].height * 4;
 		}
 	}
@@ -552,9 +552,10 @@ int rod_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, vo
 					continue;
 				for (int s = 0; s < st->stream_count; s++) {
 					rod_elem_stream_t *es = &e->streams[s];
-					if (!es->shm)
+					/* Without memory it is blank already */
+					if (!es->shm || !es->has_memory)
 						continue;
-					uint8_t *buf = rss_osd_get_draw_buffer(es->shm);
+					uint8_t *buf = rod_draw_buffer(es);
 					if (buf)
 						memset(buf, 0, es->width * es->height * 4);
 					rss_osd_publish(es->shm);

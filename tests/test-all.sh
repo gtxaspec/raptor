@@ -53,6 +53,7 @@ ric       ric           ric behavior suite
 media     rac           rac beep suite
 media     rcd           rcd external cameras
 media     rmr           rmr front + rear recording
+media     rod_detect    rod detection overlay suite
 security  rsd           rsd security suite
 security  rwd           rwd security suite
 security  rhd           rhd client handling suite
@@ -164,6 +165,7 @@ stage_ric() { run_suite test-ric.sh "ric behavior suite"; }
 stage_rac() { run_suite test-rac.sh "rac beep suite"; }
 stage_rcd() { run_suite test-rcd.sh "rcd external cameras"; }
 stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
+stage_rod_detect() { run_suite test-rod-detect.sh "rod detection overlay suite"; }
 stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
 stage_rwd() { run_suite test-rwd.sh "rwd security suite"; }
 stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }

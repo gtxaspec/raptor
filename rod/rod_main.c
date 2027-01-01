@@ -20,6 +20,7 @@
 #include <sys/epoll.h>
 
 #include "rod.h"
+#include "rod_release.h"
 
 /* ── Rendering ── */
 
@@ -29,7 +30,7 @@ static void render_text_element(rod_state_t *st, rod_element_t *e, int s, const 
 	if (!es->shm || es->font_idx < 0)
 		return;
 
-	uint8_t *buf = rss_osd_get_draw_buffer(es->shm);
+	uint8_t *buf = rod_draw_buffer(es);
 	if (!buf)
 		return;
 
@@ -55,7 +56,7 @@ static void render_image_element(rod_state_t *st, rod_element_t *e, int s)
 	if (!img)
 		return;
 
-	uint8_t *buf = rss_osd_get_draw_buffer(es->shm);
+	uint8_t *buf = rod_draw_buffer(es);
 	if (!buf)
 		return;
 
@@ -86,12 +87,33 @@ static void render_detections(rod_state_t *st, rod_element_t *e)
 		if (e->sub_streams_only && s == 0)
 			continue;
 		rod_elem_stream_t *es = &e->streams[s];
+		if (es->no_room)
+			create_elem_shm(st, e, s);
 		if (!es->shm)
 			continue;
 
-		uint8_t *buf = rss_osd_get_draw_buffer(es->shm);
-		if (!buf)
+		/*
+		 * Nothing to draw and nothing to wipe. The pictures are a whole
+		 * frame each, so they have memory only while there are boxes.
+		 * Every time, as a reader may take the memory of the one it
+		 * reads. An element of this name that is not an overlay is drawn
+		 * elsewhere too, and keeps its own.
+		 */
+		if (count == 0 && !es->drawn && rod_is_detect_overlay(e)) {
+			if (rod_release_pictures(es->shm, es->width, es->height))
+				es->has_memory = false;
 			continue;
+		}
+
+		uint8_t *buf = rod_draw_buffer(es);
+		if (!buf) {
+			if (!es->no_room_logged)
+				RSS_WARN("no memory in /dev/shm for the boxes of stream %d", s);
+			es->no_room_logged = true;
+			continue;
+		}
+		es->no_room_logged = false;
+		es->drawn = count > 0;
 
 		memset(buf, 0, es->width * es->height * 4);
 
