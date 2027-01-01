@@ -911,8 +911,8 @@ void *rwd_video_reader_thread(void *arg)
 			uint64_t ws = vhdr->write_seq;
 			if (ws > read_seq + 10 && read_seq > 0) {
 				read_seq = ws;
-				rwd_request_idr(srv, s);
 				pthread_mutex_lock(&srv->clients_lock);
+				rwd_request_idr(srv, s);
 				for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
 					rwd_client_t *c = srv->clients[i];
 					if (c && c->sending && c->stream_idx == s)
@@ -925,8 +925,8 @@ void *rwd_video_reader_thread(void *arg)
 					    srv->video_buf_sizes[s], &length, &meta);
 			if (ret == RSS_EOVERFLOW) {
 				srv->video_read_seq[s] = read_seq;
-				rwd_request_idr(srv, s);
 				pthread_mutex_lock(&srv->clients_lock);
+				rwd_request_idr(srv, s);
 				for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
 					rwd_client_t *c = srv->clients[i];
 					if (c && c->sending && c->stream_idx == s)

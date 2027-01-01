@@ -191,7 +191,7 @@ struct rwd_client {
 
 	/* Media state */
 	int stream_idx; /* 0=main, 1=sub */
-	bool sending;
+	atomic_bool sending; /* the send thread reads it without clients_lock */
 	bool waiting_keyframe;
 
 	/* Decoupled video send: the ring reader pushes copies, this
@@ -231,7 +231,7 @@ struct rwd_server {
 	rwd_dtls_ctx_t *dtls;
 
 	rwd_client_t *clients[RWD_MAX_CLIENTS];
-	int client_count;
+	atomic_int client_count;
 	pthread_mutex_t clients_lock;
 	pthread_cond_t clients_cond; /* signaled when a client starts sending */
 
