@@ -1088,7 +1088,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 		if (osd_pool < 448 * 1024)
 			osd_pool = 448 * 1024;
 		/* A camera without OSD still pays for the floor, twice on SoCs
-		 * with an ISP OSD: small boards set the size themselves. */
+		 * with an ISP OSD but the T23: small boards set the size themselves. */
 		int pool_kb = rss_config_get_int(cfg, "osd", "pool_kb", 0);
 		if (pool_kb > 0)
 			osd_pool = (uint32_t)pool_kb * 1024;
@@ -1097,9 +1097,22 @@ int rvd_pipeline_init(rvd_state_t *st)
 		RSS_DEBUG("osd pool: %u KB", osd_pool / 1024);
 
 		int enc_kb = rss_config_get_int(cfg, "system", "enc_pool_kb", 0);
-		if (enc_kb > 0)
-			RSS_HAL_CALL(st->ops, enc_set_pool_size, st->hal_ctx,
-				     (uint32_t)enc_kb * 1024);
+		uint32_t enc_pool = enc_kb > 0 ? (uint32_t)enc_kb * 1024 : 0;
+#ifdef PLATFORM_T23
+		/* libimp reserves a second pool of that size for the ISP OSD.
+		 * One byte is the least it takes. */
+		if (!rvd_osd_wants_isp(cfg))
+			RSS_HAL_CALL(st->ops, isp_osd_set_pool_size, st->hal_ctx, 1);
+		if (enc_pool == 0) {
+			enc_pool = rvd_enc_pool_bytes(cfg);
+			/* libimp drops a snapshot that does not fit without a word */
+			if (enc_pool > 0)
+				RSS_INFO("bitstream pool: %u KB, for snapshots only",
+					 enc_pool / 1024);
+		}
+#endif
+		if (enc_pool > 0)
+			RSS_HAL_CALL(st->ops, enc_set_pool_size, st->hal_ctx, enc_pool);
 	}
 
 	/* ── 4. Init HAL (brings up ISP + sensor(s)) ── */
