@@ -92,6 +92,10 @@ static int fmt_hal_result(char *buf, int bufsz, int ret)
  * rate through this same path lands every stream back on its
  * configured values.
  *
+ * A stream that is stopped, or on demand with no reader, gets its rate
+ * and GOP too, for its next start: nothing sends them again when it
+ * starts.
+ *
  * Caveat: a stream restart (set-codec/set-resolution) rebuilds its
  * encoder from enc_cfg, so a restarted stream runs its configured
  * rate until the next override call -- benign (RC over-budgets), and
@@ -116,7 +120,7 @@ static int rvd_apply_sensor_fps(rvd_state_t *st, uint32_t num, uint32_t den)
 	uint32_t sensor_fps = (num + den / 2) / den;
 	for (int i = 0; i < st->stream_count; i++) {
 		rvd_stream_t *s = &st->streams[i];
-		if (!s->enabled || s->is_jpeg)
+		if (s->is_jpeg)
 			continue;
 		uint32_t cfg_den = s->enc_cfg.fps_den ? s->enc_cfg.fps_den : 1;
 		uint32_t cfg_fps = s->enc_cfg.fps_num / cfg_den;
@@ -382,7 +386,7 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 		cJSON *streams = cJSON_AddArrayToObject(r, "streams");
 		for (int i = 0; i < st->stream_count; i++) {
 			rvd_stream_t *s = &st->streams[i];
-			if (!s->enabled || s->is_jpeg)
+			if (s->is_jpeg)
 				continue;
 			cJSON *item = cJSON_CreateObject();
 			cJSON_AddNumberToObject(item, "channel", (double)i);
