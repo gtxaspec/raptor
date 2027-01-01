@@ -27,11 +27,13 @@ typedef struct {
 	uint64_t last_write_seq;
 	uint64_t prev_frame_us; /* arrival of the previous frame, for the PSI gap predictor */
 	int idle_count;
+	uint32_t opens; /* how often a ring was opened for it */
 	uint32_t codec;
 	uint32_t width;
 	uint32_t height;
 	int client_count;
 	bool active;
+	bool lost; /* has clients, and no frame since its ring was closed */
 } rsr_stream_t;
 
 /* ── Client ── */
@@ -46,6 +48,9 @@ typedef struct {
 	bool audio_pts_set;
 	uint64_t video_pts_base;
 	uint64_t audio_pts_base;
+	uint32_t video_opens; /* the stream's opens when the base was set */
+	uint64_t last_vpts;
+	int64_t last_capture_us; /* of the frame with last_vpts */
 	uint64_t frames_sent;
 	uint64_t bytes_sent;
 	int64_t connect_time_us;

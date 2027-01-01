@@ -42,11 +42,17 @@ rsr_stream_t *rsr_stream_get_or_open(rsr_state_t *st, const char *name)
 	if (idx < 0)
 		return NULL;
 
-	/* Find empty slot */
+	/* Find the slot of a stream that lost its ring and still has its
+	 * clients, or else an empty one */
 	rsr_stream_t *s = NULL;
 
 	for (int i = 0; i < RSR_MAX_STREAMS; i++) {
-		if (!st->streams[i].active) {
+		if (st->streams[i].active)
+			continue;
+		if (st->streams[i].client_count <= 0) {
+			if (!s)
+				s = &st->streams[i];
+		} else if (strcmp(st->streams[i].name, name) == 0) {
 			s = &st->streams[i];
 			break;
 		}
@@ -58,23 +64,48 @@ rsr_stream_t *rsr_stream_get_or_open(rsr_state_t *st, const char *name)
 	rss_ring_t *ring = rss_ring_open(name);
 
 	if (!ring) {
-		RSS_WARN("ring '%s' not available", name);
+		RSS_DEBUG("ring '%s' not available", name);
 		return NULL;
 	}
 	rss_ring_check_version(ring, name);
 
+	/* RCD sets it with the first keyframe only. Before that the codec reads
+	 * as H.264. */
+	rss_stream_info_t info;
+
+	if (rss_ring_get_stream_info(ring, &info) != 0 || info.width == 0) {
+		RSS_DEBUG("ring '%s' has no stream info yet", name);
+		rss_ring_close(ring);
+		return NULL;
+	}
+
 	const rss_ring_header_t *hdr = rss_ring_get_header(ring);
+
+	/* The program table of a client names the codec: those who had another
+	 * one come again. The last to go leaves a slot that is not active. */
+	if (s->client_count > 0 && s->codec != hdr->codec) {
+		RSS_INFO("stream '%s' has another codec, disconnecting", name);
+		for (int i = st->client_count - 1; i >= 0; i--) {
+			if (st->clients[i].stream == s)
+				rsr_remove_client(st, i);
+		}
+	}
+	if (s->client_count <= 0)
+		s->lost = false;
 
 	s->ring = ring;
 	s->name = rsr_ring_names[idx];
-	s->read_seq = 0;
+	/* After the newest frame, which may be from long before */
+	s->read_seq = hdr->write_seq + 1;
+	s->idle_count = 0;
+	s->opens++;
 	s->codec = hdr->codec;
 	s->width = hdr->width;
 	s->height = hdr->height;
-	s->client_count = 0;
 	s->active = true;
 
 	rss_ring_acquire(ring);
+	rss_ring_request_idr(ring);
 
 	/* Ensure frame buffer is big enough for this ring */
 	uint32_t mfs = rss_ring_max_frame_size(ring);
@@ -108,8 +139,9 @@ rsr_stream_t *rsr_stream_get_or_open(rsr_state_t *st, const char *name)
 		}
 	}
 
-	RSS_INFO("stream '%s' opened: %s %ux%u", name, s->codec == 1 ? "H.265" : "H.264", s->width,
-		 s->height);
+	if (!s->lost)
+		RSS_INFO("stream '%s' opened: %s %ux%u", name, s->codec == 1 ? "H.265" : "H.264",
+			 s->width, s->height);
 
 	return s;
 }
@@ -126,6 +158,45 @@ void rsr_stream_release(rsr_state_t *st, rsr_stream_t *s)
 	rss_ring_close(s->ring);
 	s->ring = NULL;
 	s->active = false;
+}
+
+/* When a frame was captured, on the clock of @now_us (rss_timestamp_us). The
+ * producer maps its own clock to the wall clock. Without that, or if the wall
+ * clock was set back or far ahead since, the frame counts as new. */
+static int64_t rsr_capture_us(rss_ring_t *ring, int64_t timestamp, int64_t now_us)
+{
+	int64_t offset;
+	uint8_t status;
+
+	if (rss_ring_get_utc(ring, &offset, &status) != 0)
+		return now_us;
+	int64_t age = rss_wallclock_us() - (timestamp + offset);
+
+	return age > 0 && age < 10000000 ? now_us - age : now_us;
+}
+
+/* Close the ring of a stream that has clients. The main loop opens it again. */
+static void rsr_stream_lose(rsr_stream_t *s, const char *why)
+{
+	if (!s->lost)
+		RSS_WARN("stream '%s': ring %s, reopening", s->name, why);
+	s->lost = true;
+	rss_ring_release(s->ring);
+	rss_ring_close(s->ring);
+	s->ring = NULL;
+	s->active = false;
+	s->idle_count = 0;
+}
+
+/* Past the end a live ring has no frame (-EAGAIN). Only one that was recreated
+ * since this handle was opened overflows there: then it does so for good. */
+static bool rsr_ring_recreated(rss_ring_t *ring)
+{
+	uint64_t past = UINT64_MAX;
+	const uint8_t *data;
+	uint32_t length;
+
+	return rss_ring_peek(ring, &past, &data, &length, NULL) == RSS_EOVERFLOW;
 }
 
 /* ── Audio codec to TS stream type ── */
@@ -276,6 +347,7 @@ static void build_adts_header(uint8_t *buf, uint32_t sample_rate, int frame_len)
 static void serve_loop(rsr_state_t *st)
 {
 	uint8_t audio_buf[8192];
+	int64_t reopen_us = 0;
 
 	while (rss_running(st->running)) {
 		/* Poll SRT for new connections and errors */
@@ -310,24 +382,18 @@ static void serve_loop(rsr_state_t *st)
 
 		bool got_frame = false;
 
-		/* Reopen dead streams that still have clients */
-		for (int ci = 0; ci < st->client_count; ci++) {
-			rsr_stream_t *s = st->clients[ci].stream;
+		/* Reopen dead streams that still have clients, twice a second at most */
+		int64_t loop_us = rss_timestamp_us();
+		bool reopen = loop_us >= reopen_us;
 
-			if (s && !s->active && s->client_count > 0) {
-				rsr_stream_t *reopened = rsr_stream_get_or_open(st, s->name);
+		for (int si = 0; reopen && si < RSR_MAX_STREAMS; si++) {
+			rsr_stream_t *s = &st->streams[si];
 
-				if (reopened && reopened != s) {
-					RSS_INFO("stream '%s' reopened for %d clients", s->name,
-						 s->client_count);
-					for (int j = 0; j < st->client_count; j++) {
-						if (st->clients[j].stream == s)
-							st->clients[j].stream = reopened;
-					}
-					reopened->client_count = s->client_count;
-					s->client_count = 0;
-				}
-			}
+			if (s->active || s->client_count <= 0)
+				continue;
+			reopen_us = loop_us + 500000;
+			if (rsr_stream_get_or_open(st, s->name) && s->client_count <= 0)
+				rsr_stream_release(st, s);
 		}
 
 		/* Read from each active stream */
@@ -365,6 +431,10 @@ static void serve_loop(rsr_state_t *st)
 					if (st->clients[ci].stream == s)
 						st->clients[ci].waiting_keyframe = true;
 				}
+				/* Not a lap if RVD was killed and the next one recreated
+				 * the ring: then this handle overflows for good. */
+				if (rsr_ring_recreated(s->ring))
+					rsr_stream_lose(s, "recreated");
 				continue;
 			}
 			if (ret == -EAGAIN) {
@@ -378,16 +448,11 @@ static void serve_loop(rsr_state_t *st)
 				s->last_write_seq = ws;
 
 				if (s->idle_count >= 50) {
-					RSS_WARN("stream '%s' idle, closing ring", s->name);
 					for (int ci = 0; ci < st->client_count; ci++) {
 						if (st->clients[ci].stream == s)
 							st->clients[ci].waiting_keyframe = true;
 					}
-					rss_ring_release(s->ring);
-					rss_ring_close(s->ring);
-					s->ring = NULL;
-					s->active = false;
-					s->idle_count = 0;
+					rsr_stream_lose(s, "idle");
 				}
 				continue;
 			}
@@ -395,11 +460,17 @@ static void serve_loop(rsr_state_t *st)
 				continue;
 
 			s->idle_count = 0;
+			if (s->lost) {
+				s->lost = false;
+				RSS_INFO("stream '%s' is back", s->name);
+			}
 			got_frame = true;
 			uint64_t pts = meta.timestamp * 9 / 100;
 			uint64_t now_us = rss_timestamp_us();
 			uint64_t frame_gap_us = s->prev_frame_us ? now_us - s->prev_frame_us : 0;
 			s->prev_frame_us = now_us;
+			int64_t captured_us =
+				rsr_capture_us(s->ring, meta.timestamp, (int64_t)now_us);
 
 			RSS_TRACE("frame: %s len=%u key=%d pts=%" PRIu64, s->name, length,
 				  meta.is_key, pts);
@@ -415,13 +486,28 @@ static void serve_loop(rsr_state_t *st)
 					if (!meta.is_key)
 						continue;
 					c->waiting_keyframe = false;
-					c->video_pts_base = pts;
+					/* A new RVD's clock begins anew: go on from the last
+					 * time sent, by the time that passed. On the same ring
+					 * the clock goes on by itself. */
+					if (!c->video_pts_set) {
+						c->video_pts_base = pts;
+					} else if (c->video_opens != s->opens) {
+						int64_t passed = captured_us - c->last_capture_us;
+						if (passed < 1000)
+							passed = 1000;
+						c->video_pts_base = pts - c->last_vpts -
+								    (uint64_t)passed * 9 / 100;
+					}
+					c->video_opens = s->opens;
 					c->video_pts_set = true;
 					RSS_DEBUG("client %d: keyframe acquired on '%s'", ci,
 						  s->name);
 				}
 
 				uint64_t vpts = c->video_pts_set ? pts - c->video_pts_base : pts;
+
+				c->last_vpts = vpts;
+				c->last_capture_us = captured_us;
 
 				/* PAT/PMT before keyframes, and frequently enough that
 				 * a joiner never waits long for the program layout
@@ -555,12 +641,14 @@ static void serve_loop(rsr_state_t *st)
 
 		if (!got_frame) {
 			/* Wait on first active stream's ring for new data */
-			for (int si = 0; si < RSR_MAX_STREAMS; si++) {
-				if (st->streams[si].active && st->streams[si].client_count > 0) {
-					rss_ring_wait(st->streams[si].ring, 20);
-					break;
-				}
-			}
+			int si = 0;
+			while (si < RSR_MAX_STREAMS &&
+			       !(st->streams[si].active && st->streams[si].client_count > 0))
+				si++;
+			if (si < RSR_MAX_STREAMS)
+				rss_ring_wait(st->streams[si].ring, 20);
+			else
+				usleep(20000);
 		}
 	}
 }
@@ -634,7 +722,8 @@ int main(int argc, char **argv)
 	for (int attempt = 0; attempt < 30 && *st.running; attempt++) {
 		if (rsr_stream_get_or_open(&st, ring_name))
 			break;
-		RSS_DEBUG("waiting for %s ring...", ring_name);
+		if (attempt == 0)
+			RSS_WARN("ring '%s' not available, waiting", ring_name);
 		sleep(1);
 	}
 
