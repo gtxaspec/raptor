@@ -793,7 +793,7 @@ void *rwd_video_reader_thread(void *arg)
 	}
 
 	uint64_t last_ws[RWD_STREAM_COUNT] = {0};
-	int idle[RWD_STREAM_COUNT] = {0};
+	int64_t quiet_since_us[RWD_STREAM_COUNT] = {0};
 
 	while (rss_running(srv->running)) {
 		/* Poll all rings (short timeout so we alternate quickly) */
@@ -857,7 +857,7 @@ void *rwd_video_reader_thread(void *arg)
 					pthread_mutex_unlock(&srv->clients_lock);
 					srv->video_read_seq[s] = h->write_seq;
 					last_ws[s] = 0;
-					idle[s] = 0;
+					quiet_since_us[s] = 0;
 					video_ts_epoch[s] = 0;
 					rss_media_clock_init(&video_clock[s]);
 
@@ -910,27 +910,36 @@ void *rwd_video_reader_thread(void *arg)
 			/* write_seq itself is a complete readable frame. Wait only when
 			 * read_seq is already beyond it; otherwise drain queued frames.
 			 * Always waiting for the next publish makes transient scheduler or
-			 * send delay permanent until the ten-frame skip forces a freeze. */
-			if (wait_hdr->write_seq < read_seq)
-				ret = rss_ring_wait(srv->video_rings[s], 50);
+			 * send delay permanent until the ten-frame skip forces a freeze.
+			 * At 0 nothing was published yet. */
+			if (wait_hdr->write_seq == 0 || wait_hdr->write_seq < read_seq) {
+				/* One thread reads every ring: a ring without a new
+				 * frame must not hold up another viewer's stream, so
+				 * with others watched all waits together stay within
+				 * 20 ms. */
+				int others = 0;
+				for (int o = 0; o < RWD_STREAM_COUNT; o++)
+					if (o != s && stream_active[o] && srv->video_rings[o])
+						others++;
+				ret = rss_ring_wait(srv->video_rings[s], others ? 10 / others : 50);
+			}
 			if (ret != 0) {
 				const rss_ring_header_t *h =
 					rss_ring_get_header(srv->video_rings[s]);
 				uint64_t ws = h->write_seq;
-				if (ws == last_ws[s])
-					idle[s]++;
-				else
-					idle[s] = 0;
+				int64_t now_us = rss_timestamp_us();
+				if (ws != last_ws[s] || quiet_since_us[s] == 0)
+					quiet_since_us[s] = now_us;
 				last_ws[s] = ws;
-				if (idle[s] >= 40) { /* ~2s at 50ms timeout */
+				if (now_us - quiet_since_us[s] >= 2000000) {
 					RSS_DEBUG("media: video[%d] idle, closing ring (%s)", s,
 						  ring_names[s]);
 					rwd_video_ring_close(srv, s);
-					idle[s] = 0;
+					stream_active[s] = false; /* asks for a keyframe */
 				}
 				continue;
 			}
-			idle[s] = 0;
+			quiet_since_us[s] = 0;
 
 			uint32_t length;
 			rss_ring_slot_t meta;
