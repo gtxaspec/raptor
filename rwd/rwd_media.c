@@ -748,6 +748,17 @@ static void rwd_video_ring_close(rwd_server_t *srv, int s)
 	rss_ring_close(ring);
 }
 
+/* Past the end a live ring has no frame (-EAGAIN). Only one that was recreated
+ * since this handle was opened overflows there: then it does so for good. */
+static bool rwd_ring_recreated(rss_ring_t *ring)
+{
+	uint64_t past = UINT64_MAX;
+	const uint8_t *data;
+	uint32_t length;
+
+	return rss_ring_peek(ring, &past, &data, &length, NULL) == RSS_EOVERFLOW;
+}
+
 void *rwd_video_reader_thread(void *arg)
 {
 	rwd_server_t *srv = arg;
@@ -923,7 +934,9 @@ void *rwd_video_reader_thread(void *arg)
 						others++;
 				ret = rss_ring_wait(srv->video_rings[s], others ? 10 / others : 50);
 			}
-			if (ret != 0) {
+			/* A recreated ring is not waited on: the read below overflows */
+			if (ret != 0 && (wait_hdr->write_seq == 0 ||
+					 !rwd_ring_recreated(srv->video_rings[s]))) {
 				const rss_ring_header_t *h =
 					rss_ring_get_header(srv->video_rings[s]);
 				uint64_t ws = h->write_seq;
@@ -965,7 +978,18 @@ void *rwd_video_reader_thread(void *arg)
 					    srv->video_buf_sizes[s], &length, &meta);
 			if (ret == RSS_EOVERFLOW) {
 				srv->video_read_seq[s] = read_seq;
-				rwd_request_idr(srv, s);
+				/* Not a lap if RVD was killed and the next one recreated
+				 * the ring: then this handle overflows for good. The
+				 * first frame comes after the stream info. */
+				if (vhdr->write_seq > 0 &&
+				    rwd_ring_recreated(srv->video_rings[s])) {
+					RSS_INFO("media: video[%d] ring recreated, reopening (%s)",
+						 s, ring_names[s]);
+					rwd_video_ring_close(srv, s);
+					stream_active[s] = false; /* asks for a keyframe */
+				} else {
+					rwd_request_idr(srv, s);
+				}
 				pthread_mutex_lock(&srv->clients_lock);
 				for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
 					rwd_client_t *c = srv->clients[i];
