@@ -80,6 +80,7 @@ typedef struct {
 	strs_t others; /* lines for files outside the listing that exist */
 	strs_t events; /* event lines, once each */
 	int raw;       /* lines the day file had, the bad ones too */
+	bool fresh;    /* a file not held was passed over as fresh */
 } jday_t;
 
 /* What rmr has done to the day, copied: the job puts the day together
@@ -293,7 +294,7 @@ static int list_dir(job_t *j, jday_t *d, const char *rel_dir, bool hours)
 		time_t now = time(NULL); /* after the stat: a listing takes time */
 		if (st.st_mtime > now - c->fresh_s && st.st_mtime <= now &&
 		    mt >= c->open_ns - c->open_ns % 2000000000) {
-			j->passed_fresh = true;
+			j->passed_fresh = d->fresh = true;
 			continue;
 		}
 		if (d->n == d->cap) {
@@ -827,8 +828,9 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 		n++;
 	}
 	/* Events, read and written since: kept while the day keeps a file
-	 * line, or rmr has a file of the day open or closing */
-	if (n || s->held.n) {
+	 * line, or has a file with none yet: one rmr has open or closing, or
+	 * one passed over as fresh */
+	if (n || s->held.n || d->fresh) {
 		for (int i = 0; i < d->events.n; i++) {
 			if (in_list(&s->written, d->events.v[i]))
 				continue;
@@ -1306,7 +1308,7 @@ static rmr_cat_result_t run_days(job_t *j, const strs_t *keys)
 		strs_t missing = {0};
 		/* a day file whose recordings are all gone (retention): no
 		 * file in any tree, and no line names one that exists */
-		bool gone = !d.n && !d.others.n && d.raw;
+		bool gone = !d.n && !d.fresh && !d.others.n && d.raw;
 		if (count_missing(j, &d, &missing) < 0) {
 			j->rep.errors++;
 			failed = true;

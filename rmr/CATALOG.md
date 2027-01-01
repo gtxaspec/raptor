@@ -162,12 +162,13 @@ passes over an event by it. Example, between two file lines:
 
 Events have no retention of their own, and rmr leaves them where they are
 when it deletes or locks a recording. A job that writes a day file (see
-"Jobs") keeps them while it keeps a file line in that day, or while rmr has
-a file of the day open or not yet written; otherwise it drops them. A day
-whose recordings are all gone, or have no line and cannot be read, loses
-its events at the next rebuild, or at the next index that rewrites the
-day (an index rewrites a day with a file that has no line, and removes a
-day file that names no file left).
+"Jobs") keeps them while it keeps a file line in that day, while rmr has a
+file of the day open or not yet written, or when the job passed over a file
+of the day as just modified; otherwise it drops them. A day whose
+recordings are all gone, or have no line and cannot be read, loses its
+events at the next rebuild, or at the next index that rewrites the day (an
+index rewrites a day with a file that has no line, and removes a day file
+that names no file left).
 
 A day keeps at most 20000 events, and 2 MB of them. rmr counts what it
 writes to each day file since it started, whichever days the others went

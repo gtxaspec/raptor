@@ -1835,6 +1835,53 @@ TEST files_from_before_the_start_are_not_fresh(void)
 	PASS();
 }
 
+/* rmr killed in the day's first file and started again at once: the
+ * file is passed over, and the day's events are all its day file holds.
+ * They stay until the file has its line, or is gone. */
+TEST events_wait_for_a_file_passed_over(void)
+{
+	root_new();
+	const char *killed = "2026-12-13/00-00-00.mp4", *day = "index/2026-12-13.idx";
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	record(killed, T0, 10, 10, false);
+	append(day, ev);
+	rmr_catalog_t *c = open_cat();
+	c->fresh_s = 60;
+	c->open_ns = 0; /* as written since rmr started */
+	rmr_catalog_set_auto_index(c, true);
+	/* the count at the start: a day with a file in it has not lost its
+	 * recordings, and no index follows to remove its day file */
+	rmr_cat_status_t s = scanned(c);
+	ASSERT(s.scanned);
+	ASSERT_EQ(0, s.unindexed_files);
+	ASSERT_STR_EQ(ev, slurp(day));
+	ASSERT(!s.has_last);
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_STR_EQ(ev, slurp(day));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_STR_EQ(ev, slurp(day));
+
+	/* a minute later: the file's line beside them */
+	c->fresh_s = 0;
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_EQ(1, lines_of(day, killed));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+
+	/* the file gone: nothing to keep them for */
+	ASSERT_EQ(0, unlink(at(killed)));
+	c->fresh_s = 60;
+	run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(-1, size_of(day));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
 /* FAT keeps file times to 2 s, down: a file rmr made just after its
  * start can read as before it. The start is compared down to even
  * seconds, so such a file is still passed over. */
@@ -2173,6 +2220,7 @@ SUITE(reindex_suite)
 	RUN_TEST(one_line_per_file);
 	RUN_TEST(files_just_modified_are_passed_over);
 	RUN_TEST(files_from_before_the_start_are_not_fresh);
+	RUN_TEST(events_wait_for_a_file_passed_over);
 	RUN_TEST(a_day_with_no_recording_left_loses_its_day_file);
 	RUN_TEST(a_delete_with_the_card_gone_notes_nothing);
 	RUN_TEST(fat_times_round_the_start_down);
