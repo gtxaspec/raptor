@@ -28,6 +28,7 @@
 #define RVD_JPEG_STREAM_ID_BASE 0x20 /* JPEG ring stream_id namespace (video=idx, audio=0x10) */
 #define RVD_OSD_MAX_REGIONS	16
 #define RVD_OSD_RETRY_INTERVAL	50 /* check ticks (~5s at 10Hz) */
+#define RVD_OSD_GONE_CHECKS	3  /* staleness checks (~1s) before a region is freed */
 #define RVD_OSD_NAME_LEN	32
 
 /*
@@ -87,6 +88,8 @@ typedef struct {
 	 * undoes an explicit hide on the next frame the producer sends. */
 	bool want_hidden;
 	int no_update_ticks;
+	int gone_checks; /* staleness checks in a row that found the element removed */
+	bool had_region; /* once freed: it had one of its own, was not drawn in the time's */
 	int layer;
 } rvd_osd_region_t;
 

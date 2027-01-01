@@ -1,6 +1,7 @@
 /*
- * The regions of a stream's elements. The real rvd_osd.c, included under other names
- * because test_ctrl.c stands in for some of its functions.
+ * How long a region lives: until ROD removes its element, and through a ROD that
+ * restarts. The real rvd_osd.c, included under other names because test_ctrl.c
+ * stands in for some of its functions.
  */
 #include "greatest.h"
 
@@ -230,7 +231,7 @@ static void osd_show(const char *name, bool show)
 	rvd_osd_show_isp(&st, S);
 }
 
-/* Long enough for a rescan */
+/* Long enough for a rescan and for a removed element's region to go */
 #define SETTLE 12
 
 static rvd_osd_region_t *region(const char *name)
@@ -297,14 +298,171 @@ static void clean_up(void *arg)
 	pthread_mutex_destroy(&st.osd_lock);
 }
 
-/* The ISP OSD forgets what else is on with every region that comes or is hidden */
+/* More names than the driver has regions, one at a time */
+static enum greatest_test_res one_after_another(bool isp)
+{
+	up(isp);
+	ASSERT_EQ(isp, STREAM_ISP_OSD(&st, S));
+	int before = in_use();
+	for (int i = 0; i < 3 * RVD_OSD_MAX_REGIONS; i++) {
+		char name[16];
+		snprintf(name, sizeof(name), "n%d", i);
+		rss_osd_shm_t *shm = render(name);
+		seconds(SETTLE);
+		bool drawn = shown(name);
+		rss_osd_destroy(shm);
+		ASSERTm("a new element is not drawn", drawn);
+		seconds(SETTLE);
+		ASSERT_EQm("a removed element keeps its region", NULL, region(name));
+		ASSERT_EQ(before, in_use());
+	}
+	ASSERT_EQ(0, drv.refused);
+	ASSERTm("an element that stayed is gone", shown("note"));
+	return down();
+}
+
+TEST a_removed_element_gives_its_region_back(void)
+{
+	return one_after_another(false);
+}
+
+TEST a_removed_element_gives_its_isp_region_back(void)
+{
+	return one_after_another(true);
+}
+
+/* A ROD that exits takes every element along. The next one finds its regions as they
+ * were, however long that takes. */
+TEST a_restarted_rod_finds_its_regions(void)
+{
+	up(false);
+	add(OTHER);
+	seconds(SETTLE);
+	rvd_osd_region_t note = *region("note"), other = *region("other");
+	osd_show("other", false);
+
+	drop(NOTE);
+	drop(OTHER);
+	drop(PRIVACY);
+	seconds(60);
+	ASSERT_EQm("a region went with ROD", 0, drv.destroyed);
+
+	add(NOTE);
+	add(OTHER);
+	add(PRIVACY);
+	seconds(SETTLE);
+	ASSERT_EQ(0, drv.destroyed);
+	ASSERT_EQ(note.hal_handle, region("note")->hal_handle);
+	ASSERT_EQ(note.layer, region("note")->layer);
+	ASSERT_EQ(other.hal_handle, region("other")->hal_handle);
+	ASSERT_EQ(other.layer, region("other")->layer);
+	ASSERT(shown("note"));
+	ASSERT_FALSEm("a hidden element came back shown", shown("other"));
+	ASSERT_FALSE(shown("privacy"));
+	return down();
+}
+
+/* ... unless it no longer has the element */
+TEST an_element_the_next_rod_lacks_goes(void)
+{
+	up(false);
+	drop(NOTE);
+	drop(PRIVACY);
+	seconds(60);
+	add(PRIVACY);
+	seconds(SETTLE);
+	ASSERT_EQ(NULL, region("note"));
+	ASSERT(region("privacy"));
+	return down();
+}
+
+/* A new font size takes an element's SHM away and makes another. The pauses put it at
+ * every point of rvd's 5 seconds, and no absence may count towards the next. */
+TEST a_short_absence_is_no_removal(void)
+{
+	up(false);
+	int handle = region("note")->hal_handle;
+	for (int i = 0; i < 100; i++) {
+		drop(NOTE);
+		seconds(RVD_OSD_GONE_CHECKS - 1);
+		add(NOTE);
+		seconds(1 + i % 13);
+	}
+	seconds(SETTLE);
+	ASSERT_EQ(0, drv.destroyed);
+	ASSERT_EQ(handle, region("note")->hal_handle);
+	ASSERT(shown("note"));
+	return down();
+}
+
+/* A new element, shown, whatever became of the old one, but in its layer */
+TEST an_element_added_again_is_a_new_one(void)
+{
+	up(false);
+	add(OTHER);
+	seconds(SETTLE);
+	int layer = region("note")->layer, above = region("other")->layer;
+	osd_show("note", false);
+	drop(NOTE);
+	seconds(SETTLE);
+	ASSERT_EQ(NULL, region("note"));
+	add(NOTE);
+	seconds(SETTLE);
+	ASSERT(shown("note"));
+	ASSERT_EQ(layer, region("note")->layer);
+	ASSERT_EQ(layer + 1, drv.layer[region("note")->hal_handle]);
+	ASSERT_EQ(above, region("other")->layer);
+	return down();
+}
+
+/* Privacy's text, removed and added while privacy is on */
+TEST the_privacy_text_can_go_and_come_back(void)
+{
+	up(false);
+	rgn_set_privacy(&st, true, -1);
+	ASSERT(shown("privacy"));
+	drop(PRIVACY);
+	seconds(SETTLE);
+	ASSERT_EQ(NULL, region("privacy"));
+	ASSERTm("the cover went with its text", drv.shown[st.privacy_handles[S]]);
+	add(PRIVACY);
+	seconds(SETTLE);
+	ASSERT(shown("privacy"));
+	rgn_set_privacy(&st, false, -1);
+	ASSERT_FALSE(shown("privacy"));
+	ASSERT_FALSE(drv.shown[st.privacy_handles[S]]);
+	return down();
+}
+
+/* The ISP OSD forgets what else is on with every region that comes, goes or is hidden */
 TEST the_other_isp_regions_stay_on(void)
 {
 	up(true);
-	add(OTHER);
+	for (int i = 0; i < 2; i++) {
+		add(OTHER);
+		seconds(SETTLE);
+		ASSERT(shown("other"));
+		ASSERTm("one more took another out", shown("note"));
+		drop(OTHER);
+		seconds(SETTLE);
+		ASSERT_EQ(NULL, region("other"));
+		ASSERTm("one less took another out", shown("note"));
+	}
+	return down();
+}
+
+/* Privacy's text is not shown when it comes, so no show brings the others back */
+TEST the_other_isp_regions_survive_a_new_privacy_text(void)
+{
+	up(true);
+	drop(PRIVACY);
 	seconds(SETTLE);
-	ASSERT(shown("other"));
+	ASSERT_EQ(NULL, region("privacy"));
+	add(PRIVACY);
+	seconds(SETTLE);
+	ASSERT(region("privacy"));
 	ASSERTm("one more took another out", shown("note"));
+	ASSERT_FALSE(shown("privacy"));
 	return down();
 }
 
@@ -312,14 +470,16 @@ TEST the_other_isp_regions_survive_a_hidden_one(void)
 {
 	up(true);
 	add(OTHER);
+	add(TIME);
 	seconds(SETTLE);
 	osd_show("other", false);
 	ASSERTm("out until the next check", shown("note"));
 	seconds(1);
 	ASSERT(shown("note"));
 	ASSERT_FALSE(shown("other"));
-	add(TIME);
+	drop(TIME);
 	seconds(SETTLE);
+	ASSERT_EQ(NULL, region("time"));
 	ASSERT_FALSEm("a hidden element came back shown", shown("other"));
 	osd_show("other", true);
 	ASSERTm("out until the next check", shown("note"));
@@ -400,13 +560,88 @@ TEST an_isp_time_does_not_grow(void)
 	return down();
 }
 
+/* An uptime that was there before the time has its own region, and its own place.
+ * Either can go and come back without the two becoming one. */
+static enum greatest_test_res uptime_on_its_own(bool isp)
+{
+	up(isp);
+	add(UPTIME);
+	seconds(SETTLE);
+	add(TIME);
+	seconds(SETTLE);
+	ASSERT(shown("uptime"));
+	uint32_t w = region("time")->width;
+	ASSERT_EQ(32, w);
+	for (int i = 0; i < 2; i++) {
+		drop(UPTIME);
+		seconds(SETTLE);
+		ASSERT_EQ(NULL, region("uptime"));
+		add(UPTIME);
+		seconds(SETTLE);
+		ASSERT(shown("uptime"));
+		ASSERT_EQ(w, region("time")->width);
+		drop(TIME);
+		seconds(SETTLE);
+		ASSERT_EQ(NULL, region("time"));
+		add(TIME);
+		seconds(SETTLE);
+		ASSERT(shown("uptime"));
+		ASSERT(shown("time"));
+		ASSERT_EQ(w, region("time")->width);
+	}
+	return down();
+}
+
+TEST an_uptime_with_its_own_region_keeps_it(void)
+{
+	return uptime_on_its_own(false);
+}
+
+TEST an_isp_uptime_with_its_own_region_keeps_it(void)
+{
+	return uptime_on_its_own(true);
+}
+
+/* An uptime drawn in the time's region has none of its own to give back. */
+TEST a_merged_uptime_leaves_the_time_alone(void)
+{
+	up(false);
+	add(TIME);
+	seconds(SETTLE);
+	add(UPTIME);
+	seconds(SETTLE);
+	ASSERT_EQ(-1, region("uptime")->hal_handle);
+	int before = in_use(), handle = region("time")->hal_handle;
+	drop(UPTIME);
+	seconds(SETTLE);
+	ASSERT_EQ(NULL, region("uptime"));
+	ASSERT_EQ(before, in_use());
+	ASSERT_EQ(handle, region("time")->hal_handle);
+	ASSERT(shown("time"));
+	add(UPTIME);
+	seconds(SETTLE);
+	ASSERT_EQ(-1, region("uptime")->hal_handle);
+	return down();
+}
+
 SUITE(osd_regions_suite)
 {
 	SET_TEARDOWN(clean_up, NULL);
+	RUN_TEST(a_removed_element_gives_its_region_back);
+	RUN_TEST(a_removed_element_gives_its_isp_region_back);
+	RUN_TEST(a_restarted_rod_finds_its_regions);
+	RUN_TEST(an_element_the_next_rod_lacks_goes);
+	RUN_TEST(a_short_absence_is_no_removal);
+	RUN_TEST(an_element_added_again_is_a_new_one);
+	RUN_TEST(the_privacy_text_can_go_and_come_back);
 	RUN_TEST(the_other_isp_regions_stay_on);
+	RUN_TEST(the_other_isp_regions_survive_a_new_privacy_text);
 	RUN_TEST(the_other_isp_regions_survive_a_hidden_one);
 	RUN_TEST(the_other_isp_regions_survive_privacy);
 	RUN_TEST(the_time_grows_for_uptime);
 	RUN_TEST(an_isp_time_does_not_grow);
+	RUN_TEST(an_uptime_with_its_own_region_keeps_it);
+	RUN_TEST(an_isp_uptime_with_its_own_region_keeps_it);
+	RUN_TEST(a_merged_uptime_leaves_the_time_alone);
 	SET_TEARDOWN(NULL, NULL);
 }
