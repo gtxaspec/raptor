@@ -56,6 +56,7 @@ media     rmr           rmr front + rear recording
 security  rsd           rsd security suite
 security  rwd           rwd security suite
 security  rhd           rhd client handling suite
+security  privacy       privacy across restarts
 security  s31raptor     S31raptor hooks
 stress    fuzz          fuzz (pre-auth parsers)
 stress    net_fallback  net fallback (IPv6-first, IPv4 fallback)
@@ -167,6 +168,7 @@ stage_rmr() { run_suite test-rmr-multi.sh "rmr front + rear recording"; }
 stage_rsd() { run_suite test-rsd.sh "rsd security suite"; }
 stage_rwd() { run_suite test-rwd.sh "rwd security suite"; }
 stage_rhd() { run_suite test-rhd.sh "rhd client handling suite"; }
+stage_privacy() { run_suite test-privacy.sh "privacy across restarts"; }
 stage_s31raptor() { run_suite test-s31raptor.sh "S31raptor hooks"; }
 stage_fuzz() { run_suite test-fuzz.sh "fuzz (pre-auth parsers)"; }
 stage_net_fallback() { run_suite test-net-fallback.sh "net fallback (IPv6-first, IPv4 fallback)"; }

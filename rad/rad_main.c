@@ -389,20 +389,20 @@ static int rad_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	}
 
 	if (strcmp(cmd, "mute") == 0) {
-		if (ctx->ai_disabled)
-			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "ai disabled");
-		int ret = RSS_HAL_CALL(ctx->ops, audio_set_mute, ctx->hal_ctx, ctx->ai_dev, 0, 1);
-		if (ret == 0)
-			ctx->muted = true;
-		return rad_fmt_result(resp_buf, resp_buf_size, ret);
+		/* The capture loop sends silence, so this holds with the input
+		 * disabled and through every audio_init. */
+		ctx->muted = true;
+		if (!ctx->ai_disabled)
+			RSS_HAL_CALL(ctx->ops, audio_set_mute, ctx->hal_ctx, ctx->ai_dev, 0, 1);
+		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
 
 	if (strcmp(cmd, "unmute") == 0) {
-		if (ctx->ai_disabled)
-			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "ai disabled");
-		int ret = RSS_HAL_CALL(ctx->ops, audio_set_mute, ctx->hal_ctx, ctx->ai_dev, 0, 0);
-		if (ret == 0)
-			ctx->muted = false;
+		int ret = 0;
+		ctx->muted = false;
+		if (!ctx->ai_disabled)
+			ret = RSS_HAL_CALL(ctx->ops, audio_set_mute, ctx->hal_ctx, ctx->ai_dev, 0,
+					   0);
 		return rad_fmt_result(resp_buf, resp_buf_size, ret);
 	}
 
@@ -1529,7 +1529,11 @@ int main(int argc, char **argv)
 		.encode_buf_size = &encode_buf_size,
 		.synth_clock = &synth_clock,
 		.extra = &extra,
+		/* Privacy that was on before a restart is still on (rvd_privacy.c) */
+		.muted = access(RSS_RUN_DIR "/privacy", F_OK) == 0,
 	};
+	if (ctrl_ctx.muted)
+		RSS_INFO("muted: privacy is on");
 
 	uint64_t frame_count = 0;
 	int64_t last_stats = rss_timestamp_us();
@@ -1582,6 +1586,12 @@ int main(int argc, char **argv)
 			rad_resync_note(&resync_log, now_us, synth_clock.resync_us);
 
 		const int16_t *pcm = frame.data;
+		if (ctrl_ctx.muted) {
+			static const int16_t silence[96000 / 50];
+			pcm = silence;
+			if (samples > (int)(sizeof(silence) / sizeof(silence[0])))
+				samples = sizeof(silence) / sizeof(silence[0]);
+		}
 		int out_len = 0;
 
 		if (codec_ops)

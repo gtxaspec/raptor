@@ -625,6 +625,7 @@ static int rvd_pipeline_init_novatek(rvd_state_t *st)
 	if (rss_config_get_bool(st->cfg, "motion", "enabled", false))
 		RSS_WARN("Novatek backend has no IVS yet; motion is disabled");
 
+	rvd_privacy_restore(st);
 	for (int i = 0; i < st->stream_count; i++) {
 		ret = rvd_stream_init(st, i);
 		if (ret != RSS_OK)
@@ -1676,6 +1677,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 		st->privacy_handles[s] = -1;
 		st->privacy[s] = false;
 	}
+	rvd_privacy_restore(st);
 
 	/* ── 7-10. Create encoder, OSD, bind, rings per stream ── */
 	/* IVS init must happen before bind (SDK requires all groups created) */
@@ -2250,6 +2252,9 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 
 	s->started_us = rss_timestamp_us();
 	s->fs_enable_failed = false;
+	rvd_stream_t *masked = rvd_osd_masked(st, idx);
+	if (!s->is_jpeg)
+		atomic_store(&s->mask_pending, masked != NULL);
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start
 	 * encoder here — the encoder thread handles start/stop based on
@@ -2265,6 +2270,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 			RSS_ERROR("stream%d: framesource enable failed: %d", idx, fret);
 			return fret;
 		}
+		rvd_osd_fs_enabled(st, idx);
 		s->enabled = false;
 	} else {
 		if (!s->is_jpeg) {
@@ -2274,6 +2280,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 				RSS_WARN("stream%d: framesource enable failed: %d", idx, fret);
 				s->fs_enable_failed = true;
 			}
+			rvd_osd_fs_enabled(st, idx);
 		}
 		int start_ret = RSS_HAL_CALL(st->ops, enc_start, st->hal_ctx, s->chn);
 		if (start_ret != RSS_OK && start_ret != RSS_ERR_NOTSUP) {
@@ -2285,7 +2292,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 
 	/* Launch encoder thread */
 	atomic_store(&st->stream_active[idx], true);
-	st->enc_args[idx] = (rvd_enc_thread_arg_t){.st = st, .idx = idx};
+	st->enc_args[idx] = (rvd_enc_thread_arg_t){.st = st, .idx = idx, .masked = masked};
 
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
@@ -2354,12 +2361,13 @@ static int extra_attach_one(rvd_state_t *st, int slot)
 	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, s->fs_chn, 0);
 
 	/* Without an OSD cover, privacy stops the encoder (encoder thread):
-	 * take the sensor main's state before that thread can run. */
+	 * take the sensor main's state before that thread can run, or its own
+	 * from before a restart. With the OSD off no command could end that. */
 	int m = rvd_sensor_main(st, s->sensor_idx);
 	st->privacy_handles[idx] = -1;
-	__atomic_store_n(&st->privacy[idx],
-			 m >= 0 ? __atomic_load_n(&st->privacy[m], __ATOMIC_RELAXED) : false,
-			 __ATOMIC_RELAXED);
+	bool main_private = m >= 0 && __atomic_load_n(&st->privacy[m], __ATOMIC_RELAXED);
+	bool was_private = st->osd_enabled && rvd_privacy_saved(s);
+	__atomic_store_n(&st->privacy[idx], main_private || was_private, __ATOMIC_RELAXED);
 
 	ret = rvd_stream_init(st, idx);
 	if (ret == RSS_OK) {

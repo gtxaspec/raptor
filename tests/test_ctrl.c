@@ -1462,6 +1462,20 @@ TEST privacy_per_channel_doesnt_affect_other(void)
 	PASS();
 }
 
+TEST privacy_is_kept_for_the_next_rvd(void)
+{
+	setup();
+	call("{\"cmd\":\"privacy\",\"value\":\"on\"}");
+	ASSERT(rvd_privacy_saved(&st.streams[1]));
+	call("{\"cmd\":\"privacy\",\"channel\":1,\"value\":\"off\"}");
+	ASSERT(rvd_privacy_saved(&st.streams[0]));
+	ASSERT(!rvd_privacy_saved(&st.streams[1]));
+	call("{\"cmd\":\"privacy\",\"value\":\"off\"}");
+	ASSERT(!rvd_privacy_saved(&st.streams[0]));
+	teardown();
+	PASS();
+}
+
 TEST privacy_response_excludes_jpeg(void)
 {
 	setup();
@@ -1752,6 +1766,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(privacy_on_sets_all_streams);
 	RUN_TEST(privacy_toggle_flips_current);
 	RUN_TEST(privacy_per_channel_doesnt_affect_other);
+	RUN_TEST(privacy_is_kept_for_the_next_rvd);
 	RUN_TEST(privacy_response_excludes_jpeg);
 
 	/* IVS gating */
