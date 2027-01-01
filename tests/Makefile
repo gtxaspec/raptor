@@ -47,6 +47,10 @@ SDP_SRC = sdp_parse.c
 $(SDP_SRC): ../rwd/rwd_sdp.c
 	sed '/^int rwd_sdp_generate_answer/,$$d' $< > $@
 
+# test_osd_regions.c includes rvd_osd.c.
+TEST_SRCS += test_osd_regions.c
+tests: ../rvd/rvd_osd.c
+
 # Headers too. The suite compiles every source in one command, so there are no
 # object files to carry -MMD dependencies -- which means a header change leaves
 # the binary silently stale, and a test asserting something about a header goes

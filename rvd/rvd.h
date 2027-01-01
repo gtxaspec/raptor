@@ -28,6 +28,7 @@
 #define RVD_JPEG_STREAM_ID_BASE 0x20 /* JPEG ring stream_id namespace (video=idx, audio=0x10) */
 #define RVD_OSD_MAX_REGIONS	16
 #define RVD_OSD_RETRY_INTERVAL	50 /* check ticks (~5s at 10Hz) */
+#define RVD_OSD_GONE_CHECKS	3  /* staleness checks (~1s) before a region is freed */
 #define RVD_OSD_NAME_LEN	32
 
 /*
@@ -87,6 +88,8 @@ typedef struct {
 	 * undoes an explicit hide on the next frame the producer sends. */
 	bool want_hidden;
 	int no_update_ticks;
+	int gone_checks; /* staleness checks in a row that found the element removed */
+	bool had_region; /* once freed: it had one of its own, was not drawn in the time's */
 	int layer;
 } rvd_osd_region_t;
 
@@ -168,6 +171,7 @@ struct rvd_state {
 	int direct_sensors; /* ISP driver's direct (IVDC) sensor count, -1 = unreadable */
 	rvd_osd_region_t osd_regions[RVD_MAX_STREAMS][RVD_OSD_MAX_REGIONS];
 	int osd_region_count[RVD_MAX_STREAMS];
+	bool osd_reshow[RVD_MAX_STREAMS]; /* show its ISP regions again */
 	int osd_retry_counter;
 	uint32_t osd_pool_override; /* ROD-requested pool size in bytes, 0 = use default */
 	pthread_mutex_t osd_lock;
@@ -277,6 +281,28 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running);
 void *rvd_encoder_thread(void *arg);
 
 /* rvd_osd.c */
+/*
+ * Every show or hide sends the ISP all regions of the sensor, and the T32's libimp
+ * has those off whose attributes were set since their last show, as each update does.
+ * So show those that are on once more. Call with osd_lock held.
+ */
+static inline void rvd_osd_show_isp(rvd_state_t *st, int s)
+{
+	if (!st->use_isp_osd || st->streams[s].fs_chn % RVD_FS_PER_SENSOR != 0)
+		return;
+	for (int r = 0; r < st->osd_region_count[s]; r++) {
+		rvd_osd_region_t *reg = &st->osd_regions[s][r];
+		if (!reg->active || reg->hal_handle < 0)
+			continue;
+		/* privacy's text is shown and hidden with the cover, not by reg->shown */
+		bool show = strcmp(reg->name, "privacy") == 0 ? st->privacy[s] && !reg->want_hidden
+							      : reg->shown;
+		if (show)
+			RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx,
+				     st->streams[s].sensor_idx, reg->hal_handle, 1);
+	}
+}
+
 rvd_osd_region_t *rvd_osd_find_region(rvd_state_t *st, int stream, const char *name);
 void rvd_osd_init_stream(rvd_state_t *st, int idx);
 void rvd_osd_deinit_stream(rvd_state_t *st, int idx);

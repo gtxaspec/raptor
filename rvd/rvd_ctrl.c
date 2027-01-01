@@ -2599,6 +2599,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		 * when hidden, so nothing arrived to trigger the re-show; an
 		 * image kept its content and came straight back. */
 		reg->want_hidden = !show;
+		rvd_osd_show_isp(st, stream);
 		pthread_mutex_unlock(&st->osd_lock);
 
 		RSS_DEBUG("osd-show: stream %d %s %s", stream, region, show ? "on" : "off");
