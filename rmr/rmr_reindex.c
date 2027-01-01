@@ -80,7 +80,8 @@ typedef struct {
 	strs_t others; /* lines for files outside the listing that exist */
 	strs_t events; /* event lines, once each */
 	int raw;       /* lines the day file had, the bad ones too */
-	bool fresh;    /* a file not held was passed over as fresh */
+	bool passed;   /* a file was passed over: held, or as fresh */
+	bool near;     /* not over yet, or the day before has a recording */
 } jday_t;
 
 /* What rmr has done to the day, copied: the job puts the day together
@@ -89,6 +90,7 @@ typedef struct {
 	strs_t written; /* lines appended, no newline */
 	strs_t removed; /* relative paths deleted or moved away */
 	strs_t held;	/* the day's files rmr has open or closing */
+	bool lost;	/* a file of the day got no line: its close failed, or a lock moved it */
 	uint64_t seq;	/* the last line in written */
 } snap_t;
 
@@ -98,6 +100,7 @@ typedef struct {
 	rmr_cat_report_t rep;
 	int rootfd;	   /* the root the job started on: all its I/O is under it */
 	bool passed_fresh; /* a file not held was passed over as fresh */
+	int64_t rec_day;   /* the last day seen with a recording, see day_number() */
 	cat_fs_id_t id;
 	int skip_logged;
 } job_t;
@@ -221,6 +224,26 @@ static int64_t name_utc_us(const char *key, const name_t *n)
 	return utc * S_US;
 }
 
+/* Days since 1970-01-01 of a day's key */
+static int64_t day_number(const char *key)
+{
+	struct tm tm = {0};
+	if (sscanf(key, "%4d-%2d-%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday) != 3)
+		return 0;
+	tm.tm_year -= 1900;
+	tm.tm_mon--;
+	return (int64_t)timegm(&tm) / 86400;
+}
+
+/* The same of the day it is now, local time. Before 1970 when the clock is
+ * not set and the zone is west: rounded down, as utc_day() does */
+static int64_t today(void)
+{
+	int64_t now = (int64_t)time(NULL);
+	now += job_tz_offset(now * S_US);
+	return now / 86400 - (now % 86400 < 0);
+}
+
 /* ── Listing ── */
 
 static void day_free(jday_t *d)
@@ -282,8 +305,10 @@ static int list_dir(job_t *j, jday_t *d, const char *rel_dir, bool hours)
 		pthread_mutex_lock(&c->lock);
 		bool held = cat_held_locked(c, rel);
 		pthread_mutex_unlock(&c->lock);
-		if (held)
-			continue; /* rmr's own: its close writes the line */
+		if (held) { /* rmr's own: its close writes the line, or fails */
+			d->passed = true;
+			continue;
+		}
 		/* rmr holds a file only once it is open and its muxer made:
 		 * one modified just now, since this rmr started, may be in
 		 * between, so it waits for a count fresh_s later (a time
@@ -294,7 +319,7 @@ static int list_dir(job_t *j, jday_t *d, const char *rel_dir, bool hours)
 		time_t now = time(NULL); /* after the stat: a listing takes time */
 		if (st.st_mtime > now - c->fresh_s && st.st_mtime <= now &&
 		    mt >= c->open_ns - c->open_ns % 2000000000) {
-			j->passed_fresh = d->fresh = true;
+			j->passed_fresh = d->passed = true;
 			continue;
 		}
 		if (d->n == d->cap) {
@@ -734,6 +759,7 @@ static int snap_take(rmr_catalog_t *c, const char *key, snap_t *s)
 		if (!strcmp(k, key) && strs_add(&s->held, rel) != 0)
 			return -1;
 	}
+	s->lost = c->ev.lost.n != 0;
 	s->seq = c->ev.seq;
 	return 0;
 }
@@ -755,6 +781,7 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 	out_t *v = max ? calloc((size_t)max, sizeof(*v)) : NULL;
 	strs_t written = {0}; /* paths */
 	int n = 0, kept = 0, ret = -1;
+	bool left = false; /* a file with no line is not where it was listed */
 	rmr_cat_line_t p;
 
 	if (max && !v)
@@ -804,7 +831,9 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 		} else if (f->state == PR_ERROR) {
 			if (strs_add(&out->missing, f->rel) != 0)
 				goto done;
-		} /* else unplayable, or gone since the listing */
+		} else if (f->state == PR_UNREAD) {
+			left = true;
+		} /* else unplayable */
 		if (line)
 			v[n++].line = line;
 	}
@@ -828,9 +857,11 @@ static int compose(job_t *j, const jday_t *d, const snap_t *s, composed_t *out)
 		n++;
 	}
 	/* Events, read and written since: kept while the day keeps a file
-	 * line, or has a file with none yet: one rmr has open or closing, or
-	 * one passed over as fresh */
-	if (n || s->held.n || d->fresh) {
+	 * line, or has a file with none yet (one rmr has open or closing, one
+	 * passed over, one that could not be read, one that got none since, one
+	 * that left and rmr has not noted yet why: a lock or a delete), or may
+	 * still get one or lie in the day before's (near) */
+	if (n || s->held.n || s->lost || left || d->passed || out->missing.n || d->near) {
 		for (int i = 0; i < d->events.n; i++) {
 			if (in_list(&s->written, d->events.v[i]))
 				continue;
@@ -1297,7 +1328,9 @@ static rmr_cat_result_t run_days(job_t *j, const strs_t *keys)
 		jday_t d;
 		if (!root_same(j))
 			return RMR_CAT_FAILED;
+		int64_t day = day_number(keys->v[i]);
 		if (survey_day(j, &d, keys->v[i]) != 0) {
+			j->rec_day = day; /* it may have one */
 			/* what cannot be read is not rewritten */
 			RSS_WARN("catalog: day %s could not be read, left as it is", keys->v[i]);
 			j->rep.errors++;
@@ -1306,9 +1339,17 @@ static rmr_cat_result_t run_days(job_t *j, const strs_t *keys)
 			continue;
 		}
 		strs_t missing = {0};
+		/* A recording goes to the day its file was opened, an event to
+		 * the day of its start: the day's first recording may be still
+		 * to come, or the day before's last one run into it. */
+		d.near = day >= today() || day == j->rec_day + 1;
 		/* a day file whose recordings are all gone (retention): no
-		 * file in any tree, and no line names one that exists */
-		bool gone = !d.n && !d.fresh && !d.others.n && d.raw;
+		 * file in any tree, and no line names one that exists. One of
+		 * events alone, near a recording, is as it should be. */
+		bool none = !d.n && !d.passed && !d.others.n;
+		bool gone = none && d.raw && !(d.near && d.raw == d.events.n);
+		if (!none)
+			j->rec_day = day;
 		if (count_missing(j, &d, &missing) < 0) {
 			j->rep.errors++;
 			failed = true;
@@ -1496,7 +1537,7 @@ static void *job_thread(void *arg)
 		}
 		if (c->stop)
 			break;
-		job_t j = {.c = c, .job = c->want};
+		job_t j = {.c = c, .job = c->want, .rec_day = INT64_MIN};
 		c->running = c->want;
 		c->want = RMR_CAT_JOB_IDLE;
 		c->done_files = c->total_files = 0;

@@ -1129,8 +1129,9 @@ void rmr_catalog_moved(rmr_catalog_t *c, const char *from, const char *to)
 	ev_removed(c, rel);
 	rmr_cat_line_t p;
 	bool found = !held && recent_find(c, rel, &p);
-	if (!held && !found) {
-		/* no line rmr knows of: the file is one to index, at its new path */
+	if (!held) {
+		/* One to index at its new path, until the line below is there,
+		 * and for good when rmr knows of none */
 		day_take(c, rel);
 		cat_mark_unindexed_locked(c, to_rel);
 	}
