@@ -85,7 +85,7 @@ void rod_render_receipt(rod_state_t *st, rod_element_t *e, int s)
 	if (!es->shm || es->font_idx < 0)
 		return;
 
-	uint8_t *buf = rss_osd_get_draw_buffer(es->shm);
+	uint8_t *buf = rod_draw_buffer(es);
 	if (!buf)
 		return;
 

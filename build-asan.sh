@@ -404,11 +404,12 @@ if [ ! -f "$OUT/schrift.o" ]; then
     # _POSIX_C_SOURCE redefine). Our own code still builds with -Wall.
     $CC $CFLAGS -w -c "$SCHRIFT_DIR/schrift.c" -o "$OUT/schrift.o"
 fi
-for f in rod_main rod_ctrl rod_elem rod_config rod_template rod_render rod_receipt; do
+for f in rod_main rod_ctrl rod_elem rod_config rod_template rod_render rod_receipt rod_release; do
     $CC $CFLAGS -I"$SCHRIFT_DIR" -c "$RAPTOR_DIR/rod/$f.c" -o "$OUT/$f.o"
 done
 $CC -o "$OUT/rod" "$OUT"/rod_main.o "$OUT"/rod_ctrl.o "$OUT"/rod_elem.o "$OUT"/rod_config.o \
-    "$OUT"/rod_template.o "$OUT"/rod_render.o "$OUT"/rod_receipt.o "$OUT/schrift.o" $LIBS -lm $LDFLAGS
+    "$OUT"/rod_template.o "$OUT"/rod_render.o "$OUT"/rod_receipt.o \
+    "$OUT"/rod_release.o "$OUT/schrift.o" $LIBS -lm $LDFLAGS
 echo "  -> rod"
 
 echo "=== RMR ==="

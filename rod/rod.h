@@ -67,6 +67,10 @@ typedef struct {
 	uint32_t width;
 	uint32_t height;
 	bool needs_update;
+	bool has_memory; /* the pictures have theirs: only rod_draw_buffer() relies on it */
+	bool drawn;	 /* detection boxes: the last picture may show some */
+	bool no_room;	 /* not created yet: /dev/shm is full */
+	bool no_room_logged;
 	int font_idx;
 } rod_elem_stream_t;
 
@@ -203,6 +207,9 @@ uint32_t parse_color(const char *s);
 void mark_all_dirty(rod_state_t *st);
 void mark_element_dirty(rod_element_t *e, int stream_count);
 void create_elem_shm(rod_state_t *st, rod_element_t *e, int s);
+bool rod_is_detect_overlay(const rod_element_t *e);
+/* The picture to draw, with its memory; NULL when there is none. The only way to one. */
+uint8_t *rod_draw_buffer(rod_elem_stream_t *es);
 void create_all_shms(rod_state_t *st);
 
 /* rod_template.c -- template variable expansion */

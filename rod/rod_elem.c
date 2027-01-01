@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "rod.h"
+#include "rod_release.h"
 
 void sanitize_text(char *s)
 {
@@ -225,25 +226,50 @@ void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 	w = (w + 1) & ~1u;
 	h = (h + 1) & ~1u;
 
+	/* The detection overlay gives its memory back, so a restart may find none */
+	rod_elem_stream_t *es = &e->streams[s];
+	es->width = w; /* without room too: the OSD pool is sized for it */
+	es->height = h;
+	es->no_room = rod_is_detect_overlay(e) && !rod_overlay_has_room(name, w, h);
+	if (es->no_room) {
+		if (!es->no_room_logged)
+			RSS_WARN("no memory in /dev/shm for %s, tried again", name);
+		es->no_room_logged = true;
+		return;
+	}
+
 	rss_osd_shm_t *shm = rss_osd_create(name, w, h);
 	if (!shm) {
 		RSS_WARN("failed to create OSD SHM: %s", name);
 		return;
 	}
 
-	e->streams[s].shm = shm;
-	e->streams[s].width = w;
-	e->streams[s].height = h;
-	e->streams[s].needs_update = true;
+	es->shm = shm;
+	es->needs_update = true;
+	es->has_memory = true; /* creating it cleared both pictures */
+	/* rvd may still show the boxes of a rod that was killed: blank them once */
+	es->drawn = true;
 
 	RSS_INFO("osd shm %s: %ux%u", name, w, h);
 }
 
-void create_all_shms(rod_state_t *st)
+bool rod_is_detect_overlay(const rod_element_t *e)
+{
+	return e->type == ROD_ELEM_OVERLAY && strcmp(e->name, "detect") == 0;
+}
+
+uint8_t *rod_draw_buffer(rod_elem_stream_t *es)
+{
+	if (!es->has_memory)
+		es->has_memory = rod_take_pictures(es->shm, es->width, es->height);
+	return es->has_memory ? rss_osd_get_draw_buffer(es->shm) : NULL;
+}
+
+static void create_shms(rod_state_t *st, bool detect_overlay)
 {
 	for (int i = 0; i < st->elem_count; i++) {
 		rod_element_t *e = &st->elements[i];
-		if (!e->active)
+		if (!e->active || rod_is_detect_overlay(e) != detect_overlay)
 			continue;
 
 		for (int s = 0; s < st->stream_count; s++) {
@@ -252,4 +278,11 @@ void create_all_shms(rod_state_t *st)
 			create_elem_shm(st, e, s);
 		}
 	}
+}
+
+/* The detection overlay can do without its memory for a while, the others cannot */
+void create_all_shms(rod_state_t *st)
+{
+	create_shms(st, false);
+	create_shms(st, true);
 }
