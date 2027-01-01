@@ -127,6 +127,17 @@ static void jpeg_ring_close_slot(rhd_server_t *srv, int j, bool *acquired)
 	srv->jpeg_rings[j] = NULL;
 }
 
+/* Past the end a live ring has no frame (-EAGAIN). Only one that was recreated
+ * since this handle was opened overflows there: then it does so for good. */
+static bool rhd_ring_recreated(rss_ring_t *ring)
+{
+	uint64_t past = UINT64_MAX;
+	const uint8_t *data;
+	uint32_t length;
+
+	return rss_ring_peek(ring, &past, &data, &length, NULL) == RSS_EOVERFLOW;
+}
+
 /*
  * Ask whether this is still the ring we opened, and swap it for its
  * successor if it is not.
@@ -138,11 +149,18 @@ static void jpeg_ring_close_slot(rhd_server_t *srv, int j, bool *acquired)
  * the file's identity can tell the orphan from a ring that is merely
  * quiet. rss_ring_stale() compares the inode we mapped against the one
  * the name resolves to now, which is the question that survives.
+ *
+ * A producer that was killed leaves the file, and the next one recreates
+ * the ring in it: the same file under another incarnation. Every read then
+ * overflows, and the demand this handle registered was wiped with the rest
+ * of the header, so an idle encoder does not even start.
  */
 static bool jpeg_ring_recycle_if_stale(rhd_server_t *srv, int j, bool *acquired, bool wanted,
 				       int *idle, uint64_t *last_ws)
 {
-	if (!srv->jpeg_rings[j] || !rss_ring_stale(srv->jpeg_rings[j]))
+	if (!srv->jpeg_rings[j])
+		return false;
+	if (!rss_ring_stale(srv->jpeg_rings[j]) && !rhd_ring_recreated(srv->jpeg_rings[j]))
 		return false;
 
 	RSS_DEBUG("jpeg ring replaced by a new producer, reopening (%s)", jpeg_ring_names[j]);

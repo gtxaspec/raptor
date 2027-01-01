@@ -1,12 +1,12 @@
 #!/bin/sh
 # Security behavior suite for rwd against the real daemon: DTLS fingerprint
 # pinning, CORS, WebTorrent offer authentication, signaling that stalls
-# without stopping media, and
+# without stopping media, idle rings, and
 # the tracker/signaling race. Everything runs in a private user, mount and
 # network namespace (own ports, /dev/shm, /run).
 #
-# Prerequisites: ./build-asan.sh (asan-out/rwd, asan-out/create_rings),
-# openssl and python3.
+# Prerequisites: ./build-asan.sh (asan-out/rwd, rvd, raptorctl,
+# create_rings), openssl and python3.
 #
 # Usage: ./tests/test-rwd.sh
 
@@ -15,7 +15,7 @@ set -e
 RAPTOR_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${RWD_OUT:-$RAPTOR_DIR/asan-out}"
 
-for f in rwd create_rings; do
+for f in rwd rvd raptorctl create_rings; do
     if [ ! -x "$OUT/$f" ]; then
         echo "ERROR: $OUT/$f missing -- run ./build-asan.sh first"
         exit 1

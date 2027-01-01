@@ -222,6 +222,32 @@ static bool rsp_video_peek_ok(rsp_state_t *st, bool peeked, const rss_ring_slot_
 	return false;
 }
 
+/* Past the end a live ring has no frame (-EAGAIN). Only one that was recreated
+ * since this handle was opened overflows there: then it does so for good. */
+static bool rsp_ring_recreated(rss_ring_t *ring)
+{
+	uint64_t past = UINT64_MAX;
+	const uint8_t *data;
+	uint32_t length;
+
+	return rss_ring_peek(ring, &past, &data, &length, NULL) == RSS_EOVERFLOW;
+}
+
+/* When a frame was captured, on the clock of @now_us (rss_timestamp_us). The
+ * producer maps its own clock to the wall clock. Without that, or if the wall
+ * clock was set back or far ahead since, the frame counts as new. */
+static int64_t rsp_capture_us(rss_ring_t *ring, int64_t timestamp, int64_t now_us)
+{
+	int64_t offset;
+	uint8_t status;
+
+	if (rss_ring_get_utc(ring, &offset, &status) != 0)
+		return now_us;
+	int64_t age = rss_wallclock_us() - (timestamp + offset);
+
+	return age > 0 && age < 10000000 ? now_us - age : now_us;
+}
+
 static void push_loop(rsp_state_t *st)
 {
 	int ctrl_fd = st->ctrl ? rss_ctrl_get_fd(st->ctrl) : -1;
@@ -328,6 +354,15 @@ static void push_loop(rsp_state_t *st)
 		/* Reconnect video ring if RVD restarted */
 		if (!st->video_ring) {
 			st->video_ring = rss_ring_open(st->video_ring_name);
+			/* RCD sets the stream info with the first keyframe only.
+			 * Before that the codec reads as H.264. */
+			rss_stream_info_t info;
+			if (st->video_ring &&
+			    (rss_ring_get_stream_info(st->video_ring, &info) != 0 ||
+			     info.width == 0)) {
+				rss_ring_close(st->video_ring);
+				st->video_ring = NULL;
+			}
 			if (st->video_ring) {
 				rss_ring_check_version(st->video_ring, "video");
 				const rss_ring_header_t *vhdr = rss_ring_get_header(st->video_ring);
@@ -344,7 +379,8 @@ static void push_loop(rsp_state_t *st)
 					st->avcc_buf = new_avcc;
 					st->avcc_buf_size = mfs;
 				}
-				if (!st->use_zerocopy && mfs > st->frame_buf_size) {
+				if (!st->use_zerocopy &&
+				    (!st->frame_buf || mfs > st->frame_buf_size)) {
 					uint8_t *new_frame = malloc(mfs);
 					if (!new_frame) {
 						rss_ring_close(st->video_ring);
@@ -356,17 +392,19 @@ static void push_loop(rsp_state_t *st)
 					st->frame_buf_size = mfs;
 				}
 				st->video_codec = vhdr->codec;
-				st->video_read_seq = 0;
+				/* After the newest frame, which may be from long before */
+				st->video_read_seq = vhdr->write_seq + 1;
 				st->params.ready = false;
 				st->header_sent = false;
+				st->video_ts_resume = true;
 				video_idle = 0;
 				last_video_ws = 0;
 				if (st->net_mode) {
 					/* New producer, new GOP phase: rejoin
 					 * on a keyframe. */
 					st->net.wait_key = true;
-					rss_ring_request_idr(st->video_ring);
 				}
+				rss_ring_request_idr(st->video_ring);
 				RSS_DEBUG("video ring reconnected (%s%s)", st->video_ring_name,
 					  st->use_zerocopy ? ", zero-copy" : "");
 			} else {
@@ -395,6 +433,14 @@ static void push_loop(rsp_state_t *st)
 		if (ret == RSS_EOVERFLOW) {
 			rss_ring_request_idr(st->video_ring);
 			st->frames_dropped++;
+			/* Not a lap if RVD was killed and the next one recreated the
+			 * ring: then this handle overflows for good. */
+			if (rsp_ring_recreated(st->video_ring)) {
+				RSS_INFO("video ring recreated, reopening (%s)",
+					 st->video_ring_name);
+				rss_ring_close(st->video_ring);
+				st->video_ring = NULL;
+			}
 			continue;
 		}
 		if (ret == -ENOSPC) {
@@ -490,11 +536,25 @@ static void push_loop(rsp_state_t *st)
 			continue;
 
 		/* Compute RTMP timestamp (ms relative to stream start) */
+		int64_t captured_us =
+			rsp_capture_us(st->video_ring, meta.timestamp, rss_timestamp_us());
+		if (st->video_ts_resume && st->rtmp.video_ts_set) {
+			/* A new RVD's clock begins anew: go on from the last time
+			 * sent, by the time that passed */
+			int64_t passed = captured_us - st->video_capture_us;
+			if (passed < 1000)
+				passed = 1000;
+			st->rtmp.video_ts_base = (uint32_t)(meta.timestamp / 1000) - st->video_ts -
+						 (uint32_t)(passed / 1000);
+		}
+		st->video_ts_resume = false;
 		if (!st->rtmp.video_ts_set) {
 			st->rtmp.video_ts_base = (uint32_t)(meta.timestamp / 1000);
 			st->rtmp.video_ts_set = true;
 		}
 		uint32_t v_ts = (uint32_t)(meta.timestamp / 1000) - st->rtmp.video_ts_base;
+		st->video_ts = v_ts;
+		st->video_capture_us = captured_us;
 
 		int video_codec = (st->video_codec == 1) ? RSP_FLV_VIDEO_H265 : RSP_FLV_VIDEO_H264;
 		if (rsp_rtmp_send_video(&st->rtmp, st->avcc_buf, (uint32_t)avcc_len, v_ts,

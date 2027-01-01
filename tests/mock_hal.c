@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#include <pthread.h>
 #include <time.h>
 #include <raptor_hal.h>
 
@@ -110,6 +111,15 @@ static int64_t mock_mono_us(void)
 	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+/* RSS_MOCK_CLOCK_PERCENT: a media clock that runs fast (or slow) against the
+ * system's, as the SDK's does by a few ppm */
+static int64_t mock_media_us(void)
+{
+	const char *v = getenv("RSS_MOCK_CLOCK_PERCENT");
+	int64_t us = mock_mono_us() - mock_epoch_us;
+	return v ? us * atoi(v) / 100 : us;
+}
+
 static int mock_init(void *ctx, const rss_multi_sensor_config_t *cfg)
 {
 	(void)ctx;
@@ -128,7 +138,7 @@ static int mock_sys_get_timestamp(void *ctx, int64_t *ts)
 	(void)ctx;
 	if (!ts)
 		return RSS_ERR_INVAL;
-	*ts = mock_mono_us() - mock_epoch_us;
+	*ts = mock_media_us();
 	return RSS_OK;
 }
 
@@ -424,7 +434,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 	frame->nals = ch->nals;
 	frame->nal_count = nal_idx;
 	frame->codec = ch->cfg.codec;
-	frame->timestamp = mock_mono_us() - mock_epoch_us;
+	frame->timestamp = mock_media_us();
 	frame->seq = ch->frame_seq;
 	frame->is_key = is_key;
 
@@ -783,18 +793,35 @@ static const rss_hal_caps_t mock_caps = {
 	.has_bcsh_hue = true,
 };
 
-/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do */
+/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do.
+ * RSS_MOCK_FRAMESOURCE=1: report framesources, as every Ingenic HAL does: rvd
+ * then builds its pipeline, and [ring] refmode gets its frame region. */
+static rss_hal_caps_t switched_caps;
+static bool caps_switched;
+
+static void switch_caps(void)
+{
+	bool isp_osd = getenv("RSS_MOCK_ISP_OSD") != NULL;
+	bool framesource = getenv("RSS_MOCK_FRAMESOURCE") != NULL;
+
+	switched_caps = mock_caps;
+	if (isp_osd) {
+		switched_caps.has_isp_osd = true;
+		switched_caps.max_isp_osd_regions = 8;
+	}
+	if (framesource)
+		switched_caps.has_framesource = true;
+	caps_switched = isp_osd || framesource;
+}
+
 static const rss_hal_caps_t *mock_get_caps(void *ctx)
 {
-	(void)ctx;
-	static rss_hal_caps_t with_isp_osd;
+	/* rvd's encoder threads ask too */
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	if (!getenv("RSS_MOCK_ISP_OSD"))
-		return &mock_caps;
-	with_isp_osd = mock_caps;
-	with_isp_osd.has_isp_osd = true;
-	with_isp_osd.max_isp_osd_regions = 8;
-	return &with_isp_osd;
+	(void)ctx;
+	pthread_once(&once, switch_caps);
+	return caps_switched ? &switched_caps : &mock_caps;
 }
 
 /* ── Static ops table ── */

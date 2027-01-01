@@ -62,6 +62,9 @@ typedef struct {
 
 	/* RTMP connection */
 	rsp_rtmp_t rtmp;
+	uint32_t video_ts;	  /* the last one sent over RTMP */
+	int64_t video_capture_us; /* when its frame was captured */
+	bool video_ts_resume;	  /* the video ring was reopened since */
 	bool header_sent;
 
 	/* RTP-over-UDP mode (url = udp://host:port); video only */
