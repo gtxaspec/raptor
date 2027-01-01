@@ -23,6 +23,14 @@ PIDS=()
 pass() { echo "  PASS  $1"; PASS=$((PASS + 1)); }
 fail() { echo "  FAIL  $1"; FAIL=$((FAIL + 1)); }
 skip() { echo "  SKIP  $1"; SKIP=$((SKIP + 1)); }
+no_reports() { # log [which]
+	if grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer\|\(WARNING\|ERROR\): ThreadSanitizer" "$1"; then
+		fail "sanitizer report${2:-}"
+		grep -A20 "Sanitizer\|runtime error" "$1" | head -40
+	else
+		pass "no sanitizer reports${2:-}"
+	fi
+}
 
 cleanup() {
 	for p in "${PIDS[@]}"; do
@@ -201,12 +209,7 @@ kill "$RCD_PID"
 wait "$RCD_PID" 2> /dev/null
 RC=$?
 [ $RC -eq 0 ] && pass "rcd exits cleanly" || fail "rcd exit status $RC"
-if grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer\|WARNING: ThreadSanitizer" "$WORK/rcd.log"; then
-	fail "sanitizer report"
-	grep -A20 "Sanitizer\|runtime error" "$WORK/rcd.log" | head -40
-else
-	pass "no sanitizer reports"
-fi
+no_reports "$WORK/rcd.log"
 
 # modules that report hostile stream info: a frame rate of 2000000 used to
 # divide by zero in the sequence tracker; a size of 7680x99999 went into the
@@ -254,7 +257,7 @@ grep -q "camera2: main stream: unusable size 7680x99999" "$WORK/hostile.log" && 
 [ ! -e /dev/shm/rss_ring_s2_main ] && pass "no ring for the refused stream" || fail "ring created for the refused stream"
 kill "$HOSTILE_PID"
 wait "$HOSTILE_PID" 2> /dev/null
-grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" "$WORK/hostile.log" && fail "sanitizer report (hostile)" || pass "no sanitizer reports (hostile)"
+no_reports "$WORK/hostile.log" " (hostile)"
 
 # a camera that streams and drops again and again may cut the shared supply
 # only at growing intervals (power_gpio 99999 does not exist: the writes fail
@@ -305,7 +308,7 @@ grep -q "power cycle refused (.*); next one allowed in [0-9]* s" "$WORK/churn.lo
 	pass "refusal says when the next cycle is allowed" || fail "refusal message"
 kill "$CHURN_PID"
 wait "$CHURN_PID" 2> /dev/null
-grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" "$WORK/churn.log" && fail "sanitizer report (churn)" || pass "no sanitizer reports (churn)"
+no_reports "$WORK/churn.log" " (churn)"
 
 echo "=== Results: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ $FAIL -eq 0 ]
