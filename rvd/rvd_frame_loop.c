@@ -215,16 +215,20 @@ void *rvd_encoder_thread(void *arg)
 					continue;
 				}
 				start_errors = 0;
+				/* The single-buffer fallback check times "no frames
+				 * yet" from here, not from rvd_stream_start: an
+				 * on-demand ring may wait hours for its first reader,
+				 * and privacy may hold a stream without OSD as long.
+				 * Stored before enabled, which is what that check
+				 * looks at first: the other way round it finds a
+				 * running stream with the time of an earlier start. */
+				atomic_store(&s->enc_start_ms,
+					     (uint32_t)(rss_timestamp_us() / 1000));
 				s->enabled = true;
 				/* A video consumer arriving mid-GOP would otherwise
 				 * wait up to a GOP for its first decodable frame. */
 				if (!s->is_jpeg)
 					RSS_HAL_CALL(st->ops, enc_request_idr, st->hal_ctx, s->chn);
-				/* The single-buffer fallback check times "no frames
-				 * yet" from here, not from rvd_stream_start: an
-				 * on-demand ring may wait hours for its first reader. */
-				atomic_store(&s->demand_start_ms,
-					     (uint32_t)(rss_timestamp_us() / 1000));
 				RSS_DEBUG("%s chn %d: started (%u consumers)",
 					  s->is_jpeg ? "jpeg" : "video", s->chn,
 					  rss_ring_reader_count(s->ring));
@@ -581,11 +585,10 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 				if (s->is_jpeg || !s->enabled || !s->ring || !s->nr_vbs_auto ||
 				    s->vbs_fallback_tried || s->fs_cfg.nr_vbs <= 1)
 					continue;
-				if (vbs_now - s->started_us < 6000000 && !s->fs_enable_failed)
-					continue;
-				if (s->on_demand &&
-				    (uint32_t)(vbs_now / 1000) - atomic_load(&s->demand_start_ms) <
-					    6000)
+				/* Signed: the encoder may have started after vbs_now */
+				if ((int32_t)((uint32_t)(vbs_now / 1000) -
+					      atomic_load(&s->enc_start_ms)) < 6000 &&
+				    !s->fs_enable_failed)
 					continue;
 				if (rss_ring_get_header(s->ring)->write_seq != 0)
 					continue;

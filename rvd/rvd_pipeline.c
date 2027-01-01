@@ -2249,6 +2249,7 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 	rvd_stream_t *s = &st->streams[idx];
 
 	s->started_us = rss_timestamp_us();
+	atomic_store(&s->enc_start_ms, (uint32_t)(s->started_us / 1000));
 	s->fs_enable_failed = false;
 
 	/* JPEG on-demand: don't enable FS (shares with video) or start

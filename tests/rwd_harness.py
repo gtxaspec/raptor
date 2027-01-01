@@ -732,6 +732,168 @@ def scenario_missing_cert():
     check("missing certificate: the reason is logged", "DTLS init failed" in text, text[-300:])
 
 
+def scenario_old_region():
+    """With [ring] refmode the frames are in /dev/shm/rss_enc_<ring>, and rvd
+    makes that file anew when it restarts an encoder. A reader that keeps the
+    old one mapped keeps its memory from the system."""
+    print("rvd's old frame regions are not kept without a viewer")
+    cert, key, fp = make_cert("peer-region")
+    conf = os.path.join(WORK, "region.conf")
+    log = os.path.join(WORK, "region.rwd.log")
+    with open(conf, "w") as f:
+        f.write("[sensor]\nmodel = gc2053\nname = gc2053\ni2c_addr = 0x37\n\n"
+                "[stream0]\nwidth = 1920\nheight = 1080\nfps = 25\nbitrate = 2000000\n"
+                "codec = h264\ngop = 500\n\n"
+                "[stream1]\nwidth = 640\nheight = 360\nfps = 25\nbitrate = 500000\n"
+                "codec = h264\ngop = 500\n\n"
+                "[ring]\nrefmode = true\n\n"
+                "[webrtc]\nenabled = true\nudp_port = %d\nhttp_port = %d\nmax_clients = 2\n"
+                "cert = %s\nkey = %s\nlocal_ip = 127.0.0.1\nhttps = false\n\n"
+                "[log]\nlevel = debug\n" % (UDP_PORT, HTTP_PORT, cert, key))
+    env = dict(os.environ, RSS_MOCK_FRAMESOURCE="1",
+               ASAN_OPTIONS="abort_on_error=0:detect_leaks=1:halt_on_error=1")
+    procs = {}
+    ports = iter(range(40001, 40100, 10))
+
+    def start(name, out):
+        procs[name] = subprocess.Popen([os.path.join(OUT, name), "-c", conf, "-f", "-d"],
+                                       stdout=out, stderr=subprocess.STDOUT, env=env)
+
+    def text():
+        with open(log, errors="replace") as f:
+            return f.read()
+
+    def wait_for(cond, timeout=10):
+        end = time.time() + timeout
+        while not cond() and time.time() < end:
+            time.sleep(0.05)
+        return cond()
+
+    def regions():
+        """The frame regions rwd has mapped: (current, deleted)"""
+        with open("/proc/%d/maps" % procs["rwd"].pid) as f:
+            maps = [line for line in f if "/rss_enc_" in line]
+        old = sum("(deleted)" in line for line in maps)
+        return len(maps) - old, old
+
+    def region_files():
+        return {os.stat("/dev/shm/" + f).st_ino for f in os.listdir("/dev/shm")
+                if f.startswith("rss_enc_")}
+
+    def replaced(act):
+        """Do act(), and wait until both region files are new ones"""
+        before = region_files()
+        act()
+        return wait_for(lambda: len(region_files() - before) == 2
+                        and not region_files() & before, 20)
+
+    def rvd_ctl(*cmd):
+        sh("timeout", "20", os.path.join(OUT, "raptorctl"), "rvd", *cmd)
+
+    def restart():
+        return replaced(lambda: rvd_ctl("osd-restart"))
+
+    def next_rvd(stop):
+        def act():
+            stop(procs["rvd"])
+            procs["rvd"].wait()
+            start("rvd", rvd_log)
+        return replaced(act)
+
+    def viewer(stream, until_rtp=True):
+        st, hdrs, body = http_request("POST", "/whip?stream=%d" % stream, offer(fp=fp))
+        if st != 201:
+            return 0
+        info = {"ufrag": re.search(r"a=ice-ufrag:(\S+)", body).group(1),
+                "pwd": re.search(r"a=ice-pwd:(\S+)", body).group(1)}
+        rtp = dtls_peer(info, cert, key, 15, next(ports), until_rtp)
+        http_request("DELETE", "/whip/" + hdrs["location"].rsplit("/", 1)[1])
+        return rtp
+
+    def watch():
+        """A viewer of main who stays 15 seconds, and whether they have video"""
+        seen = len(text())
+        t = threading.Thread(target=viewer, args=(0, False))
+        t.start()
+        return t, wait_for(lambda: "client[0] keyframe" in text()[seen:])
+
+    rvd_log = open(os.path.join(WORK, "region.rvd.log"), "w")
+    rwd_log = open(log, "w")
+    try:
+        start("rvd", rvd_log)
+        wait_for(lambda: os.path.exists("/dev/shm/rss_ring_sub"), 20)
+        start("rwd", rwd_log)
+        wait_for(lambda: "video reader[1] started" in text(), 20)
+        check("nobody watches: no region mapped", wait_for(lambda: regions() == (0, 0)),
+              "%d current, %d old" % regions())
+        done = restart()
+        check("encoder restart: no old region mapped",
+              done and wait_for(lambda: regions() == (0, 0), 3),
+              "restarted: %s, %d current, %d old" % ((done,) + regions()))
+
+        # The keyframe interval is 20 s: these need the one they ask for, the
+        # second and third within the two seconds between a reader's requests
+        took = []
+        for stream in (0, 1, 0, 0):
+            t0 = time.time()
+            rtp = viewer(stream)
+            took.append(round(time.time() - t0, 1) if rtp > 0 else None)
+        check("viewers who come later have video at once",
+              None not in took and max(took) < 6, "first packet after %s s" % took)
+        check("the viewers have left: no region mapped", wait_for(lambda: regions() == (0, 0)),
+              "%d current, %d old" % regions())
+
+        t, video = watch()
+        watched = regions()
+        done = restart()
+        alone = wait_for(lambda: regions() == (1, 0), 5)
+        check("a viewer on main across a restart: main's new region alone is mapped",
+              video and watched == (1, 0) and done and alone,
+              "video: %s, restarted: %s, before %s, after %s" % (video, done, watched, regions()))
+        t.join()
+
+        # rwd sees H.265 with one viewer, and H.264 with the next
+        rvd_ctl("set-codec", "0", "h265")
+        viewer(0)
+        rvd_ctl("set-codec", "0", "h264")
+        rtp = viewer(0)
+        check("a codec that changed while nobody watched: the next viewer has video",
+              rtp > 0 and "disconnecting WebRTC client" not in text(), "rtp=%s" % rtp)
+
+        for how, stop in (("killed", subprocess.Popen.kill),
+                          ("stopped", subprocess.Popen.terminate)):
+            done = next_rvd(stop)
+            rtp = viewer(0)
+            check("rvd %s and started again: the next viewer has video" % how,
+                  done and rtp > 0, "started: %s, rtp=%s" % (done, rtp))
+
+        t, video = watch()
+        with open(conf) as f:
+            was = f.read()
+        with open(conf, "w") as f:
+            f.write(was.replace("codec = h264", "codec = h265", 1))
+        done = next_rvd(subprocess.Popen.terminate)
+        check("rvd comes back with another codec: the viewer who watches is disconnected",
+              video and done and wait_for(lambda: "disconnecting WebRTC client" in text()),
+              "video: %s, started: %s" % (video, done))
+        t.join()
+        check("rwd and rvd run on", all(p.poll() is None for p in procs.values()), text()[-600:])
+    finally:
+        for p in procs.values():
+            p.terminate()
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        rvd_log.close()
+        rwd_log.close()
+    with open(rvd_log.name, errors="replace") as f:
+        logs = text() + f.read()
+    check("rvd's old regions: no sanitizer report", "ERROR: AddressSanitizer" not in logs,
+          logs[-600:])
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     cert, key, _ = make_cert("tracker")
@@ -743,6 +905,8 @@ def main():
     for sc in (scenario_wt_auth, scenario_wt_nul, scenario_wt_tls, scenario_wt_race):
         if only == [""] or sc.__name__[9:] in only:
             sc(cert, key)
+    if only == [""] or "old_region" in only:
+        scenario_old_region()
     print("%d passed, %d failed" % (PASS, len(FAILED)))
     for f in FAILED:
         print("  failed: " + f)

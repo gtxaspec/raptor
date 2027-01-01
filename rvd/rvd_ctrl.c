@@ -1619,7 +1619,8 @@ static bool extras_step_aside(rvd_state_t *st)
 }
 
 /*
- * Rebuild extra stream `chn` as `want` (its config with a change applied):
+ * Rebuild extra stream `chn` as `enc` and `fs` (copies of its config with a
+ * change applied, not its slot, which is cleared on the way):
  * every extra comes down, the change goes into its saved copy, and all
  * attach again. If it no longer fits, the old config goes back and they
  * attach once more. Callers find the stream again through its saved
@@ -1627,8 +1628,8 @@ static bool extras_step_aside(rvd_state_t *st)
  * an extra before it dropped out. Returns 0, or the response length of
  * the error written (-1 with no response buffer).
  */
-static int extra_rebuild(rvd_state_t *st, int chn, const rvd_stream_t *want, char *resp,
-			 int resp_size)
+static int extra_rebuild(rvd_state_t *st, int chn, const rss_video_config_t *enc,
+			 const rss_fs_config_t *fs, char *resp, int resp_size)
 {
 	int slot = st->streams[chn].extra_slot;
 	rvd_stream_t *x = &st->extra_saved[slot];
@@ -1638,8 +1639,8 @@ static int extra_rebuild(rvd_state_t *st, int chn, const rvd_stream_t *want, cha
 	rvd_extra_detach(st);
 	old_enc = x->enc_cfg;
 	old_fs = x->fs_cfg;
-	x->enc_cfg = want->enc_cfg;
-	x->fs_cfg = want->fs_cfg;
+	x->enc_cfg = *enc;
+	x->fs_cfg = *fs;
 	rvd_extra_attach(st);
 	if (rvd_extra_index(st, slot) >= 0)
 		return 0;
@@ -1662,8 +1663,9 @@ static int do_stream_restart_ex(rvd_state_t *st, int chn, char *resp, int resp_s
 				bool recreate_fs)
 {
 	if (st->streams[chn].is_extra) {
-		rvd_stream_t want = st->streams[chn];
-		return extra_rebuild(st, chn, &want, resp, resp_size);
+		rss_video_config_t enc = st->streams[chn].enc_cfg;
+		rss_fs_config_t fs = st->streams[chn].fs_cfg;
+		return extra_rebuild(st, chn, &enc, &fs, resp, resp_size);
 	}
 	bool extras_off = extras_step_aside(st);
 	int ret = do_stream_restart_core(st, chn, resp, resp_size, recreate_fs);
@@ -1883,18 +1885,19 @@ static int extra_set_resolution(rvd_state_t *st, int chn, int w, int h, char *re
 	if (w > (int)mfs->width || h > (int)mfs->height)
 		return rss_ctrl_resp_error(resp, resp_size, "can't be larger than main");
 
-	rvd_stream_t want = st->streams[chn];
-	int slot = want.extra_slot;
-	want.enc_cfg.width = w;
-	want.enc_cfg.height = h;
-	want.fs_cfg.width = w;
-	want.fs_cfg.height = h;
-	want.fs_cfg.scaler.enable = (w != (int)mfs->width || h != (int)mfs->height);
-	want.fs_cfg.scaler.out_width = w;
-	want.fs_cfg.scaler.out_height = h;
-	RSS_INFO("set-resolution: [%s] (channel %d) → %dx%d", want.cfg_sect, chn, w, h);
+	rss_video_config_t enc = st->streams[chn].enc_cfg;
+	rss_fs_config_t fs = st->streams[chn].fs_cfg;
+	int slot = st->streams[chn].extra_slot;
+	enc.width = w;
+	enc.height = h;
+	fs.width = w;
+	fs.height = h;
+	fs.scaler.enable = (w != (int)mfs->width || h != (int)mfs->height);
+	fs.scaler.out_width = w;
+	fs.scaler.out_height = h;
+	RSS_INFO("set-resolution: [%s] (channel %d) → %dx%d", st->streams[chn].cfg_sect, chn, w, h);
 
-	int vret = extra_rebuild(st, chn, &want, resp, resp_size);
+	int vret = extra_rebuild(st, chn, &enc, &fs, resp, resp_size);
 	if (vret != 0)
 		return vret;
 	rss_config_set_int(st->cfg, st->extra_saved[slot].cfg_sect, "width", w);
@@ -2057,11 +2060,13 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		if (st->streams[chn].is_extra) {
 			/* extra_rebuild restores the old codec itself on failure */
-			rvd_stream_t want = st->streams[chn];
-			int slot = want.extra_slot;
-			want.enc_cfg.codec = codec;
-			RSS_INFO("set-codec: [%s] (channel %d) → %s", want.cfg_sect, chn, val);
-			vret = extra_rebuild(st, chn, &want, resp, resp_size);
+			rss_video_config_t enc = st->streams[chn].enc_cfg;
+			rss_fs_config_t fs = st->streams[chn].fs_cfg;
+			int slot = st->streams[chn].extra_slot;
+			enc.codec = codec;
+			RSS_INFO("set-codec: [%s] (channel %d) → %s", st->streams[chn].cfg_sect,
+				 chn, val);
+			vret = extra_rebuild(st, chn, &enc, &fs, resp, resp_size);
 			if (vret > 0)
 				return vret;
 			rss_config_set_str(st->cfg, st->extra_saved[slot].cfg_sect, "codec", val);

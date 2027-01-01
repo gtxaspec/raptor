@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#include <pthread.h>
 #include <time.h>
 #include <raptor_hal.h>
 
@@ -153,6 +154,14 @@ static int mock_ok(void *ctx, ...)
 static int mock_enc_request_idr(void *ctx, int chn)
 {
 	rss_hal_ctx_t *hal = ctx;
+	/* RSS_MOCK_IDR_DELAY=<chn>:<ms>  the call takes that long on channel <chn> */
+	const char *v = getenv("RSS_MOCK_IDR_DELAY");
+	const char *colon = v ? strchr(v, ':') : NULL;
+	if (colon && atoi(v) == chn) {
+		int ms = atoi(colon + 1);
+		struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+		nanosleep(&ts, NULL);
+	}
 	if (hal && chn >= 0 && chn < MOCK_MAX_CHANNELS)
 		atomic_store(&hal->channels[chn].force_idr, true);
 	fprintf(stderr, "mock: enc_request_idr chn=%d\n", chn);
@@ -783,18 +792,35 @@ static const rss_hal_caps_t mock_caps = {
 	.has_bcsh_hue = true,
 };
 
-/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do */
+/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do.
+ * RSS_MOCK_FRAMESOURCE=1: report framesources, as every Ingenic HAL does: rvd
+ * then builds its pipeline, and [ring] refmode gets its frame region. */
+static rss_hal_caps_t switched_caps;
+static bool caps_switched;
+
+static void switch_caps(void)
+{
+	bool isp_osd = getenv("RSS_MOCK_ISP_OSD") != NULL;
+	bool framesource = getenv("RSS_MOCK_FRAMESOURCE") != NULL;
+
+	switched_caps = mock_caps;
+	if (isp_osd) {
+		switched_caps.has_isp_osd = true;
+		switched_caps.max_isp_osd_regions = 8;
+	}
+	if (framesource)
+		switched_caps.has_framesource = true;
+	caps_switched = isp_osd || framesource;
+}
+
 static const rss_hal_caps_t *mock_get_caps(void *ctx)
 {
-	(void)ctx;
-	static rss_hal_caps_t with_isp_osd;
+	/* rvd's encoder threads ask too */
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	if (!getenv("RSS_MOCK_ISP_OSD"))
-		return &mock_caps;
-	with_isp_osd = mock_caps;
-	with_isp_osd.has_isp_osd = true;
-	with_isp_osd.max_isp_osd_regions = 8;
-	return &with_isp_osd;
+	(void)ctx;
+	pthread_once(&once, switch_caps);
+	return caps_switched ? &switched_caps : &mock_caps;
 }
 
 /* ── Static ops table ── */

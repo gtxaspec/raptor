@@ -75,11 +75,16 @@ WEBRTC_HTTP=28556
 WEBRTC_UDP=28445
 SRT_PORT=29000
 
+# The config below asks for [ring] refmode. rvd makes a frame region only with
+# a framesource pipeline, which the mock HAL reports on request.
+export RSS_MOCK_FRAMESOURCE=1
+
 mkdir -p "$LOG" "$LOG/rec"
 cat > "$LOG/test.conf" << CONF
 [sensor]
 model = gc2053
 name = gc2053
+i2c_addr = 0x37
 
 [stream0]
 width = 1920
@@ -162,7 +167,7 @@ start_stack() { # start_stack <suffix> [preload]
     mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
     [ -w /var/run/rss ] || { echo "  FAIL  /var/run/rss is not writable: no daemon can open its socket"; exit 1; }
     rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null || true
-    rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null || true
+    rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* /dev/shm/rss_enc_* 2>/dev/null || true
     "$OUT/create_rings" --skip-video > "$LOG/rings-$sfx.log" 2>&1 &
     RINGS_PID=$!
     sleep 1
@@ -177,6 +182,13 @@ start_stack() { # start_stack <suffix> [preload]
         sleep 0.3
     done
     sleep 2
+}
+
+# The listeners come up without rvd. Look at the end of a pass, and at the
+# process too: an rvd that died leaves its frame region behind.
+check_rvd() {
+    check "rvd still runs, main in refmode" "no rvd or no frame region" \
+        sh -c "pgrep -f '^$OUT/rvd ' && test -s /dev/shm/rss_enc_main"
 }
 
 # A host booted with ipv6.disable=1 (some cloud VMs) has no IPv6 at all, not
@@ -205,6 +217,7 @@ else
     skip "dual-stack listeners and ::1" "this host has no IPv6 (ipv6.disable=1?)"
 fi
 
+check_rvd
 cleanup
 
 echo "=== pass 2: simulated IPv6-less kernel (EAFNOSUPPORT shim) ==="
@@ -230,6 +243,7 @@ check "rsr rebinds v4 and says so" "no SRT fallback log" \
 check "rsr SRT listening on v4 UDP" "no v4 udp listener" \
     sh -c "ss -lun | grep -q '0.0.0.0:$SRT_PORT'"
 
+check_rvd
 cleanup
 trap - EXIT
 
