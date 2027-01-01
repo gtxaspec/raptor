@@ -167,6 +167,21 @@ static void *mock_null_ptr(void *ctx, ...)
 
 /* ── Encoder: per-channel operations ── */
 
+/* What the OSD and ISP calls below do to the picture of a stream */
+static _Atomic bool mock_sensor_ran, mock_covered[MOCK_MAX_CHANNELS]; /* by a cover or a mask */
+static _Atomic int mock_mask_late;  /* frames of main until its mask is drawn */
+static _Atomic int mock_main_width; /* tells main's snapshots from the others */
+
+/* A covered frame is filled with 0x11 instead */
+static int mock_fill(int chn, int scene)
+{
+	if (chn == 0 && mock_mask_late > 0) {
+		mock_mask_late--;
+		return scene;
+	}
+	return mock_covered[chn] ? 0x11 : scene;
+}
+
 /*
  * RSS_MOCK_ENC_CREATE_FAIL=<chn>[:<max_pixels>]  channel <chn> can't be
  * created (-ENOMEM, as the IMP encoder answers when rmem runs out), or only
@@ -195,6 +210,8 @@ static int mock_enc_create_channel(void *ctx, int chn, const rss_video_config_t 
 
 	mock_channel_t *ch = &hal->channels[chn];
 	ch->cfg = *cfg;
+	if (chn == 0)
+		mock_main_width = cfg->width;
 	ch->frame_seq = 0;
 	ch->active = true;
 	if (getenv("RSS_MOCK_TRACE_ENC"))
@@ -303,6 +320,9 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 		if (sizeof(fake_jpeg) > dest_cap)
 			return -ENOSPC;
 		memcpy(dest, fake_jpeg, sizeof(fake_jpeg));
+		/* A snapshot of main says by its density whether the scene is in it */
+		if (ch->cfg.width == mock_main_width && (!mock_covered[0] || mock_mask_late > 0))
+			dest[15] = 0xAB;
 		ch->nals[nal_idx++] = (rss_nal_unit_t){
 			.data = dest,
 			.length = sizeof(fake_jpeg),
@@ -345,7 +365,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 		uint32_t fill = 2048;
 		if (pos + fill > dest_cap)
 			fill = dest_cap - pos;
-		memset(dest + pos, 0xAB, fill);
+		memset(dest + pos, mock_fill(chn, 0xAB), fill);
 		pos += fill;
 		ch->nals[nal_idx - 1].frame_end = false;
 		/* reuse last slot for IDR - need MOCK_NAL_MAX >= 4 */
@@ -382,7 +402,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 		uint32_t fill = 16384;
 		if (pos + fill > dest_cap)
 			fill = dest_cap - pos;
-		memset(dest + pos, 0xAB, fill);
+		memset(dest + pos, mock_fill(chn, 0xAB), fill);
 		pos += fill;
 		ch->nals[nal_idx++] = (rss_nal_unit_t){
 			.data = dest + idr_start,
@@ -396,7 +416,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 		uint32_t fill = 256;
 		if (pos + fill > dest_cap)
 			fill = dest_cap - pos;
-		memset(dest + pos, 0xCD, fill);
+		memset(dest + pos, mock_fill(chn, 0xCD), fill);
 		pos += fill;
 		ch->nals[nal_idx++] = (rss_nal_unit_t){
 			.data = dest,
@@ -410,7 +430,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 		uint32_t fill = 256;
 		if (pos + fill > dest_cap)
 			fill = dest_cap - pos;
-		memset(dest + pos, 0xCD, fill);
+		memset(dest + pos, mock_fill(chn, 0xCD), fill);
 		pos += fill;
 		ch->nals[nal_idx++] = (rss_nal_unit_t){
 			.data = dest,
@@ -569,12 +589,36 @@ static int mock_enc_get_jpeg_qp(void *ctx, int chn, int *qp)
 
 /* ── OSD ── */
 
+#define MOCK_MAX_REGIONS 256
+static bool mock_is_cover[MOCK_MAX_REGIONS];
+
 static int mock_osd_create_region(void *ctx, int *handle, const rss_osd_region_t *attr)
 {
 	(void)ctx;
-	(void)attr;
 	static int next_handle = 0;
+	if (next_handle < MOCK_MAX_REGIONS)
+		mock_is_cover[next_handle] = attr && attr->type == RSS_OSD_COVER;
 	*handle = next_handle++;
+	return RSS_OK;
+}
+
+static int mock_osd_show_region(void *ctx, int handle, int grp, int show, int layer)
+{
+	(void)ctx;
+	(void)layer;
+	if (handle >= 0 && handle < MOCK_MAX_REGIONS && mock_is_cover[handle] && grp >= 0 &&
+	    grp < MOCK_MAX_CHANNELS)
+		mock_covered[grp] = show;
+	return RSS_OK;
+}
+
+/* RSS_MOCK_TRACE_COVER=1: say whether a stream is covered when its encoder starts */
+static int mock_enc_start(void *ctx, int chn)
+{
+	(void)ctx;
+	if (chn >= 0 && chn < MOCK_MAX_CHANNELS && getenv("RSS_MOCK_TRACE_COVER"))
+		fprintf(stderr, "mock: encoder %d starts %s\n", chn,
+			mock_covered[chn] ? "covered" : "open");
 	return RSS_OK;
 }
 
@@ -788,18 +832,57 @@ static const rss_hal_caps_t mock_caps = {
 	.has_bcsh_hue = true,
 };
 
-/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do */
+/* What get_caps answers, filled once by rss_hal_create: the encoder threads
+ * read it.
+ * RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do
+ * RSS_MOCK_FRAMESOURCE=1: report a framesource, so that rvd builds the whole
+ * chain of a stream, its OSD included */
+static rss_hal_caps_t mock_caps_now;
+
+static void mock_caps_fill(void)
+{
+	mock_caps_now = mock_caps;
+	if (getenv("RSS_MOCK_ISP_OSD")) {
+		mock_caps_now.has_isp_osd = true;
+		mock_caps_now.max_isp_osd_regions = 8;
+	}
+	if (getenv("RSS_MOCK_FRAMESOURCE"))
+		mock_caps_now.has_framesource = true;
+}
+
 static const rss_hal_caps_t *mock_get_caps(void *ctx)
 {
 	(void)ctx;
-	static rss_hal_caps_t with_isp_osd;
+	return &mock_caps_now;
+}
 
-	if (!getenv("RSS_MOCK_ISP_OSD"))
-		return &mock_caps;
-	with_isp_osd = mock_caps;
-	with_isp_osd.has_isp_osd = true;
-	with_isp_osd.max_isp_osd_regions = 8;
-	return &with_isp_osd;
+/* A mask set before the sensor has run is lost, as on a T41, and one that is set is
+ * drawn two frames late, as on a T23. */
+static int mock_fs_enable(void *ctx, int chn)
+{
+	(void)ctx;
+	(void)chn;
+	mock_sensor_ran = true;
+	return 0;
+}
+
+static int mock_isp_osd_set_mask(void *ctx, int sensor, int chx, int pinum, int enable, int x,
+				 int y, int w, int h, uint32_t color)
+{
+	(void)ctx;
+	(void)chx;
+	(void)pinum;
+	(void)x;
+	(void)y;
+	(void)w;
+	(void)h;
+	(void)color;
+	if (sensor == 0 && mock_sensor_ran) {
+		if (enable && !mock_covered[0])
+			mock_mask_late = 2;
+		mock_covered[0] = enable;
+	}
+	return 0;
 }
 
 /* ── Static ops table ── */
@@ -816,7 +899,7 @@ static const rss_hal_ops_t mock_ops = {
 	/* Framesource */
 	.fs_create_channel = (void *)mock_fs_create_channel,
 	.fs_destroy_channel = (void *)mock_ok,
-	.fs_enable_channel = (void *)mock_ok,
+	.fs_enable_channel = mock_fs_enable,
 	.fs_disable_channel = (void *)mock_ok,
 	.fs_set_fifo = (void *)mock_ok,
 	.fs_snap_frame = mock_fs_snap_frame,
@@ -829,7 +912,8 @@ static const rss_hal_ops_t mock_ops = {
 	.enc_destroy_channel = (void *)mock_ok,
 	.enc_register_channel = (void *)mock_ok,
 	.enc_unregister_channel = (void *)mock_ok,
-	.enc_start = (void *)mock_ok,
+	.enc_start = mock_enc_start,
+	.isp_osd_set_mask = mock_isp_osd_set_mask,
 	.enc_stop = (void *)mock_ok,
 	.enc_poll = mock_enc_poll,
 	.enc_get_frame = mock_enc_get_frame,
@@ -968,7 +1052,7 @@ static const rss_hal_ops_t mock_ops = {
 	.osd_unregister_region = (void *)mock_ok,
 	.osd_set_region_attr = (void *)mock_ok,
 	.osd_update_region_data = (void *)mock_ok,
-	.osd_show_region = (void *)mock_ok,
+	.osd_show_region = mock_osd_show_region,
 	.osd_start = (void *)mock_ok,
 	.osd_stop = (void *)mock_ok,
 
@@ -1046,6 +1130,7 @@ static const rss_hal_ops_t mock_ops = {
 rss_hal_ctx_t *rss_hal_create(void)
 {
 	rss_hal_ctx_t *ctx = calloc(1, sizeof(*ctx));
+	mock_caps_fill();
 	if (ctx)
 		ctx->ops = &mock_ops;
 	return ctx;
