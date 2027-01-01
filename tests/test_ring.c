@@ -647,6 +647,46 @@ TEST ring_stale_detection(void)
 	PASS();
 }
 
+/* The readers ask with a peek past the end whether their ring was recreated in
+ * the same file, as after a killed producer. */
+TEST ring_peek_past_end_tells_recreated(void)
+{
+	rss_ring_t *w = make_ring("test_recreated", 4, 4096);
+	ASSERT(w);
+	rss_ring_t *rd = rss_ring_open("test_recreated");
+	ASSERT(rd);
+
+	uint64_t past = UINT64_MAX;
+	const uint8_t *data;
+	uint32_t len;
+	uint8_t frame[64] = {0};
+
+	/* A live ring: empty, then lapped. */
+	ASSERT_EQ(-EAGAIN, rss_ring_peek(rd, &past, &data, &len, NULL));
+	for (int i = 0; i < 20; i++)
+		publish_frame(w, frame, sizeof(frame), i, 1, true);
+	ASSERT_EQ(-EAGAIN, rss_ring_peek(rd, &past, &data, &len, NULL));
+
+	/* The file is kept and the ring in it is new: for good, and without a
+	 * frame too. */
+	rss_ring_t *w2 = make_ring("test_recreated", 4, 4096);
+	ASSERT(w2);
+	ASSERT_EQ(RSS_EOVERFLOW, rss_ring_peek(rd, &past, &data, &len, NULL));
+	publish_frame(w2, frame, sizeof(frame), 1, 1, true);
+	ASSERT_EQ(RSS_EOVERFLOW, rss_ring_peek(rd, &past, &data, &len, NULL));
+	ASSERT_EQ(UINT64_MAX, past);
+
+	rss_ring_t *rd2 = rss_ring_open("test_recreated");
+	ASSERT(rd2);
+	ASSERT_EQ(-EAGAIN, rss_ring_peek(rd2, &past, &data, &len, NULL));
+
+	rss_ring_close(rd);
+	rss_ring_close(rd2);
+	rss_ring_destroy(w2);
+	rss_ring_destroy(w);
+	PASS();
+}
+
 TEST ring_producer_survives_recreate_larger(void)
 {
 	/* A ring re-created larger while an old producer still holds it:
@@ -817,6 +857,7 @@ SUITE(ring_suite)
 	RUN_TEST(ring_peek_newest_frame);
 	RUN_TEST(ring_cold_start_seq_zero);
 	RUN_TEST(ring_stale_detection);
+	RUN_TEST(ring_peek_past_end_tells_recreated);
 	RUN_TEST(ring_producer_survives_recreate_larger);
 	RUN_TEST(ring_refmode_producer_superseded);
 	RUN_TEST(ring_refmode_remap_after_region_swap);

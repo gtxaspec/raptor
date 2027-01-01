@@ -111,6 +111,15 @@ static int64_t mock_mono_us(void)
 	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+/* RSS_MOCK_CLOCK_PERCENT: a media clock that runs fast (or slow) against the
+ * system's, as the SDK's does by a few ppm */
+static int64_t mock_media_us(void)
+{
+	const char *v = getenv("RSS_MOCK_CLOCK_PERCENT");
+	int64_t us = mock_mono_us() - mock_epoch_us;
+	return v ? us * atoi(v) / 100 : us;
+}
+
 static int mock_init(void *ctx, const rss_multi_sensor_config_t *cfg)
 {
 	(void)ctx;
@@ -129,7 +138,7 @@ static int mock_sys_get_timestamp(void *ctx, int64_t *ts)
 	(void)ctx;
 	if (!ts)
 		return RSS_ERR_INVAL;
-	*ts = mock_mono_us() - mock_epoch_us;
+	*ts = mock_media_us();
 	return RSS_OK;
 }
 
@@ -425,7 +434,7 @@ static int mock_enc_get_frame(void *ctx, int chn, rss_frame_t *frame)
 	frame->nals = ch->nals;
 	frame->nal_count = nal_idx;
 	frame->codec = ch->cfg.codec;
-	frame->timestamp = mock_mono_us() - mock_epoch_us;
+	frame->timestamp = mock_media_us();
 	frame->seq = ch->frame_seq;
 	frame->is_key = is_key;
 
