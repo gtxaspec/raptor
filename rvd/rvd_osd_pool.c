@@ -7,7 +7,9 @@
  */
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "rvd_osd_pool.h"
 
@@ -108,4 +110,52 @@ uint32_t rvd_osd_pool_bytes(rss_config_t *cfg)
 		pctx.total += (uint32_t)(sub_w * sub_h * 4);
 
 	return pctx.total;
+}
+
+bool rvd_osd_wants_isp(rss_config_t *cfg)
+{
+	if (!rss_config_get_bool(cfg, "osd", "enabled", true))
+		return false;
+	if (rss_config_get_bool(cfg, "osd", "isp_osd", false) ||
+	    rss_config_get_bool(cfg, "stream0", "ivdc", false))
+		return true;
+	for (int s = 1; s < 3; s++) {
+		char sect[32];
+		snprintf(sect, sizeof(sect), "sensor%d_stream0", s);
+		if (rss_config_get_bool(cfg, sect, "ivdc", false))
+			return true;
+	}
+	return false;
+}
+
+uint32_t rvd_enc_pool_bytes(rss_config_t *cfg)
+{
+	static const char *const sects[] = {"stream0", "stream1", "stream2"};
+	int def_quality = rss_config_get_int(cfg, "jpeg", "quality", 75);
+	uint32_t pixels = 2560 * 1440;
+
+	/* Without refmode the video streams are encoded into the pool too */
+	if (!rss_config_get_bool(cfg, "ring", "refmode", false))
+		return 0;
+	if (rss_config_get_str(cfg, "sensor1", "name", "")[0] != '\0')
+		return 0;
+
+	for (int i = 0; i < 3; i++) {
+		const char *codec = rss_config_get_str(cfg, sects[i], "codec", "h264");
+		if (strcasecmp(codec, "jpeg") == 0 || strcasecmp(codec, "mjpeg") == 0)
+			return 0;
+		/* Room for the default quality; who asks for more gets the SDK's */
+		if (rss_config_get_int(cfg, sects[i], "jpeg_quality", def_quality) > 75)
+			return 0;
+		int w = rss_config_get_int(cfg, sects[i], "width", 0);
+		int h = rss_config_get_int(cfg, sects[i], "height", 0);
+		if (w > 0 && h > 0 && (uint32_t)w * (uint32_t)h > pixels)
+			pixels = (uint32_t)w * (uint32_t)h;
+	}
+
+	/* 2.7 bits per pixel, about twice a detailed daylight scene. libimp
+	 * drops a snapshot that does not fit and takes the next one at a lower
+	 * quality, until the quality is set to another value or the stream is
+	 * restarted. */
+	return pixels / 3;
 }
