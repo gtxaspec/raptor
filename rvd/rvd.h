@@ -46,12 +46,13 @@ typedef struct {
 	int fs_chn;	   /* framesource channel (sensor*RVD_FS_PER_SENSOR + local) */
 	int sensor_idx;	   /* which sensor (0, 1, 2) */
 	char cfg_sect[32]; /* config section name (e.g. "stream0", "sensor1_stream0") */
-	bool enabled;
+	/* encoder running: written by the encoder thread too, read by the main loop */
+	_Atomic bool enabled;
 	bool nr_vbs_auto;	    /* nr_vbs came from the default, not the config */
 	bool vbs_fallback_tried;    /* one-shot single-buffer fallback consumed */
 	/* framesource enable refused at the last start: fall back without the grace */
 	bool fs_enable_failed;
-	int64_t started_us;	    /* last rvd_stream_start, for the fallback grace */
+	int64_t started_us;	    /* last rvd_stream_start */
 	bool is_jpeg;		    /* true for snapshot channel */
 	bool jpeg_idle;		    /* true = stop encoder when no consumers */
 	bool on_demand;		    /* video: encoder runs only while the ring has readers */
@@ -60,7 +61,7 @@ typedef struct {
 	bool no_osd;		    /* no OSD group: no overlays, privacy stops the encoder */
 	char ring_type[16];	    /* video ring name before the sensor prefix */
 	uint32_t linger_ms;	    /* on demand: keep encoding this long after the last reader */
-	_Atomic uint32_t demand_start_ms; /* on demand: encoder last started (ms, wraps) */
+	_Atomic uint32_t enc_start_ms; /* encoder last started (ms, wraps) */
 	int64_t pulse_next_us;	    /* jpeg_pulse: earliest next RecvPic start */
 	uintptr_t enc_buf_addrs[8]; /* refmode: unique virAddr bases seen */
 	uint8_t enc_buf_count;	    /* refmode: number of unique buffers discovered */

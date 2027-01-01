@@ -154,6 +154,14 @@ static int mock_ok(void *ctx, ...)
 static int mock_enc_request_idr(void *ctx, int chn)
 {
 	rss_hal_ctx_t *hal = ctx;
+	/* RSS_MOCK_IDR_DELAY=<chn>:<ms>  the call takes that long on channel <chn> */
+	const char *v = getenv("RSS_MOCK_IDR_DELAY");
+	const char *colon = v ? strchr(v, ':') : NULL;
+	if (colon && atoi(v) == chn) {
+		int ms = atoi(colon + 1);
+		struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+		nanosleep(&ts, NULL);
+	}
 	if (hal && chn >= 0 && chn < MOCK_MAX_CHANNELS)
 		atomic_store(&hal->channels[chn].force_idr, true);
 	fprintf(stderr, "mock: enc_request_idr chn=%d\n", chn);

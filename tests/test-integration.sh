@@ -2755,6 +2755,57 @@ else
     fail "aux delivers frames after main restarts" "no aux frames"
 fi
 
+# rvd rebuilds a stream with a single buffer when it runs for 6 s without a
+# frame. aux, on demand, runs from its first reader on, here long after the
+# start, and its first frame takes longer than rvd's next look at it.
+aux_rvd RSS_MOCK_IDR_DELAY=4:2500
+sleep 5
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    fail "aux keeps its buffers when its first reader comes late" "$(grep -m1 'single DMA buffer' "$LOG_DIR/rvd.log")"
+elif [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux keeps its buffers when its first reader comes late"
+else
+    fail "aux keeps its buffers when its first reader comes late" "no aux frames"
+fi
+
+# One that really has no frame for that long is rebuilt. Its encoder thread is
+# still held up when the check is over, so wait for this rvd to be gone.
+aux_rvd RSS_MOCK_IDR_DELAY=4:9000
+timeout 12 "$OUT/ringdump" aux -f -n 3 >/dev/null 2>&1 || true
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    pass "aux without a frame for 6 s is rebuilt with one buffer"
+else
+    fail "aux without a frame for 6 s is rebuilt with one buffer" "no 'single DMA buffer' line"
+fi
+pkill -f "$OUT/rvd" 2>/dev/null || true
+for _ in $(seq 1 20); do
+    pgrep -f "$OUT/rvd" >/dev/null 2>&1 || break
+    sleep 1
+done
+
+# A healthy stream that is always on keeps its buffers too. It has no OSD to
+# cover it, so privacy, which needs [osd] on, stops its encoder; a restart then
+# gives it a new, empty ring.
+awk '/^\[/ { sect = $0 }
+     sect == "[osd]" && /^enabled *=/ { $0 = "enabled = true" }
+     sect == "[stream2]" && /^linger *=/ { $0 = "on_demand = false" }
+     { print }' "$AUX_CONF" > "$AUX_CONF.always"
+AUX_CONF="$AUX_CONF.always" aux_rvd RSS_MOCK_IDR_DELAY=4:2500
+"$OUT/raptorctl" rvd privacy on >/dev/null 2>&1 || true
+"$OUT/raptorctl" rvd stream-restart 4 >/dev/null 2>&1 || true
+sleep 7
+AUX_SEQ=$(ring_field aux "Write seq")
+"$OUT/raptorctl" rvd privacy off >/dev/null 2>&1 || true
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if grep -q "rebuilding the channel with a single DMA buffer" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    fail "aux keeps its buffers after privacy" "$(grep -m1 'single DMA buffer' "$LOG_DIR/rvd.log")"
+elif [ "$AUX_SEQ" = 0 ] && [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux keeps its buffers after privacy"
+else
+    fail "aux keeps its buffers after privacy" "frame ${AUX_SEQ:-none} in privacy, or none after it"
+fi
+
 # No encoder memory for aux at all: rvd runs without it, main untouched
 aux_rvd RSS_MOCK_ENC_CREATE_FAIL=4
 if grep -q "extra \[stream2\]: 1280x720 doesn't fit .* running without it" "$LOG_DIR/rvd.log" 2>/dev/null; then
