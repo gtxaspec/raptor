@@ -79,6 +79,10 @@ typedef struct {
 	uint32_t width;
 	uint32_t height;
 	uint8_t *local_buf;
+	bool folded;  /* blank and as large as the stream: a small region, no local_buf */
+	bool misfit;  /* the library refused its last size: the region may be gone */
+	bool resized; /* and it was a new size of its own: no picture fits, so not shown */
+	bool refused; /* the last try to draw it again failed, logged */
 	bool active;
 	bool shown;
 	/* Hidden because someone asked for it, as against not shown yet.

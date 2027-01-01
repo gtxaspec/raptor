@@ -2588,8 +2588,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 				     reg->hal_handle, show);
 		} else {
 			int grp = st->streams[stream].chn;
+			/* Without a picture that fits, later: with the next one */
 			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle, grp,
-				     show, reg->layer + 1);
+				     show && !reg->resized, reg->layer + 1);
 		}
 		reg->shown = !!show;
 		/* Remember that this was asked for: the OSD check re-shows a
@@ -2621,7 +2622,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		snprintf(pos_key, sizeof(pos_key), "stream%d_%s_pos", stream, region);
 		rss_config_set_str(st->cfg, "osd", pos_key, pos);
 		rvd_osd_region_t *reg = rvd_osd_find_region(st, stream, region);
-		if (!reg || reg->hal_handle < 0) {
+		if (!reg || reg->hal_handle < 0 || reg->folded) {
 			pthread_mutex_unlock(&st->osd_lock);
 			RSS_DEBUG("osd-position: stream %d %s -> %s (saved, region pending)",
 				  stream, region, pos);
