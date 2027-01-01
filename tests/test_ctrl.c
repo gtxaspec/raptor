@@ -231,6 +231,15 @@ static int rec_isp_set_wb(void *ctx, rss_wb_config_t *wb)
  * gains above and on a different scale. Only the T41 has a getter for them. */
 static uint16_t coefft_state[3];
 
+static int rec_osd_set_region_attr(void *ctx, int handle, const rss_osd_region_t *attr)
+{
+	(void)ctx;
+	(void)handle;
+	(void)attr;
+	rec.call_count++;
+	return rec.return_val;
+}
+
 static int rec_isp_get_rgb_coefft(void *ctx, uint16_t *r, uint16_t *g, uint16_t *b)
 {
 	(void)ctx;
@@ -1192,6 +1201,53 @@ TEST osd_show_clears_the_wanted_hidden_mark(void)
 	PASS();
 }
 
+/* A folded region is a small blank one: the position waits for its picture */
+TEST osd_position_leaves_a_folded_region_alone(void)
+{
+	setup();
+	ops.osd_set_region_attr = rec_osd_set_region_attr;
+	test_region = (rvd_osd_region_t){.active = true, .hal_handle = 1, .folded = true};
+	call("{\"cmd\":\"osd-position\",\"stream\":0,\"region\":\"logo\",\"pos\":\"top_right\"}");
+	ASSERT(strstr(resp, "\"ok\"") != NULL);
+	ASSERT_EQ(0, rec.call_count);
+	ASSERT_STR_EQ("top_right", rss_config_get_str(st.cfg, "osd", "stream0_logo_pos", ""));
+
+	test_region.folded = false;
+	call("{\"cmd\":\"osd-position\",\"stream\":0,\"region\":\"logo\",\"pos\":\"top_left\"}");
+	ASSERT_EQ(1, rec.call_count);
+	teardown();
+	PASS();
+}
+
+static int rec_osd_show_region(void *ctx, int handle, int grp, int show, int layer)
+{
+	(void)ctx;
+	(void)handle;
+	(void)grp;
+	(void)layer;
+	rec.call_count++;
+	rec.set_int_val = show;
+	return 0;
+}
+
+/* The library refused its new size: its old picture is not shown, and the wish is kept */
+TEST osd_show_waits_for_a_picture_that_fits(void)
+{
+	setup();
+	ops.osd_show_region = rec_osd_show_region;
+	test_region = (rvd_osd_region_t){.active = true, .hal_handle = 1, .resized = true};
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"logo\",\"show\":1}");
+	ASSERT_EQ(1, rec.call_count);
+	ASSERT_EQ(0, rec.set_int_val);
+	ASSERT(test_region.shown);
+
+	test_region.resized = false;
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"logo\",\"show\":1}");
+	ASSERT_EQ(1, rec.set_int_val);
+	teardown();
+	PASS();
+}
+
 TEST osd_show_on_an_unknown_region_says_so(void)
 {
 	setup();
@@ -1729,6 +1785,8 @@ SUITE(ctrl_suite)
 	/* osd-show intent */
 	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);
 	RUN_TEST(osd_show_clears_the_wanted_hidden_mark);
+	RUN_TEST(osd_position_leaves_a_folded_region_alone);
+	RUN_TEST(osd_show_waits_for_a_picture_that_fits);
 	RUN_TEST(osd_show_on_an_unknown_region_says_so);
 
 	/* ISP roundtrip */

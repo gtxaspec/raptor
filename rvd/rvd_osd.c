@@ -168,6 +168,7 @@ static bool create_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 		ret = RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, handle, &attr);
 		if (ret != RSS_OK)
 			RSS_WARN("osd_set_region_attr(s%d/%s) failed: %d", s, reg->name, ret);
+		reg->misfit = reg->resized = ret != RSS_OK;
 
 		RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, handle, grp, 0, reg->layer + 1);
 	}
@@ -381,7 +382,7 @@ static bool shm_is_stale(rss_osd_shm_t *shm, int s, const char *name)
 
 static void push_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 {
-	if (!reg->active || !reg->local_buf)
+	if (!reg->active || !reg->local_buf || reg->resized)
 		return;
 
 	if (STREAM_ISP_OSD(st, s)) {
@@ -410,14 +411,122 @@ static void push_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	}
 }
 
+/*
+ * The detection boxes' picture is as large as the stream, and blank most of the
+ * time. Two copies of it are kept, local_buf and the vendor library's own, 1.8 MB
+ * for 640x360. So a blank one is folded: the library gets a small blank region
+ * instead and local_buf is freed, until there is something to draw.
+ */
+#define OSD_FOLDED_SIZE 16
+
+static bool picture_is_blank(const uint8_t *bitmap, uint32_t w, uint32_t h)
+{
+	const uint32_t *px = (const uint32_t *)bitmap;
+
+	for (size_t i = 0; i < (size_t)w * h; i++) {
+		if (px[i])
+			return false;
+	}
+	return true;
+}
+
+static int resize_region(rvd_state_t *st, int s, rvd_osd_region_t *reg, uint32_t w, uint32_t h,
+			 const uint8_t *bitmap)
+{
+	const char *pos_str = resolve_position(st->cfg, s, reg->name);
+	int grp = st->streams[s].chn;
+	int x, y;
+	rvd_osd_calc_position(st->streams[s].enc_cfg.width, st->streams[s].enc_cfg.height, (int)w,
+			      (int)h, pos_str, &x, &y);
+	rss_osd_region_t attr = {
+		.type = RSS_OSD_PIC,
+		.x = x,
+		.y = y,
+		.width = (int)w,
+		.height = (int)h,
+		.bitmap_data = bitmap,
+		.bitmap_fmt = RSS_PIXFMT_BGRA,
+		.global_alpha_en = true,
+		.fg_alpha = 255,
+		.bg_alpha = 0,
+		.layer = reg->layer,
+	};
+
+	if (reg->shown)
+		RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle, grp, 0,
+			     reg->layer + 1);
+	int ret = RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, reg->hal_handle, &attr);
+	/* Not every HAL takes the picture with the size, and none shows a region without */
+	if (ret == RSS_OK) {
+		reg->resized = false;
+		ret = RSS_HAL_CALL(st->ops, osd_update_region_data, st->hal_ctx, reg->hal_handle,
+				   bitmap);
+	}
+	if (reg->shown && !reg->resized)
+		RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, reg->hal_handle, grp, 1,
+			     reg->layer + 1);
+	return ret;
+}
+
+static bool can_fold(rvd_state_t *st, int s, const rvd_osd_region_t *reg)
+{
+	return !STREAM_ISP_OSD(st, s) && reg->hal_handle >= 0 &&
+	       reg->width >= (uint32_t)st->streams[s].enc_cfg.width &&
+	       reg->height >= (uint32_t)st->streams[s].enc_cfg.height;
+}
+
+static bool fold_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
+{
+	static const uint32_t blank[OSD_FOLDED_SIZE * OSD_FOLDED_SIZE];
+
+	if (reg->folded && !reg->misfit)
+		return true;
+	reg->misfit = resize_region(st, s, reg, OSD_FOLDED_SIZE, OSD_FOLDED_SIZE,
+				    (const uint8_t *)blank) != RSS_OK;
+	if (reg->misfit)
+		return reg->folded;
+	free(reg->local_buf);
+	reg->local_buf = NULL;
+	reg->folded = true;
+	return true;
+}
+
+static bool unfold_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
+{
+	uint8_t *buf = calloc(1, (size_t)reg->width * reg->height * 4);
+
+	if (!buf || resize_region(st, s, reg, reg->width, reg->height, buf) != RSS_OK) {
+		if (!reg->refused)
+			RSS_WARN("osd %d/%s: cannot be drawn, tried again with each picture", s,
+				 reg->name);
+		reg->refused = true;
+		reg->misfit = true;
+		free(buf);
+		return false;
+	}
+	reg->refused = false;
+	free(reg->local_buf);
+	reg->local_buf = buf;
+	reg->folded = false;
+	reg->misfit = false;
+	return true;
+}
+
 static void read_shm_and_push(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 {
-	if (!reg->local_buf)
+	if (!reg->local_buf && !reg->folded)
 		return;
 	uint32_t w, h;
 	const uint8_t *bitmap = rss_osd_get_active_buffer(reg->shm, &w, &h);
 	if (!bitmap || w > reg->width || h > reg->height)
 		return;
+
+	if (can_fold(st, s, reg) && picture_is_blank(bitmap, w, h)) {
+		if (fold_region(st, s, reg))
+			return;
+	} else if ((reg->folded || reg->misfit) && !unfold_region(st, s, reg)) {
+		return;
+	}
 
 	if (w == reg->width && h == reg->height) {
 		memcpy(reg->local_buf, bitmap, w * h * 4);
@@ -442,8 +551,12 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	snprintf(name, sizeof(name), "osd_%d_%s", s, reg->name);
 
 	if (reg->shm) {
-		if (!shm_is_stale(reg->shm, s, reg->name))
+		if (!shm_is_stale(reg->shm, s, reg->name)) {
+			/* An image gets no other picture that would try again */
+			if (reg->misfit && reg->hal_handle >= 0)
+				read_shm_and_push(st, s, reg);
 			return;
+		}
 		RSS_INFO("osd shm %s: producer restarted, reopening", name);
 		rss_osd_close(reg->shm);
 		reg->shm = NULL;
@@ -475,6 +588,9 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 			if (new_buf) {
 				free(reg->local_buf);
 				reg->local_buf = new_buf;
+				reg->folded = false;
+				reg->misfit = false;
+				reg->resized = false;
 				reg->width = new_w;
 				reg->height = new_h;
 
@@ -509,9 +625,13 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 						RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx,
 							     reg->hal_handle, grp, 0,
 							     reg->layer + 1);
-					RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx,
-						     reg->hal_handle, &attr);
-					if (reg->shown)
+					reg->misfit = RSS_HAL_CALL(st->ops, osd_set_region_attr,
+								   st->hal_ctx, reg->hal_handle,
+								   &attr) != RSS_OK;
+					reg->resized = reg->misfit;
+					if (!reg->misfit)
+						reg->refused = false;
+					if (reg->shown && !reg->resized)
 						RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx,
 							     reg->hal_handle, grp, 1,
 							     reg->layer + 1);
@@ -696,7 +816,8 @@ void rvd_osd_check(rvd_state_t *st)
 				rss_osd_close(reg->shm);
 				reg->shm = NULL;
 				reg->no_update_ticks = 0;
-				if (reg->local_buf) {
+				if (!(can_fold(st, s, reg) && fold_region(st, s, reg)) &&
+				    reg->local_buf) {
 					memset(reg->local_buf, 0, reg->width * reg->height * 4);
 					push_region(st, s, reg);
 				}
@@ -840,7 +961,8 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 		} else {
 			int grp = st->streams[s].chn;
 			RSS_HAL_CALL(st->ops, osd_show_region, st->hal_ctx, preg->hal_handle, grp,
-				     enable ? 1 : 0, preg->layer + 1);
+				     enable && !preg->resized, preg->layer + 1);
+			preg->shown = enable; /* a resize shows it only then */
 		}
 	}
 
