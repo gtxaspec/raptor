@@ -112,6 +112,7 @@ if [ ! -f "$OUT/create_rings" ] || [ ! -f "$OUT/rvd" ]; then
 fi
 
 mkdir -p "$LOG_DIR"
+rm -f "$LOG_DIR"/*.log # the last section reads every log here
 touch "$LOG_DIR/.suite-start"
 DAEMON_PIDS=""
 
@@ -463,9 +464,16 @@ wait "$dual_pid" 2>/dev/null || true
 
 echo "=== Starting daemons ==="
 
+SAN_REPORT="\(ERROR\|WARNING\): \(Address\|Thread\)Sanitizer"
+
 start_daemon() {
     local name="$1"
     shift
+    # A daemon started again begins a new log: keep one with a sanitizer
+    # report in it for the last section
+    if grep -q "$SAN_REPORT" "$LOG_DIR/$name.log" 2>/dev/null; then
+        mv "$LOG_DIR/$name.log" "$LOG_DIR/$name-until-$(date +%s%N).log"
+    fi
     if [ "$VERBOSE" = "1" ]; then
         "$@" 2>&1 | tee "$LOG_DIR/$name.log" &
     else
@@ -3164,21 +3172,19 @@ fi
 # Shutdown happens in trap
 
 echo ""
-echo "=== Checking ASan output ==="
+echo "=== Checking sanitizer output ==="
 
 ASAN_ERRORS=0
 for log in "$LOG_DIR"/*.log; do
     name=$(basename "$log" .log)
-    if grep -q "ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|ERROR: ThreadSanitizer\|SUMMARY:.*Sanitizer" "$log" 2>/dev/null; then
+    if grep -q "$SAN_REPORT\|ERROR: LeakSanitizer\|SUMMARY:.*Sanitizer" "$log" 2>/dev/null; then
         # Filter out known acceptable leaks (e.g. one-time allocations in daemon init)
-        real_errors=$(grep -cE "ERROR: (Address|Thread)Sanitizer" "$log" 2>/dev/null || true)
+        real_errors=$(grep -c "$SAN_REPORT" "$log" 2>/dev/null || true)
         real_errors=${real_errors:-0}
         if [ "$real_errors" -gt 0 ]; then
-            fail "sanitizer $name" "memory errors detected (see $log)"
+            fail "sanitizer $name" "$real_errors memory errors or data races (see $log)"
             ASAN_ERRORS=$((ASAN_ERRORS + 1))
-            if [ "$VERBOSE" = "1" ]; then
-                grep "SUMMARY:" "$log" 2>/dev/null || true
-            fi
+            grep "SUMMARY:" "$log" 2>/dev/null | sort | uniq -c || true
         else
             pass "sanitizer $name (leaks only)"
         fi
