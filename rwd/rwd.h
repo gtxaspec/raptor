@@ -244,10 +244,10 @@ struct rwd_server {
 	uint32_t video_last_codec[RWD_STREAM_COUNT]; /* detect codec change on reconnect */
 	int64_t last_idr_us[RWD_STREAM_COUNT];	     /* rate-limit IDR requests */
 
-	/* Audio ring */
+	/* Audio ring. The audio reader sets audio_ring and the wire_ fields
+	 * together, under clients_lock. */
 	rss_ring_t *audio_ring;
 	uint64_t audio_read_seq;
-	bool has_audio;
 	int audio_mode;	     /* RWD_AUDIO_MODE_OPUS or _AUTO */
 	int opus_complexity; /* 0-10 for transcode encoder */
 	int opus_bitrate;    /* bps for transcode encoder */
