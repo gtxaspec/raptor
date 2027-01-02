@@ -20,6 +20,7 @@
 #include <sys/epoll.h>
 
 #include "rod.h"
+#include "../rai/rai_sock.h"
 
 /* ── Rendering ── */
 
@@ -68,12 +69,23 @@ static void render_image_element(rod_state_t *st, rod_element_t *e, int s)
 	es->needs_update = false;
 }
 
+/* The detector may go away while the stream goes on (rai): its last boxes stay
+ * for a missed answer or two and then go. */
+#define DETECT_STALE_US 2000000
+
 static void render_detections(rod_state_t *st, rod_element_t *e)
 {
-	char resp[2048];
-	int ret = rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-detections", resp, sizeof(resp), 500);
-	if (ret < 0)
-		return;
+	int64_t now = rss_timestamp_us();
+	char resp[4096]; /* 20 boxes with their labels */
+	int ret = rss_ctrl_cmd(rai_ivs_sock(st->cfg), "ivs-detections", resp, sizeof(resp), 500);
+	if (ret >= 0) {
+		st->detect_answer_us = now;
+	} else {
+		if (!st->detect_answer_us || now - st->detect_answer_us < DETECT_STALE_US)
+			return;
+		st->detect_answer_us = 0;
+		rss_strlcpy(resp, "{}", sizeof(resp));
+	}
 
 	int count = 0;
 	rss_json_get_int(resp, "count", &count);
@@ -327,12 +339,17 @@ int main(int argc, char **argv)
 
 	int64_t last_tick = rss_timestamp_us();
 	int64_t last_detect = 0;
+	int64_t last_retry = last_tick;
 	st.tick_interval = strstr(st.settings.time_format, "%f")
 				  ? 1000000 / st.settings.frame_rate
 				  : 1000000;
 
 	while (*st.running) {
 		int64_t now = rss_timestamp_us();
+		if (now - last_retry >= 1000000) {
+			retry_elem_shms(&st);
+			last_retry = now;
+		}
 		if (now - last_tick >= st.tick_interval) {
 			render_tick(&st);
 			last_tick = now;

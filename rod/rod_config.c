@@ -128,6 +128,7 @@ static void load_osd_section(const char *section, void *userdata)
 
 	e->visible = visible;
 	e->sub_streams_only = sub_only;
+	e->on_show = type == ROD_ELEM_OVERLAY && !visible;
 
 	if (type == ROD_ELEM_IMAGE) {
 		const char *path = rss_config_get_str(cfg, section, "path", "");

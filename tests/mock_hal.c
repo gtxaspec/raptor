@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -261,6 +262,25 @@ static int mock_fs_snap_frame(void *ctx, int chn, void **frame_data, rss_frame_i
 	info->size = size;
 	info->timestamp = 0;
 	*frame_data = buf;
+	return RSS_OK;
+}
+
+/* Raw frames of the 640x360 sub stream at about 25 fps, for the nn ring */
+static int mock_fs_get_frame(void *ctx, int chn, void **frame_data, rss_frame_info_t *info)
+{
+	*info = (rss_frame_info_t){.width = 640, .height = 360};
+	int ret = mock_fs_snap_frame(ctx, chn, frame_data, info);
+	if (ret == RSS_OK)
+		info->virt_addr = *frame_data;
+	usleep(40000);
+	return ret;
+}
+
+static int mock_fs_release_frame(void *ctx, int chn, void *frame_data)
+{
+	(void)ctx;
+	(void)chn;
+	free(frame_data);
 	return RSS_OK;
 }
 
@@ -815,6 +835,8 @@ static const rss_hal_ops_t mock_ops = {
 	.fs_disable_channel = (void *)mock_ok,
 	.fs_set_fifo = (void *)mock_ok,
 	.fs_snap_frame = mock_fs_snap_frame,
+	.fs_get_frame = mock_fs_get_frame,
+	.fs_release_frame = mock_fs_release_frame,
 	.fs_set_frame_depth = (void *)mock_ok,
 
 	/* Encoder */
@@ -1040,9 +1062,18 @@ static const rss_hal_ops_t mock_ops = {
 
 rss_hal_ctx_t *rss_hal_create(void)
 {
+	static rss_hal_ops_t no_ivs;
 	rss_hal_ctx_t *ctx = calloc(1, sizeof(*ctx));
-	if (ctx)
-		ctx->ops = &mock_ops;
+	if (!ctx)
+		return NULL;
+	ctx->ops = &mock_ops;
+	/* RSS_MOCK_NO_IVS=1: no IVS stage, as on SigmaStar Infinity6C */
+	if (getenv("RSS_MOCK_NO_IVS")) {
+		no_ivs = mock_ops;
+		no_ivs.ivs_create_group = NULL;
+		no_ivs.ivs_destroy_group = NULL;
+		ctx->ops = &no_ivs;
+	}
 	return ctx;
 }
 

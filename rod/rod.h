@@ -67,6 +67,7 @@ typedef struct {
 	uint32_t width;
 	uint32_t height;
 	bool needs_update;
+	int retries; /* no room in /dev/shm: how often it is still tried again */
 	int font_idx;
 } rod_elem_stream_t;
 
@@ -100,6 +101,7 @@ typedef struct {
 
 	rod_update_mode_t update_mode;
 	bool sub_streams_only;
+	bool on_show; /* an overlay that has no buffer until it is shown */
 
 	/* Receipt element state */
 	struct {
@@ -150,6 +152,7 @@ typedef struct {
 
 	int stream_w[ROD_MAX_STREAMS];
 	int stream_h[ROD_MAX_STREAMS];
+	int64_t detect_answer_us; /* the detector's last answer, 0 once its boxes are cleared */
 
 	rod_element_t elements[ROD_MAX_ELEMENTS];
 	int elem_count;
@@ -204,6 +207,7 @@ void mark_all_dirty(rod_state_t *st);
 void mark_element_dirty(rod_element_t *e, int stream_count);
 void create_elem_shm(rod_state_t *st, rod_element_t *e, int s);
 void create_all_shms(rod_state_t *st);
+void retry_elem_shms(rod_state_t *st);
 
 /* rod_template.c -- template variable expansion */
 int rod_expand_template(rod_state_t *st, const char *tmpl, char *out, int out_size);
