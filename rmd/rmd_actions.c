@@ -81,3 +81,18 @@ int rmd_trigger_recording(rmd_ctx_t *ctx, bool start)
 		RSS_INFO("recording %s", start ? "started" : "stopped");
 	return ret;
 }
+
+/* Best effort: with no rmr, no recording or no catalog there is no timeline
+ * to write to, and rmr says which. */
+void rmd_send_event(void *user, const rmd_event_t *ev)
+{
+	(void)user;
+	char cmd[512], resp[128];
+	if (rmd_event_command(ev, cmd, sizeof(cmd)) < 0)
+		return;
+	if (rss_ctrl_send_command(RSS_RUN_DIR "/rmr.sock", cmd, resp, sizeof(resp), 1000) < 0)
+		RSS_DEBUG("motion event not sent (rmr not running?)");
+	else
+		RSS_DEBUG("motion event, %lld ms, peak %d: %s", (long long)(ev->length_us / 1000),
+			  ev->peak, resp);
+}

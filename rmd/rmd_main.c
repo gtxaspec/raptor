@@ -65,9 +65,13 @@ static void rmd_apply_ivs_config(rmd_ctx_t *ctx)
 			 ctx->settings.sensitivity, ctx->settings.skip_frames);
 }
 
-/* Query RVD for current motion state and person count */
-static bool rmd_poll_motion(rmd_ctx_t *ctx)
+/* Query RVD for current motion state and person count. *motion_us is when
+ * the frame last moved and *strength how much of it, percent: 0 and -1 from
+ * a detector that does not measure motion. */
+static bool rmd_poll_motion(rmd_ctx_t *ctx, int *strength, int64_t *motion_us)
 {
+	*strength = -1;
+	*motion_us = 0;
 	char resp[256];
 	int ret = rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 1000);
 	if (ret < 0)
@@ -82,6 +86,12 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx)
 	cJSON *root = cJSON_Parse(resp);
 	if (root) {
 		motion = cJSON_IsTrue(cJSON_GetObjectItem(root, "motion"));
+		cJSON *s = cJSON_GetObjectItem(root, "strength");
+		cJSON *ts = cJSON_GetObjectItem(root, "timestamp");
+		if (cJSON_IsNumber(s) && cJSON_IsNumber(ts)) {
+			*strength = s->valueint;
+			*motion_us = (int64_t)ts->valuedouble;
+		}
 		cJSON_Delete(root);
 	} else {
 		RSS_DEBUG("RVD motion response parse failed: %.80s", resp);
@@ -239,11 +249,13 @@ int main(int argc, char **argv)
 	ctx.config_path = dctx.config_path;
 	ctx.running = dctx.running;
 	load_config(&ctx);
+	ctx.motion.emit = rmd_send_event;
+	ctx.motion.user = &ctx;
 
 	/* Wait for RVD control socket */
 	RSS_INFO("waiting for RVD...");
 	for (int i = 0; i < 100 && *ctx.running; i++) {
-		char resp[128];
+		char resp[256];
 		if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "ivs-status", resp, sizeof(resp), 500) >=
 		    0) {
 			cJSON *root = cJSON_Parse(resp);
@@ -285,8 +297,11 @@ int main(int argc, char **argv)
 		 ctx.settings.skip_frames);
 
 	while (*ctx.running) {
-		bool motion = rmd_poll_motion(&ctx);
+		int strength;
+		int64_t motion_us;
+		bool motion = rmd_poll_motion(&ctx, &strength, &motion_us);
 		rmd_update_state(&ctx, motion);
+		rmd_motion_poll(&ctx.motion, rss_timestamp_us(), strength, motion_us);
 		rmd_track_step(&ctx);
 
 		if (epoll_fd >= 0) {
@@ -306,6 +321,7 @@ int main(int argc, char **argv)
 
 cleanup:
 	rmd_track_shutdown(&ctx);
+	rmd_motion_end(&ctx.motion);
 	if (ctx.recording_active)
 		rmd_trigger_recording(&ctx, false);
 	rmd_gpio_set(&ctx, false);
