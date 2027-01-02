@@ -61,6 +61,10 @@ static struct {
 	/* Ring header republishes, and the channel of the last one */
 	int publish_count;
 	int publish_chn;
+
+	/* Times the extra streams were taken down and put back */
+	int extra_detached;
+	int extra_attached;
 } rec;
 
 static void rec_reset(void)
@@ -291,12 +295,14 @@ int rvd_extra_index(const rvd_state_t *st, int slot)
 int rvd_extra_attach(rvd_state_t *st)
 {
 	(void)st;
+	rec.extra_attached++;
 	return 0;
 }
 
 void rvd_extra_detach(rvd_state_t *st)
 {
 	(void)st;
+	rec.extra_detached++;
 }
 
 int rvd_sensor_main(const rvd_state_t *st, int sensor_idx)
@@ -1562,6 +1568,28 @@ TEST set_resolution_refused_under_vendor_ivs(void)
 	PASS();
 }
 
+/* The refusal comes before the extra streams step aside: nothing on that
+ * path would attach them again. A change that goes ahead puts them back. */
+TEST set_resolution_refused_leaves_the_extras_alone(void)
+{
+	setup();
+	st.extra_base = 3;
+	st.stream_count = 4;
+	st.streams[3].is_extra = true;
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	st.ivs_algo_handle = (void *)&st;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	ASSERT_EQ_FMT(0, rec.extra_detached, "%d");
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "\"status\":\"ok\"") != NULL);
+	ASSERT_EQ_FMT(1, rec.extra_detached, "%d");
+	ASSERT_EQ_FMT(1, rec.extra_attached, "%d");
+	st.ivs_algo_handle = NULL;
+	teardown();
+	PASS();
+}
+
 /* After stream-stop the vendor object still exists with its old size even
  * though ivs_active is false: still refused. */
 TEST set_resolution_refused_with_vendor_object_while_inactive(void)
@@ -1760,6 +1788,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
 	RUN_TEST(set_resolution_refused_under_vendor_ivs);
+	RUN_TEST(set_resolution_refused_leaves_the_extras_alone);
 	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
 	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
 	RUN_TEST(set_resolution_other_stream_not_refused);

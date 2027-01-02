@@ -2114,8 +2114,6 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		    (w > st->streams[chn].src_w || h > st->streams[chn].src_h))
 			return rss_ctrl_resp_error(resp, resp_size, "larger than the sensor");
 
-		bool extras_off = extras_step_aside(st);
-
 		/* Save old config for rollback */
 		int old_enc_w = st->streams[chn].enc_cfg.width;
 		int old_enc_h = st->streams[chn].enc_cfg.height;
@@ -2142,6 +2140,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 				resp, resp_size,
 				"motion detection uses this stream: turn motion off "
 				"or restart rvd to change its resolution");
+
+		/* Past the last refusal: every way out below attaches them again */
+		bool extras_off = extras_step_aside(st);
 
 		/* Stop first, then mutate config */
 		if (has_ivs)

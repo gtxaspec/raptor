@@ -749,6 +749,25 @@ static int mock_audio_read_frame(void *ctx, int dev, int chn, rss_audio_frame_t 
 
 /* ── IVS ── */
 
+static void *mock_ivs_create_move(void *ctx, void *param)
+{
+	static int move;
+
+	(void)ctx;
+	(void)param;
+	return &move;
+}
+
+/* A still scene: no result, after a wait as in the SDK */
+static int mock_ivs_poll_result(void *ctx, int chn, uint32_t timeout_ms)
+{
+	(void)ctx;
+	(void)chn;
+	struct timespec ts = {0, (timeout_ms < 100 ? timeout_ms : 100) * 1000000L};
+	clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+	return -EAGAIN;
+}
+
 static int mock_ivs_get_result(void *ctx, int chn, void **result)
 {
 	(void)ctx;
@@ -1019,12 +1038,14 @@ static const rss_hal_ops_t mock_ops = {
 	.ivs_unregister_channel = (void *)mock_ok,
 	.ivs_start = (void *)mock_ok,
 	.ivs_stop = (void *)mock_ok,
-	.ivs_poll_result = (void *)mock_ok,
+	.ivs_poll_result = mock_ivs_poll_result,
 	.ivs_get_result = mock_ivs_get_result,
 	.ivs_release_result = (void *)mock_ok,
 	.ivs_get_param = (void *)mock_ok,
 	.ivs_set_param = (void *)mock_ok,
 	.ivs_release_data = (void *)mock_ok,
+	.ivs_create_move_interface = mock_ivs_create_move,
+	.ivs_destroy_move_interface = (void *)mock_ok,
 	.ivs_create_persondet_interface = (void *)mock_null_ptr,
 	.ivs_destroy_persondet_interface = (void *)mock_ok,
 	.ivs_create_jzdl_interface = (void *)mock_null_ptr,
