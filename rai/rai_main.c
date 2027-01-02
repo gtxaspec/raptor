@@ -39,6 +39,7 @@
 #include <rss_model_conf.h>
 #include <rss_model_find.h>
 
+#include "rai_input.h"
 #include "rai_state.h"
 
 #define RAI_RING "nn" /* rvd's RVD_NN_RING */
@@ -60,9 +61,8 @@ typedef struct {
 	/* the model, set up for one frame size */
 	rss_nn_t *nn;
 	rss_nn_yolo_t *yolo;
-	rss_nn_resize_t *rs;
+	rai_input_t input;
 	int frame_w, frame_h;
-	uint8_t *rgb;
 } rai_ctx_t;
 
 /* raptor-hal's own messages (model load, head checks) into this daemon's log */
@@ -131,17 +131,14 @@ static int load_param(rai_ctx_t *ctx)
 static void model_free(rai_ctx_t *ctx)
 {
 	hal_nn_yolo_free(ctx->yolo);
-	hal_nn_resize_free(ctx->rs);
+	rai_input_free(&ctx->input);
 	hal_nn_free(ctx->nn);
-	free(ctx->rgb);
 	ctx->yolo = NULL;
-	ctx->rs = NULL;
 	ctx->nn = NULL;
-	ctx->rgb = NULL;
 	ctx->frame_w = ctx->frame_h = 0;
 }
 
-/* the model for w x h frames: loaded once, the resize and decode follow the frame size */
+/* the model for w x h frames: loaded once, the input and decode follow the frame size */
 static int model_setup(rai_ctx_t *ctx, int w, int h)
 {
 	rss_nn_tensor_t in, heads[3];
@@ -152,7 +149,7 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 		return 0;
 	model_free(ctx);
 	ctx->nn = hal_nn_load(p.model_path);
-	if (!ctx->nn || hal_nn_inputs(ctx->nn, &in, 1) != 1 || in.dtype != RSS_NN_U8 ||
+	if (!ctx->nn || hal_nn_inputs(ctx->nn, &in, 1) != 1 ||
 	    (nheads = hal_nn_outputs(ctx->nn, heads, 3)) < 1 || nheads > 3) {
 		RSS_ERROR("cannot load model %s", ctx->model.path);
 		model_free(ctx);
@@ -170,9 +167,7 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 	p.width = w;
 	p.height = h;
 	ctx->yolo = hal_nn_yolo_create(&p, &in, heads, nheads);
-	ctx->rs = hal_nn_resize_create(w, h, in.dims[1], in.dims[0]);
-	ctx->rgb = malloc(in.bytes);
-	if (!ctx->yolo || !ctx->rs || !ctx->rgb) {
+	if (rai_input_setup(&ctx->input, &in, w, h) != 0 || !ctx->yolo) {
 		RSS_ERROR("model %s: setup for %dx%d frames failed", ctx->model.path, w, h);
 		model_free(ctx);
 		return -1;
@@ -183,21 +178,21 @@ static int model_setup(rai_ctx_t *ctx, int w, int h)
 	pthread_mutex_lock(&ctx->st.lock);
 	rss_strlcpy(ctx->backend, hal_nn_backend(ctx->nn), sizeof(ctx->backend));
 	pthread_mutex_unlock(&ctx->st.lock);
-	RSS_INFO("model %s on %s: %dx%d frames -> %dx%d input, %d heads, %d classes",
-		 ctx->model.path, ctx->backend, w, h, in.dims[1], in.dims[0], nheads,
-		 p.num_classes);
+	RSS_INFO("model %s on %s: %dx%d frames -> %dx%d %s input, %d heads, %d classes",
+		 ctx->model.path, ctx->backend, w, h, in.dims[1], in.dims[0],
+		 in.dtype == RSS_NN_NV12 ? "NV12" : "RGB", nheads, p.num_classes);
 	return 0;
 }
 
-/* One frame: resize, run, decode, record. */
+/* One frame: input, run, decode, record. */
 static void infer(rai_ctx_t *ctx, const uint8_t *nv12)
 {
 	rss_ivs_detect_result_t r = {0};
-	const void *in[1] = {ctx->rgb}, *out[3];
+	const void *in[1], *out[3];
 	double t0 = now_ms();
 
-	if (hal_nn_resize_nv12(ctx->rs, nv12, ctx->rgb) != RSS_OK ||
-	    hal_nn_run(ctx->nn, in, out) != RSS_OK ||
+	in[0] = rai_input_frame(&ctx->input, nv12);
+	if (!in[0] || hal_nn_run(ctx->nn, in, out) != RSS_OK ||
 	    hal_nn_yolo_decode(ctx->yolo, out, ctx->frame_w, ctx->frame_h, &r) != RSS_OK) {
 		RSS_WARN("inference failed");
 		return;

@@ -1,4 +1,4 @@
-SRCS := rai_main.c rai_state.c
+SRCS := rai_main.c rai_input.c rai_state.c
 OBJS := $(SRCS:.c=.o)
 BIN  := rai
 

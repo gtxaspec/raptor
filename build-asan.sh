@@ -381,8 +381,9 @@ for f in hal_nn hal_ivs_yolo hal_log; do
 done
 $CC $CFLAGS $NN_CFLAGS -c "$HAL_DIR/src/ojzdl/ojzdl_resize.c" -o "$OUT/nn_ojzdl_resize.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rai/rai_main.c" -o "$OUT/rai_main.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rai/rai_input.c" -o "$OUT/rai_input.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rai/rai_state.c" -o "$OUT/rai_state.o"
-$CC -o "$OUT/rai" "$OUT/rai_main.o" "$OUT/rai_state.o" "$OUT"/nn_*.o $LIBS $LDFLAGS -lpthread -lm
+$CC -o "$OUT/rai" "$OUT/rai_main.o" "$OUT/rai_input.o" "$OUT/rai_state.o" "$OUT"/nn_*.o $LIBS $LDFLAGS -lpthread -lm
 echo "  -> rai"
 
 echo "=== RTD ==="
