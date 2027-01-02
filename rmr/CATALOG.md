@@ -16,7 +16,8 @@ the files, `rmr/rmr_probe.c` reads a file.
   A file with no such folder goes to `undated.idx`.
 - So `index/` holds a day file for each day rmr wrote a line to, and keeps
   it after retention deletes the day's recordings, until an index or a
-  rebuild removes it (see "Jobs"): rmr notes such a day when retention
+  rebuild removes it, or leaves its events alone in it (see "Jobs"): rmr
+  notes such a day when retention
   deletes its last recording, or when its count at start-up finds one, and
   its automatic index removes the day file.
 - Switched off by `[recording] catalog = false`.
@@ -162,13 +163,35 @@ passes over an event by it. Example, between two file lines:
 
 Events have no retention of their own, and rmr leaves them where they are
 when it deletes or locks a recording. A job that writes a day file (see
-"Jobs") keeps them while it keeps a file line in that day, while rmr has a
-file of the day open or not yet written, or when the job passed over a file
-of the day as just modified; otherwise it drops them. A day whose
-recordings are all gone, or have no line and cannot be read, loses its
-events at the next rebuild, or at the next index that rewrites the day (an
-index rewrites a day with a file that has no line, and removes a day file
-that names no file left).
+"Jobs") keeps them while one of these holds, and otherwise drops them:
+
+- it keeps a file line in that day;
+- the day has a file with no line yet: one rmr has open or not yet written,
+  one the job passed over as just modified, one it could not read (an I/O
+  error; not a file with no playable recording in it), or one whose close
+  failed, or that was locked, while the job ran;
+- the day is not over, by the local clock: its first recording may be still
+  to come. A clock not set yet, or set back, makes a later day one of these;
+- the day before has a file named as a recording, in any of the trees, or
+  cannot be listed. A recording goes to the day its file was opened and an
+  event to the day of its start, so what the last recording of a day shows
+  after midnight is in the next day's file, and that day may never get a
+  recording of its own. The retention of `locked/` has a limit of its own
+  (`lock_max_pct`), so a locked file can keep the next day's events much
+  longer, as it does its own day's.
+
+The other way round is not covered: a clip opened just after midnight shows
+a few seconds from before it (the pre-roll), and does not keep the events
+of a day that has nothing else.
+
+A day with no recording of its own or near it loses its events at the next
+rebuild, or at the next index that rewrites the day (an index rewrites a
+day with a file that has no line and was not found unplayable before, and a
+day file that names a file when none is left, and removes one that has
+nothing left to hold). With an unplayable file alone in its day they go
+when a job reads that file once the day is over. An index does not read it
+again when it was found unplayable before: then they stay until a rebuild,
+or until the file is deleted.
 
 A day keeps at most 20000 events, and 2 MB of them. rmr counts what it
 writes to each day file since it started, whichever days the others went
@@ -255,8 +278,8 @@ writers that rewrite one.
 - So a day file can hold lines for files that are gone, and, should a path
   be used again, two lines with the same path. The next rebuild, or the
   next index that rewrites the day (one with a file that has no line),
-  compacts it, and an index removes a day file that names no file left
-  (see "Jobs").
+  compacts it, and an index removes a day file that names no file left,
+  or leaves its events alone in it (see "Jobs").
 - A catalog that cannot be written logs once per outage and recording goes
   on. rmr's main thread never waits on the catalog's card I/O, except in
   a lock, which makes one append and can wait for one other append or a
@@ -416,11 +439,14 @@ I/O. The job's reads and writes do share the card with the recording.
   the missing ones. A day with nothing missing has its day file read and
   its files not probed, and is not rewritten. A day file whose recordings
   are all gone (no file of the day in any tree, and no line naming a file
-  that exists) is removed. rmr notes such a day when retention deletes its
+  that exists) is removed, or keeps its events alone for as long as "An
+  event line" says. rmr notes such a day when retention deletes its
   last recording (the job thread then looks in the day's folders, up to
   their first recording) and when its count finds one, and the index it
   starts itself removes the day file, so a camera that runs for months
-  without a restart keeps none.
+  without a restart keeps none. A day of events alone goes at the next
+  index after nothing holds it, such as the one that removes the day
+  before's.
 - **Rebuild** checks every day with a folder or a day file, and rewrites
   only a day file that differs from what it puts together. A line is kept
   as rmr wrote it when it agrees with the file: same size, kind and tag;
@@ -432,7 +458,7 @@ I/O. The job's reads and writes do share the card with the recording.
   video in the complete fragments (a timelapse: wall time, at least the
   span between its first and last capture times less 10 s, at most 7
   days). Otherwise the line is derived again. A day whose files are all
-  gone loses its day file.
+  gone loses its day file, or keeps its events, as in an index.
 - Both drop the lines of files that are gone, and keep one line for a path
   that has two.
 - A day that cannot be listed, read or written is left as it is: it counts

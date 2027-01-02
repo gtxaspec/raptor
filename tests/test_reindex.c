@@ -1882,6 +1882,392 @@ TEST events_wait_for_a_file_passed_over(void)
 	PASS();
 }
 
+/* A zone where it is the middle of the day now, so that no test runs
+ * across a midnight: now */
+static time_t noon_zone(void)
+{
+	time_t now = time(NULL);
+	char tz[32];
+	int off = 12 * 3600 - (int)(now % 86400); /* east of UTC */
+	snprintf(tz, sizeof(tz), "TST%c%d:%02d:%02d", off > 0 ? '-' : '+', abs(off) / 3600,
+		 abs(off) / 60 % 60, abs(off) % 60);
+	zone(tz);
+	return now;
+}
+
+/* The day dd days from the one of now */
+static const char *day_from(time_t now, int dd)
+{
+	static char key[4][16];
+	static int k;
+	time_t t = now + dd * 86400;
+	struct tm tm;
+	localtime_r(&t, &tm);
+	k = (k + 1) % 4;
+	strftime(key[k], sizeof(key[k]), "%Y-%m-%d", &tm);
+	return key[k];
+}
+
+/* A recording goes to the day its file was opened, an event to the day of
+ * its start: a day that has events and no recording yet is not one that
+ * lost them. Its events stay while the day is not over, whichever job
+ * runs. */
+TEST events_wait_for_the_days_first_recording(void)
+{
+	root_new();
+	char day[40], later[40], past[40], rec[40];
+	time_t now = noon_zone();
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	snprintf(day, sizeof(day), "index/%s.idx", day_from(now, 0));
+	snprintf(later, sizeof(later), "index/%s.idx", day_from(now, 1));
+	snprintf(past, sizeof(past), "index/%s.idx", day_from(now, -1));
+	append(day, ev);
+	append(later, ev); /* written before the clock was set back */
+	append(past, ev);
+	rmr_catalog_t *c = open_cat();
+	rmr_catalog_set_auto_index(c, true);
+	rmr_cat_status_t s = scanned(c);
+	ASSERT(s.scanned);
+	ASSERT_EQ(-1, size_of(past)); /* over, and no recording near it */
+	ASSERT_STR_EQ(ev, slurp(day));
+	ASSERT_STR_EQ(ev, slurp(later));
+	run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_STR_EQ(ev, slurp(day));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_STR_EQ(ev, slurp(day));
+	ASSERT_STR_EQ(ev, slurp(later));
+
+	/* the day's first recording: its line beside them */
+	snprintf(rec, sizeof(rec), "%s/11-00-00.mp4", day_from(now, 0));
+	record(rec, 0, 10, 10, true);
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(1, lines_of(day, rec));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+	rmr_catalog_close(c);
+
+	/* the recording gone: its line goes, once, and the events stay */
+	ASSERT_EQ(0, unlink(at(rec)));
+	c = open_cat();
+	rmr_catalog_set_auto_index(c, true);
+	s = scanned(c);
+	ASSERT(s.has_last);
+	ASSERT_EQ(1, s.last.removed);
+	ASSERT_STR_EQ(ev, slurp(day));
+	rmr_catalog_close(c);
+	c = open_cat();
+	rmr_catalog_set_auto_index(c, true);
+	s = scanned(c);
+	ASSERT(s.scanned && !s.has_last);
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* A clock not set, west of UTC: the day it is now is before 1970 */
+static time_t fixed_time; /* time()'s answer, unless 0 */
+time_t __real_time(time_t *t);
+
+time_t __wrap_time(time_t *t)
+{
+	if (!fixed_time)
+		return __real_time(t);
+	if (t)
+		*t = fixed_time;
+	return fixed_time;
+}
+
+TEST events_wait_with_a_clock_not_set(void)
+{
+	root_new();
+	const char *ev = "600000000 2000000 motion main 40\n";
+	append("index/1969-12-30.idx", ev);
+	append("index/1969-12-31.idx", ev);
+	zone("EST5");
+	fixed_time = 600;
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	rmr_catalog_close(c);
+	fixed_time = 0;
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_EQ(-1, size_of("index/1969-12-30.idx"));
+	ASSERT_STR_EQ(ev, slurp("index/1969-12-31.idx"));
+	root_free();
+	PASS();
+}
+
+/* The last recording of a day runs past midnight: what it shows then is
+ * in the next day's file, which may never get a recording of its own. Its
+ * events stay as long as the day before has one. */
+TEST events_stay_with_the_day_before(void)
+{
+	root_new();
+	const char *last = "2026-12-13/23-58-00.mp4";
+	const char *next = "index/2026-12-14.idx", *after = "index/2026-12-15.idx";
+	const char *ev = "1797206402000000 2000000 motion main 40\n";
+	record(last, T0 + 86280 * SEC, 1800, 10, false);
+	append(next, ev);
+	append(after, "1797292802000000 2000000 motion main 40\n");
+	append("index/1970-01-02.idx", "86402000000 2000000 motion main 40\n");
+	rmr_catalog_t *c = open_cat();
+	rmr_catalog_set_auto_index(c, true);
+	rmr_cat_status_t s = scanned(c);
+	ASSERT(s.scanned);
+	ASSERT_EQ(1, lines_of("index/2026-12-13.idx", last));
+	ASSERT_STR_EQ(ev, slurp(next));
+	ASSERT_EQ(-1, size_of(after));			/* events alone carry no day */
+	ASSERT_EQ(-1, size_of("index/1970-01-02.idx")); /* nor does no day at all */
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_STR_EQ(ev, slurp(next));
+
+	/* rmr has the day before's file open, with no line yet */
+	ASSERT_EQ(0, unlink(at("index/2026-12-13.idx")));
+	rmr_catalog_hold(c, at(last));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	ASSERT_STR_EQ(ev, slurp(next));
+
+	/* its line is there again */
+	char l[512];
+	append("index/2026-12-13.idx",
+	       line(l, sizeof(l), T0 + 86280 * SEC, 180 * SEC, last, "segment", "main", "-"));
+
+	/* retention takes it: one index removes both day files */
+	ASSERT_EQ(0, unlink(at(last)));
+	rmr_catalog_forget(c, at(last));
+	int64_t t0 = mono_us();
+	while (size_of(next) >= 0 && mono_us() - t0 < 5 * SEC)
+		usleep(5000);
+	rmr_catalog_job_wait(c);
+	ASSERT_EQ(-1, size_of("index/2026-12-13.idx"));
+	ASSERT_EQ(-1, size_of(next));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* A file that cannot be read is there all the same, and may be read the
+ * next time: the day keeps its events for it */
+TEST events_wait_for_a_file_that_cannot_be_read(void)
+{
+	if (geteuid() == 0)
+		SKIPm("root reads everything");
+	root_new();
+	const char *f = "2026-12-13/00-00-00.mp4", *day = "index/2026-12-13.idx";
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	record(f, T0, 10, 10, true);
+	append(day, ev);
+	ASSERT_EQ(0, chmod(at(f), 0));
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.errors);
+	ASSERT_STR_EQ(ev, slurp(day));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(1, s.last.errors);
+	ASSERT_EQ(0, s.last.removed);
+	ASSERT_STR_EQ(ev, slurp(day));
+	ASSERT_EQ(0, chmod(at(f), 0644));
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, s.last.added);
+	ASSERT_EQ(1, lines_of(day, f));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+
+	/* nor can its folder: the day after may have events of a file in it */
+	const char *next = "index/2026-12-14.idx";
+	append(next, "1797206402000000 2000000 motion main 40\n");
+	ASSERT_EQ(0, chmod(at("2026-12-13"), 0));
+	s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(RMR_CAT_FAILED, s.last.result);
+	ASSERT_EQ(1, lines_of(next, "motion main 40"));
+	ASSERT_EQ(0, chmod(at("2026-12-13"), 0755));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* The day's only file is open when the job lists the day, and its close
+ * fails before the job puts the day together: no line, and not held */
+static struct {
+	rmr_catalog_t *c;
+	rmr_io_t *io;
+	const char *rel;
+} failing;
+
+static void fail_close(void)
+{
+	int fd = open("/dev/full", O_WRONLY);
+	if (fd < 0 || rmr_io_write(failing.io, fd, "x", 1) != 0)
+		abort();
+	settle(failing.rel, failing.c, failing.io, fd, T0);
+}
+
+TEST events_wait_for_a_file_whose_close_failed(void)
+{
+	root_new();
+	const char *f = "2026-12-13/00-00-00.mp4", *day = "index/2026-12-13.idx";
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	record(f, T0, 10, 10, false);
+	append(day, ev);
+	rmr_io_t *io = rmr_io_create(256 * 1024);
+	rmr_catalog_t *c = open_cat();
+	rmr_catalog_hold(c, at(f));
+	failing.c = c;
+	failing.io = io;
+	failing.rel = f;
+	on_open = fail_close;
+	on_open_name = "/index/2026-12-13.idx";
+	__atomic_store_n(&on_open_armed, 1, __ATOMIC_RELEASE);
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, __atomic_load_n(&on_open_armed, __ATOMIC_ACQUIRE));
+	ASSERT_EQ(1, s.unindexed_files);
+	ASSERT_STR_EQ(ev, slurp(day));
+	s = run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, lines_of(day, f));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+	rmr_catalog_close(c);
+	rmr_io_destroy(io);
+	root_free();
+	PASS();
+}
+
+/* The day's only file is locked before the job reads it, its line not
+ * among the last ones rmr wrote: gone from the listing, and no line yet */
+static void lock_it(void)
+{
+	const char *f = "2026-12-13/00-00-00.mp4", *l = "locked/2026-12-13/00-00-00.mp4";
+	parent_of(at(l));
+	if (rename(at(f), at(l)) != 0)
+		abort();
+	rmr_catalog_moved(failing.c, at(f), at(l));
+}
+
+TEST events_wait_for_a_file_locked_during_the_job(void)
+{
+	root_new();
+	const char *f = "2026-12-13/00-00-00.mp4", *day = "index/2026-12-13.idx";
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	record(f, T0, 10, 10, true);
+	append(day, ev);
+	rmr_catalog_t *c = open_cat();
+	failing.c = c;
+	on_open = lock_it;
+	on_open_name = "/index/2026-12-13.idx";
+	__atomic_store_n(&on_open_armed, 1, __ATOMIC_RELEASE);
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, __atomic_load_n(&on_open_armed, __ATOMIC_ACQUIRE));
+	ASSERT_EQ(1, s.unindexed_files);
+	ASSERT_STR_EQ(ev, slurp(day));
+	run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, lines_of(day, "locked/2026-12-13/00-00-00.mp4"));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* The same with a line rmr knows: the lock writes it at the new path, and
+ * that write waits until the job has put the day together */
+static pthread_t lock_thr;
+static int lock_writes, lock_wait; /* atomic */
+ssize_t __real_write(int fd, const void *buf, size_t n);
+
+ssize_t __wrap_write(int fd, const void *buf, size_t n)
+{
+	if (__atomic_load_n(&lock_wait, __ATOMIC_ACQUIRE) && fd_named(fd, "/2026-12-13.idx")) {
+		__atomic_store_n(&lock_writes, 1, __ATOMIC_RELEASE);
+		/* a job that drops the day writes no file: not for ever */
+		for (int i = 0; i < 2000 && __atomic_load_n(&lock_wait, __ATOMIC_ACQUIRE); i++)
+			usleep(1000);
+		__atomic_store_n(&lock_wait, 0, __ATOMIC_RELEASE);
+	}
+	return __real_write(fd, buf, n);
+}
+
+static void day_written(int fd)
+{
+	if (fd_named(fd, "/2026-12-13.idx.new"))
+		__atomic_store_n(&lock_wait, 0, __ATOMIC_RELEASE);
+}
+
+static void *lock_thread(void *arg)
+{
+	lock_it();
+	return arg;
+}
+
+static void lock_beside(void)
+{
+	__atomic_store_n(&lock_wait, 1, __ATOMIC_RELEASE);
+	if (pthread_create(&lock_thr, NULL, lock_thread, NULL) != 0)
+		abort();
+	while (!__atomic_load_n(&lock_writes, __ATOMIC_ACQUIRE))
+		usleep(500);
+}
+
+TEST events_wait_for_the_line_of_a_lock(void)
+{
+	root_new();
+	const char *f = "2026-12-13/00-00-00.mp4", *day = "index/2026-12-13.idx";
+	record(f, T0, 10, 10, true);
+	append(day, "1797120000500000 2000000 motion main 40\n");
+	rmr_catalog_t *c = open_cat();
+	rmr_cat_row_t r = {RMR_CAT_SEGMENT, "main", "", at(f), T0, SEC, (uint64_t)size_of(f)};
+	ASSERT_EQ(0, rmr_catalog_write(c, &r));
+	failing.c = c;
+	on_open = lock_beside;
+	on_open_name = "/index/2026-12-13.idx";
+	lock_writes = 0;
+	test_fsync_hook = day_written;
+	__atomic_store_n(&on_open_armed, 1, __ATOMIC_RELEASE);
+	rmr_cat_status_t s = run_job(c, RMR_CAT_JOB_REBUILD);
+	pthread_join(lock_thr, NULL);
+	test_fsync_hook = NULL;
+	ASSERT_EQ(RMR_CAT_OK, s.last.result);
+	rmr_catalog_status(c, &s);
+	ASSERT_EQ(0, s.unindexed_files);
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+	ASSERT_EQ(1, lines_of(day, "locked/2026-12-13/00-00-00.mp4"));
+	ASSERT_EQ(2, line_total(day));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
+/* The file is renamed, and the catalog is told only after the job */
+static void rename_it(void)
+{
+	const char *f = "2026-12-13/00-00-00.mp4", *l = "locked/2026-12-13/00-00-00.mp4";
+	parent_of(at(l));
+	if (rename(at(f), at(l)) != 0)
+		abort();
+}
+
+TEST events_wait_for_a_file_that_left_unsaid(void)
+{
+	root_new();
+	const char *f = "2026-12-13/00-00-00.mp4", *l = "locked/2026-12-13/00-00-00.mp4";
+	const char *day = "index/2026-12-13.idx";
+	const char *ev = "1797120000500000 2000000 motion main 40\n";
+	record(f, T0, 10, 10, true);
+	append(day, ev);
+	rmr_catalog_t *c = open_cat();
+	on_open = rename_it;
+	on_open_name = "/index/2026-12-13.idx";
+	__atomic_store_n(&on_open_armed, 1, __ATOMIC_RELEASE);
+	run_job(c, RMR_CAT_JOB_REBUILD);
+	ASSERT_EQ(0, __atomic_load_n(&on_open_armed, __ATOMIC_ACQUIRE));
+	ASSERT_STR_EQ(ev, slurp(day));
+	rmr_catalog_moved(c, at(f), at(l));
+	run_job(c, RMR_CAT_JOB_INDEX);
+	ASSERT_EQ(1, lines_of(day, l));
+	ASSERT_EQ(1, lines_of(day, "motion main 40"));
+	rmr_catalog_close(c);
+	root_free();
+	PASS();
+}
+
 /* FAT keeps file times to 2 s, down: a file rmr made just after its
  * start can read as before it. The start is compared down to even
  * seconds, so such a file is still passed over. */
@@ -2221,6 +2607,14 @@ SUITE(reindex_suite)
 	RUN_TEST(files_just_modified_are_passed_over);
 	RUN_TEST(files_from_before_the_start_are_not_fresh);
 	RUN_TEST(events_wait_for_a_file_passed_over);
+	RUN_TEST(events_wait_for_the_days_first_recording);
+	RUN_TEST(events_wait_with_a_clock_not_set);
+	RUN_TEST(events_stay_with_the_day_before);
+	RUN_TEST(events_wait_for_a_file_that_cannot_be_read);
+	RUN_TEST(events_wait_for_a_file_whose_close_failed);
+	RUN_TEST(events_wait_for_a_file_locked_during_the_job);
+	RUN_TEST(events_wait_for_the_line_of_a_lock);
+	RUN_TEST(events_wait_for_a_file_that_left_unsaid);
 	RUN_TEST(a_day_with_no_recording_left_loses_its_day_file);
 	RUN_TEST(a_delete_with_the_card_gone_notes_nothing);
 	RUN_TEST(fat_times_round_the_start_down);
