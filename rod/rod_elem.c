@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "rod.h"
@@ -170,6 +172,29 @@ static void font_region_dims(rod_font_t *f, int chars, int stroke, uint32_t *w, 
 	*h = f->text_height;
 }
 
+/* tmpfs gives a size it has no room for, and the first write to it is fatal. A
+ * rod that was killed may have left the buffer: it is reused, or it goes, so
+ * that rvd clears its region. */
+static bool shm_has_room(const char *name, uint64_t need)
+{
+	char path[96];
+	struct statvfs fs;
+	struct stat old;
+	uint64_t room;
+
+	if (statvfs(RSS_SHM_DIR, &fs) != 0 || fs.f_blocks == 0)
+		return true;
+	room = (uint64_t)fs.f_bavail * fs.f_frsize;
+	snprintf(path, sizeof(path), RSS_SHM_DIR "/rss_osd_%s", name);
+	if (stat(path, &old) == 0)
+		room += (uint64_t)old.st_blocks * 512;
+	if (room >= need)
+		return true;
+	RSS_WARN("no room in " RSS_SHM_DIR " for %s: %llu bytes", name, (unsigned long long)need);
+	unlink(path);
+	return false;
+}
+
 void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 {
 	char name[64];
@@ -225,6 +250,9 @@ void create_elem_shm(rod_state_t *st, rod_element_t *e, int s)
 	w = (w + 1) & ~1u;
 	h = (h + 1) & ~1u;
 
+	if (!shm_has_room(name, 2ull * w * h * 4 + 4096))
+		return;
+
 	rss_osd_shm_t *shm = rss_osd_create(name, w, h);
 	if (!shm) {
 		RSS_WARN("failed to create OSD SHM: %s", name);
@@ -249,6 +277,16 @@ void create_all_shms(rod_state_t *st)
 		for (int s = 0; s < st->stream_count; s++) {
 			if (e->sub_streams_only && s == 0)
 				continue;
+			/* An overlay is a whole frame, here and again as rvd's
+			 * region: a hidden one has none until it is shown. A rod
+			 * that was killed may have left one. */
+			if (e->on_show) {
+				char path[96];
+				snprintf(path, sizeof(path), RSS_SHM_DIR "/rss_osd_osd_%d_%s", s,
+					 e->name);
+				unlink(path);
+				continue;
+			}
 			create_elem_shm(st, e, s);
 		}
 	}

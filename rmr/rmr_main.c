@@ -27,6 +27,8 @@
 #include <sys/select.h>
 
 #include "rmr.h"
+#include "rmr_catalog.h"
+#include "rmr_event.h"
 
 #define RING_RETRY_US	  200000
 #define RING_IDLE_US	  2000000
@@ -90,6 +92,36 @@ static int tl_write(const void *buf, uint32_t len, void *ctx)
 	return queue_write(st, st->tl_fd, buf, len, &st->tl_bytes, &st->sign_tl);
 }
 
+/* The same writers for bytes that are not the muxer's own (a GPS record, a
+ * signature box): the index must cover them, so they are noted after a
+ * successful write. */
+static int direct_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = direct_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->mux, len);
+	return ret;
+}
+
+static int clip_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_track_t *t = ctx;
+	int ret = clip_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(t->clip_mux, len);
+	return ret;
+}
+
+static int tl_write_extra(const void *buf, uint32_t len, void *ctx)
+{
+	rmr_state_t *st = ctx;
+	int ret = tl_write(buf, len, ctx);
+	if (ret == 0)
+		rmr_mux_note_extra(st->tl_mux, len);
+	return ret;
+}
+
 /* ── GPS records ── */
 
 #define TELE_RETRY_US 5000000
@@ -106,16 +138,62 @@ static void gps_write(rmr_mux_t *mux, rmr_write_fn fn, uint64_t *file_off, void 
 
 /* Fill the moov index, queued behind the records it names. Not hashed:
  * the signature chain covers the index as written (zeroed). Repeated at
- * every sync so a file cut by power loss keeps an index up to then. */
-static void gps_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
+ * every sync so a file cut by power loss keeps an index up to then. The
+ * mehd duration and the sidx references (the fragments so far) are patched
+ * the same way; rverify zeroes both before it checks the chain. */
+static void moov_patch_index(rmr_state_t *st, rmr_mux_t *mux, int fd)
 {
 	uint8_t *buf;
 	uint32_t len;
 	uint64_t off;
-	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) < 0)
-		return;
-	rmr_io_pwrite(st->io, fd, buf, len, off);
-	free(buf);
+	if (rmr_mux_gps_index(mux, RMR_GPS_BOX_SIZE, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_mehd_index(mux, &buf, &len, &off) == 0) {
+		rmr_io_pwrite(st->io, fd, buf, len, off);
+		free(buf);
+	}
+	if (rmr_mux_sidx_index(mux, &buf, &len, &off) == 0) {
+		/* References, then the count, then the rest of the header.
+		 * A short write cannot leave a track id in place with a
+		 * count that is still zero. */
+		if (len > 40) {
+			rmr_io_pwrite(st->io, fd, buf + 40, len - 40, off + 40);
+			rmr_io_pwrite(st->io, fd, buf + 38, 2, off + 38);
+			rmr_io_pwrite(st->io, fd, buf, 38, off);
+		}
+		free(buf);
+	}
+}
+
+/* The count box, then the signature that covers it, then the sidx patch.
+ * A count written after the signature does not set rverify's window. */
+static void sync_index(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+		       int (*extra)(const void *, uint32_t, void *), void *ctx)
+{
+	if (st->sign_enabled) {
+		int wrote = rmr_mux_write_sidx_count(mux);
+		if (wrote < 0)
+			return;
+		if (wrote > 0)
+			rmr_sign_stream_emit(ss, false, extra, ctx);
+	}
+	moov_patch_index(st, mux, fd);
+	rmr_io_sync(st->io, fd);
+}
+
+/* sidx references are about SIDX_GROUP_MS each (a keyframe at or after that),
+ * so a file of sec seconds needs about sec / 2 of them; sec + 64 leaves room
+ * for keyframes spaced closer than the group length. A file that outruns the
+ * reservation ends its index early; the frames past it are still readable,
+ * by walking. */
+#define SIDX_GROUP_MS 2000
+static uint32_t index_capacity(int sec)
+{
+	if (sec <= 0 || sec > 3600)
+		sec = 3600;
+	return (uint32_t)sec + 64;
 }
 
 static uint32_t gps_capacity(int sec)
@@ -166,9 +244,9 @@ static void telematics_poll(rmr_state_t *st)
 		for (int i = 0; i < st->track_count; i++) {
 			rmr_track_t *t = &st->tracks[i];
 			if (t->mux)
-				gps_write(t->mux, direct_write, &t->segment_bytes, t, &r);
+				gps_write(t->mux, direct_write_extra, &t->segment_bytes, t, &r);
 			if (t->clip_mux)
-				gps_write(t->clip_mux, clip_write, &t->clip_bytes, t, &r);
+				gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t, &r);
 		}
 	}
 }
@@ -298,16 +376,22 @@ static int start_segment(rmr_track_t *t)
 	int fd = rmr_storage_open_file_at(st->storage, name_rt, st->segment_name.utc_off_s, t->tag,
 					  t->segment_path, sizeof(t->segment_path));
 	slow_storage("open", t->segment_path, t0);
-	if (fd < 0)
+	if (fd < 0) {
+		rmr_io_watch_fail(&t->segment_watch);
 		return -1;
+	}
 
 	t->mux = rmr_mux_create(direct_write, t);
 	if (!t->mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &t->segment_watch) < 0)
+		RSS_WARN("%s: segment not watched for \"stalled\"", t->ring_name);
+	rmr_catalog_hold(st->catalog, t->segment_path);
 
 	setup_mux_tracks(t->mux, t);
+	rmr_mux_enable_index(t->mux, index_capacity(seg_len), SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->mux, gps_capacity(seg_len));
 	t->segment_fd = fd;
@@ -318,8 +402,9 @@ static int start_segment(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_seg, &st->sign_key);
 	rmr_mux_start(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	t->segment_start_rt_us = now_rt;
+	t->segment_start_mono_us = t0; /* the line starts before the open */
 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
 	t->segment_idr_requested = false;
 	t->segment_locked = false;
@@ -328,6 +413,40 @@ static int start_segment(rmr_track_t *t)
 	if (now_rt <= st->lock_until_rt_us)
 		lock_file(st, t->segment_path, sizeof(t->segment_path), &t->segment_locked);
 	return 0;
+}
+
+/* Hash mfra into the final signature, then write the signature and mfra.
+ * The signature box stays inside the index; mfra is the last box and is
+ * still covered by that signature. */
+static int close_recording(rmr_state_t *st, rmr_mux_t *mux, int fd, rmr_sign_stream_t *ss,
+			   int (*extra)(const void *, uint32_t, void *), void *ctx, bool patch)
+{
+	if (rmr_mux_prepare_end(mux) < 0)
+		return -1;
+	uint8_t *mfra = NULL;
+	uint32_t mlen = 0;
+	if (rmr_mux_mfra_image(mux, &mfra, &mlen) < 0)
+		return -1;
+	if (st->sign_enabled && ss) {
+		rmr_sign_stream_update(ss, mfra, mlen);
+		rmr_sign_stream_emit(ss, true, extra, ctx);
+	}
+	int fin = rmr_mux_commit_mfra(mux, mfra, mlen);
+	free(mfra);
+	if (fin == 0 && patch && fd >= 0)
+		moov_patch_index(st, mux, fd);
+	return fin;
+}
+
+/* Storage hooks, ctx the catalog: its lines follow the files on the card */
+static void catalog_deleted(void *ctx, const char *path)
+{
+	rmr_catalog_forget(ctx, path);
+}
+
+static void catalog_moved(void *ctx, const char *from, const char *to)
+{
+	rmr_catalog_moved(ctx, from, to);
 }
 
 static void close_segment_inner(rmr_track_t *t);
@@ -343,11 +462,8 @@ static void close_segment_inner(rmr_track_t *t)
 {
 	rmr_state_t *st = t->st;
 	if (t->mux) {
-		rmr_mux_finalize(t->mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_seg, true, direct_write, t);
-		if (t->segment_fd >= 0)
-			gps_patch_index(st, t->mux, t->segment_fd);
+		close_recording(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t,
+				true);
 		rmr_mux_destroy(t->mux);
 		t->mux = NULL;
 	}
@@ -359,7 +475,15 @@ static void close_segment_inner(rmr_track_t *t)
 		snprintf(t->prev_path, sizeof(t->prev_path), "%s", t->segment_path);
 		t->prev_locked = t->segment_locked;
 		t->segment_locked = false;
-		rmr_io_close(st->io, fd);
+		rmr_cat_row_t row = {.kind = RMR_CAT_SEGMENT,
+				     .stream = t->ring_name,
+				     .tag = t->tag,
+				     .path = t->segment_path,
+				     .start_us = t->segment_start_rt_us,
+				     /* a clock step meanwhile changes no length */
+				     .length_us = rss_timestamp_us() - t->segment_start_mono_us,
+				     .size = t->segment_bytes};
+		rmr_catalog_close_file(st->io, fd, &t->segment_watch, st->catalog, &row);
 		RSS_DEBUG("segment closed: %s (%" PRIu64 " frames, %" PRIu64 " bytes)",
 			  t->segment_path, t->frames_written, t->bytes_written);
 	}
@@ -380,14 +504,19 @@ static int open_clip(rmr_track_t *t)
 		rmr_name_stamp_take(&st->clip_name, &t->clip_stamp, now, rss_wallclock_us(), until);
 	int fd = rmr_storage_open_file_at(st->clip_storage, name_rt, st->clip_name.utc_off_s,
 					  t->tag, t->clip_path, sizeof(t->clip_path));
-	if (fd < 0)
+	if (fd < 0) {
+		rmr_io_watch_fail(&t->clip_watch);
 		return -1;
+	}
 
 	t->clip_mux = rmr_mux_create(clip_write, t);
 	if (!t->clip_mux) {
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &t->clip_watch) < 0)
+		RSS_WARN("%s: clip not watched for \"stalled\"", t->ring_name);
+	rmr_catalog_hold(st->catalog, t->clip_path);
 
 	t->clip_fd = fd;
 	if (st->direct_io)
@@ -399,6 +528,8 @@ static int open_clip(rmr_track_t *t)
 	t->clip_bytes = 0;
 
 	setup_mux_tracks(t->clip_mux, t);
+	rmr_mux_enable_index(t->clip_mux, index_capacity(st->clip_length_sec + st->prebuffer_sec),
+			     SIDX_GROUP_MS);
 	if (telematics_attach(st, true))
 		rmr_mux_enable_gps(t->clip_mux,
 				   gps_capacity(st->clip_length_sec + st->prebuffer_sec));
@@ -406,13 +537,13 @@ static int open_clip(rmr_track_t *t)
 		rmr_sign_stream_begin(&t->sign_clip, &st->sign_key);
 	rmr_mux_start(t->clip_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+		rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 
 	int64_t since = t->clip_start_us - ((int64_t)st->prebuffer_sec + 1) * 1000000;
 	unsigned n = st->tele_hist_n < 8 ? st->tele_hist_n : 8;
 	for (unsigned i = st->tele_hist_n - n; i < st->tele_hist_n; i++)
 		if (st->tele_hist[i % 8].ts_us >= since)
-			gps_write(t->clip_mux, clip_write, &t->clip_bytes, t,
+			gps_write(t->clip_mux, clip_write_extra, &t->clip_bytes, t,
 				  &st->tele_hist[i % 8]);
 
 	RSS_INFO("motion clip started: %s", t->clip_path);
@@ -428,16 +559,35 @@ static void close_clip(rmr_track_t *t)
 		clip_replay_step(t, true);
 	t->replaying = false;
 	if (t->clip_mux) {
-		rmr_mux_finalize(t->clip_mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, true, clip_write, t);
-		if (t->clip_fd >= 0)
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
+		close_recording(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t,
+				true);
 		rmr_mux_destroy(t->clip_mux);
 		t->clip_mux = NULL;
 	}
 	if (t->clip_fd >= 0) {
-		rmr_io_close(st->io, t->clip_fd);
+		/* The line gives the content: from the first sample, the
+		 * pre-roll's, for as long as the file plays (the last sample
+		 * lasts as the one before it, as the muxer has it) */
+		int64_t first = t->clip_v_ts_base, start, length, utc_off;
+		uint8_t utc_st;
+		if (first < 0) { /* no video: from the open to now */
+			length = rss_timestamp_us() - t->clip_start_us;
+			start = rss_wallclock_us() - length;
+		} else {
+			length = 2 * t->clip_v_ts_last - t->clip_v_ts_prev - first;
+			/* the ring's wall clock, as the timecode SEI gives it */
+			start = rss_ring_get_utc(t->ring, &utc_off, &utc_st) == 0
+					? first + utc_off
+					: rss_wallclock_us() - (rss_timestamp_us() - first);
+		}
+		rmr_cat_row_t row = {.kind = RMR_CAT_CLIP,
+				     .stream = t->ring_name,
+				     .tag = t->tag,
+				     .path = t->clip_path,
+				     .start_us = start,
+				     .length_us = length,
+				     .size = t->clip_bytes};
+		rmr_catalog_close_file(st->io, t->clip_fd, &t->clip_watch, st->catalog, &row);
 		RSS_DEBUG("motion clip closed: %s (%" PRIu64 " bytes)", t->clip_path,
 			  t->clip_bytes);
 		t->clip_fd = -1;
@@ -461,14 +611,19 @@ static int32_t rmr_local_day(void)
 static void close_timelapse(rmr_state_t *st)
 {
 	if (st->tl_mux) {
-		rmr_mux_finalize(st->tl_mux);
-		if (st->sign_enabled)
-			rmr_sign_stream_emit(&st->sign_tl, true, tl_write, st);
+		close_recording(st, st->tl_mux, -1, &st->sign_tl, tl_write_extra, st, false);
 		rmr_mux_destroy(st->tl_mux);
 		st->tl_mux = NULL;
 	}
 	if (st->tl_fd >= 0) {
-		rmr_io_close(st->io, st->tl_fd);
+		rmr_cat_row_t row = {.kind = RMR_CAT_TIMELAPSE,
+				     .stream = st->tracks[0].ring_name,
+				     .tag = "",
+				     .path = st->tl_path,
+				     .start_us = st->tl_start_rt_us,
+				     .length_us = rss_timestamp_us() - st->tl_start_mono_us,
+				     .size = st->tl_bytes};
+		rmr_catalog_close_file(st->io, st->tl_fd, &st->tl_watch, st->catalog, &row);
 		RSS_INFO("timelapse file closed: %s (%u frames, %" PRIu64 " bytes)", st->tl_path,
 			 st->tl.frames_in_file, st->tl_bytes);
 		st->tl_fd = -1;
@@ -498,9 +653,14 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		rmr_storage_close_segment(fd);
 		return -1;
 	}
+	if (rmr_io_watch(st->io, fd, &st->tl_watch) < 0)
+		RSS_WARN("timelapse: file not watched, it gets no catalog line");
+	rmr_catalog_hold(st->catalog, st->tl_path);
 
 	st->tl_fd = fd;
 	st->tl_bytes = 0;
+	st->tl_start_rt_us = rss_wallclock_us();
+	st->tl_start_mono_us = rss_timestamp_us();
 
 	/* Fragment-per-sample: without a next sample to derive from, each
 	 * sample's declared duration must be the playback grid step or the
@@ -510,7 +670,7 @@ static int open_timelapse(rmr_state_t *st, int32_t day)
 		rmr_sign_stream_begin(&st->sign_tl, &st->sign_key);
 	rmr_mux_start(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	rmr_tl_file_opened(&st->tl, day);
 	RSS_INFO("timelapse file: %s (1 frame per %llds, %u fps playback)", st->tl_path,
@@ -536,7 +696,7 @@ static void timelapse_write_sample(rmr_state_t *st, const uint8_t *data, uint32_
 	 * sample, mirroring the per-GOP pattern of the other writers. */
 	rmr_mux_flush_fragment(st->tl_mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&st->sign_tl, false, tl_write, st);
+		rmr_sign_stream_emit(&st->sign_tl, false, tl_write_extra, st);
 
 	int64_t dts = rmr_tl_sample_dts90(&st->tl);
 	rmr_video_sample_t vs = {
@@ -557,8 +717,13 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 	if (!t->clip_mux)
 		return;
 
-	if (t->clip_v_ts_base < 0)
+	if (t->clip_v_ts_base < 0) {
 		t->clip_v_ts_base = timestamp;
+		t->clip_v_ts_prev = t->clip_v_ts_last = timestamp;
+	} else if (timestamp > t->clip_v_ts_last) {
+		t->clip_v_ts_prev = t->clip_v_ts_last;
+		t->clip_v_ts_last = timestamp;
+	}
 
 	int64_t v_dts = (timestamp - t->clip_v_ts_base) * 90 / 1000;
 	rmr_video_sample_t vs = {
@@ -572,7 +737,7 @@ static void clip_write_video(rmr_track_t *t, const uint8_t *avcc, uint32_t avcc_
 	if (is_key) {
 		rmr_mux_flush_fragment(t->clip_mux);
 		if (t->st->sign_enabled)
-			rmr_sign_stream_emit(&t->sign_clip, false, clip_write, t);
+			rmr_sign_stream_emit(&t->sign_clip, false, clip_write_extra, t);
 	}
 	rmr_mux_write_video(t->clip_mux, &vs);
 }
@@ -771,9 +936,96 @@ static int open_clip_with_prebuffer(rmr_track_t *t)
 	return 0;
 }
 
+/* ── Catalog jobs ── */
+
+/* The writer has this much queued: the card is behind, the job waits */
+#define CATALOG_BUSY_BYTES (64 * 1024)
+
+static bool catalog_busy(void *ctx)
+{
+	const rmr_state_t *st = ctx;
+	return rmr_io_pending(st->io) > CATALOG_BUSY_BYTES;
+}
+
+static int catalog_status_reply(rmr_state_t *st, char *resp_buf, int resp_buf_size)
+{
+	static const char *const jobs[] = {"idle", "scan", "index", "rebuild"};
+	static const char *const results[] = {"ok", "failed", "stopped"};
+	rmr_cat_status_t s;
+	rmr_catalog_status(st->catalog, &s);
+
+	cJSON *r = cJSON_CreateObject();
+	if (!r)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
+	cJSON_AddBoolToObject(r, "catalog", s.available);
+	cJSON_AddBoolToObject(r, "scanned", s.scanned);
+	cJSON_AddBoolToObject(r, "scan_failed", s.scan_failed);
+	cJSON_AddNumberToObject(r, "unindexed_days", s.unindexed_days);
+	cJSON_AddNumberToObject(r, "unindexed_files", s.unindexed_files);
+	cJSON *keys = cJSON_AddArrayToObject(r, "unindexed_day_keys");
+	for (int i = 0; keys && i < s.nkeys; i++)
+		cJSON_AddItemToArray(keys, cJSON_CreateString(s.unindexed_keys[i]));
+	cJSON_AddBoolToObject(r, "unindexed_day_keys_cut", s.keys_cut);
+	cJSON_AddStringToObject(r, "job", jobs[s.job]);
+	cJSON_AddNumberToObject(r, "done_files", s.done_files);
+	cJSON_AddNumberToObject(r, "total_files", s.total_files);
+	cJSON *last = s.has_last ? cJSON_AddObjectToObject(r, "last_result")
+				 : cJSON_AddNullToObject(r, "last_result");
+	if (s.has_last && last) {
+		cJSON_AddStringToObject(last, "job", jobs[s.last.job]);
+		cJSON_AddStringToObject(last, "result", results[s.last.result]);
+		cJSON_AddNumberToObject(last, "days", s.last.days);
+		cJSON_AddNumberToObject(last, "added", s.last.added);
+		cJSON_AddNumberToObject(last, "fixed", s.last.fixed);
+		cJSON_AddNumberToObject(last, "removed", s.last.removed);
+		cJSON_AddNumberToObject(last, "skipped", s.last.skipped);
+		cJSON_AddNumberToObject(last, "errors", s.last.errors);
+	}
+	return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
+}
+
+static int catalog_job_reply(rmr_state_t *st, rmr_cat_job_t job, char *resp_buf, int resp_buf_size)
+{
+	if (!st->catalog)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "catalog is off");
+	int r = rmr_catalog_job_start(st->catalog, job);
+	if (r == -EBUSY)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "a job is running");
+	if (r == -ENOENT)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "no storage");
+	if (r < 0)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "cannot start the job");
+	return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+}
+
 /* ── Control socket handler ── */
 
-static cJSON *tracks_json(const rmr_state_t *st)
+/* An event another daemon saw, for the timeline: rmr alone writes a day
+ * file. Its ring need not be a recorded one: an event is its sensor's. */
+static int event_reply(rmr_state_t *st, const char *cmd_json, char *resp_buf, int resp_buf_size)
+{
+	if (!st->catalog)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "catalog is off");
+	if (!atomic_load(&st->armed))
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "recording is off");
+	struct timespec rt;
+	clock_gettime(CLOCK_REALTIME, &rt);
+	rmr_event_t e;
+	const char *why = rmr_event_parse(cmd_json, rss_timestamp_us(),
+					  (int64_t)rt.tv_sec * 1000000 + rt.tv_nsec / 1000, &e);
+	if (why)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size, why);
+	e.ev.utc_off_s = rmr_tz_offset(e.ev.start_us);
+	int r = rmr_catalog_queue_event(st->catalog, &e.ev);
+	if (r != 0)
+		return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+					   r == -EINVAL	   ? "bad event"
+					   : r == -ENOBUFS ? "the card is behind"
+							   : "no memory");
+	return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+}
+
+static cJSON *tracks_json(const rmr_state_t *st, const bool *stalled)
 {
 	cJSON *arr = cJSON_CreateArray();
 	if (!arr)
@@ -795,9 +1047,34 @@ static cJSON *tracks_json(const rmr_state_t *st)
 		cJSON_AddNumberToObject(o, "bytes", (double)t->bytes_written);
 		cJSON_AddNumberToObject(o, "frames_lost", (double)t->frames_lost);
 		cJSON_AddStringToObject(o, "clip", t->clip_mux ? t->clip_path : "");
+		cJSON_AddBoolToObject(o, "stalled", stalled[i]);
 		cJSON_AddItemToArray(arr, o);
 	}
 	return arr;
+}
+
+static bool segment_wanted(rmr_state_t *st);
+static bool clip_wanted(rmr_state_t *st);
+
+/* "stalled", per track: what is wanted now (segments, or a clip while its
+ * trigger holds) is not reaching the storage. A storage that is not
+ * writable stalls every track; otherwise a track is stalled while a file
+ * of its failed to open, write, sync or close and no sync or close queued
+ * since has run clean, and only while it has frames coming. Returns
+ * whether any is, or recording stopped on a full card. */
+static bool rmr_stalled(rmr_state_t *st, bool *stalled)
+{
+	bool seg = segment_wanted(st), clip = clip_wanted(st);
+	bool down = (seg && !st->storage_ok) || (clip && !st->clip_storage_ok);
+	bool any = st->full_stop;
+	for (int i = 0; i < st->track_count; i++) {
+		const rmr_track_t *t = &st->tracks[i];
+		stalled[i] = down || (t->ring && !t->idle &&
+				      ((seg && rmr_io_watch_failing(&t->segment_watch)) ||
+				       (clip && rmr_io_watch_failing(&t->clip_watch))));
+		any |= stalled[i];
+	}
+	return any;
 }
 
 static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata)
@@ -815,6 +1092,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		return rss_ctrl_resp_error(resp_buf, resp_buf_size, "missing cmd");
 
 	if (strcmp(cmd, "enable") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->armed, true);
 		atomic_store(&st->recording, true);
 		if (st->mode == RMR_MODE_BOTH)
@@ -823,6 +1101,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	}
 
 	if (strcmp(cmd, "disable") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->armed, false);
 		atomic_store(&st->recording, false);
 		atomic_store(&st->clip_recording, false);
@@ -832,6 +1111,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 	/* Continuous recording only: clips still start on events (a parked
 	 * dashcam records impacts, not the empty car park). */
 	if (strcmp(cmd, "pause") == 0) {
+		st->full_stop = false;
 		atomic_store(&st->recording, false);
 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
@@ -841,6 +1121,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		 * config) it must not switch recording back on. */
 		if (!atomic_load(&st->armed))
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "recording is off");
+		st->full_stop = false;
 		atomic_store(&st->recording, true);
 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 	}
@@ -881,6 +1162,16 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
 
+	if (strcmp(cmd, "event") == 0)
+		return event_reply(st, cmd_json, resp_buf, resp_buf_size);
+
+	if (strcmp(cmd, "catalog-status") == 0)
+		return catalog_status_reply(st, resp_buf, resp_buf_size);
+	if (strcmp(cmd, "catalog-index") == 0)
+		return catalog_job_reply(st, RMR_CAT_JOB_INDEX, resp_buf, resp_buf_size);
+	if (strcmp(cmd, "catalog-rebuild") == 0)
+		return catalog_job_reply(st, RMR_CAT_JOB_REBUILD, resp_buf, resp_buf_size);
+
 	if (strcmp(cmd, "status") == 0) {
 		static const char *mode_names[] = {"continuous", "motion", "both"};
 		cJSON *r = cJSON_CreateObject();
@@ -889,6 +1180,8 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddBoolToObject(r, "recording", atomic_load(&st->recording));
 		cJSON_AddBoolToObject(r, "clip", atomic_load(&st->clip_recording));
 		cJSON_AddBoolToObject(r, "enabled", atomic_load(&st->armed));
+		bool stalled[RMR_MAX_TRACKS];
+		cJSON_AddBoolToObject(r, "stalled", rmr_stalled(st, stalled));
 		cJSON_AddStringToObject(r, "mode", mode_names[st->mode]);
 		cJSON_AddStringToObject(r, "storage_path", rmr_storage_path(st->storage));
 		cJSON_AddStringToObject(r, "file", t0->segment_path);
@@ -904,7 +1197,7 @@ static int rmr_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		if (st->direct_io)
 			cJSON_AddNumberToObject(r, "io_direct_files", rmr_io_direct_files(st->io));
 		cJSON_AddBoolToObject(r, "timelapse", st->tl_enabled);
-		cJSON *tracks = tracks_json(st);
+		cJSON *tracks = tracks_json(st, stalled);
 		if (!tracks) {
 			cJSON_Delete(r);
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "alloc");
@@ -1019,11 +1312,14 @@ static void io_service(rmr_state_t *st)
 			    !rmr_storage_loops(st->storage)) {
 				RSS_ERROR("storage full, stopping recording");
 				atomic_store(&st->recording, false);
+				st->full_stop = true;
 			}
+			rmr_io_watch_fail(&t->segment_watch);
 			close_segment(t);
 		}
 		if (t->clip_fd >= 0 && (err = rmr_io_error(st->io, t->clip_fd)) != 0) {
 			RSS_ERROR("clip write failed: %s", strerror(err));
+			rmr_io_watch_fail(&t->clip_watch);
 			close_clip(t);
 		}
 	}
@@ -1042,17 +1338,13 @@ static void io_service(rmr_state_t *st)
 	 * cut must not take */
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->clip_mux && t->clip_fd >= 0) {
-			gps_patch_index(st, t->clip_mux, t->clip_fd);
-			rmr_io_sync(st->io, t->clip_fd);
-		}
+		if (t->clip_mux && t->clip_fd >= 0)
+			sync_index(st, t->clip_mux, t->clip_fd, &t->sign_clip, clip_write_extra, t);
 	}
 	for (int i = 0; i < st->track_count; i++) {
 		rmr_track_t *t = &st->tracks[i];
-		if (t->mux && t->segment_fd >= 0) {
-			gps_patch_index(st, t->mux, t->segment_fd);
-			rmr_io_sync(st->io, t->segment_fd);
-		}
+		if (t->mux && t->segment_fd >= 0)
+			sync_index(st, t->mux, t->segment_fd, &t->sign_seg, direct_write_extra, t);
 	}
 }
 
@@ -1283,7 +1575,7 @@ static bool segment_flush(rmr_track_t *t)
 	t->last_frag_bytes = need;
 	rmr_mux_flush_fragment(t->mux);
 	if (st->sign_enabled)
-		rmr_sign_stream_emit(&t->sign_seg, false, direct_write, t);
+		rmr_sign_stream_emit(&t->sign_seg, false, direct_write_extra, t);
 	return true;
 }
 
@@ -1365,7 +1657,8 @@ static void track_write_clip(rmr_track_t *t, bool clip_want, const rss_ring_slot
 	rmr_state_t *st = t->st;
 
 	/* Start clip with pre-buffer */
-	if (clip_want && !t->clip_mux && rmr_storage_available(st->clip_storage)) {
+	if (clip_want && !t->clip_mux &&
+	    (st->clip_storage_ok = rmr_storage_available(st->clip_storage))) {
 		if (open_clip_with_prebuffer(t) == 0)
 			RSS_INFO("motion clip active");
 	}
@@ -1747,8 +2040,10 @@ static void record_loop(rmr_state_t *st)
 		 * consumer quality at a fixed bitrate. Poll for media at 1Hz;
 		 * the reconnect paths below reattach when it appears, and
 		 * pre-roll staleness is age-bounded by the prebuffer window. */
-		bool have_dest = rmr_storage_available(st->storage) ||
-				 rmr_storage_available(st->clip_storage);
+		st->storage_ok = rmr_storage_available(st->storage);
+		if (!st->storage_ok)
+			st->clip_storage_ok = rmr_storage_available(st->clip_storage);
+		bool have_dest = st->storage_ok || st->clip_storage_ok;
 		if (!have_dest) {
 			if (!standby) {
 				standby = true;
@@ -1850,6 +2145,8 @@ int main(int argc, char **argv)
 	st.running = dctx.running;
 	st.tl_fd = -1;
 	st.tl_enabled = tl_enabled;
+	st.storage_ok = true; /* until the main loop's first look */
+	st.clip_storage_ok = true;
 	atomic_store(&st.armed, rec_enabled);
 	rmr_tl_init(&st.tl, rss_config_get_int(dctx.cfg, "timelapse", "interval", 10),
 		    rss_config_get_int(dctx.cfg, "timelapse", "playback_fps", 30),
@@ -1964,6 +2261,30 @@ int main(int argc, char **argv)
 		.cleanup_delay_ms = 15000,
 		.hour_dirs = rss_config_get_bool(dctx.cfg, "recording", "hour_dirs", true),
 	};
+	/* The catalog first, so that the storage threads find it there: at
+	 * the root the storage takes, the configured one or the card picked
+	 * now. Best effort: recording goes on without it. */
+	if (rss_config_get_bool(dctx.cfg, "recording", "catalog", true)) {
+		char cat_root[256];
+		if (scfg.base_path[0])
+			snprintf(cat_root, sizeof(cat_root), "%s", scfg.base_path);
+		else
+			rmr_storage_pick_root(cat_root, sizeof(cat_root));
+		st.catalog = rmr_catalog_open(cat_root);
+		for (int i = 0; i < st.track_count; i++) {
+			rmr_catalog_watch(st.catalog, &st.tracks[i].segment_watch);
+			rmr_catalog_watch(st.catalog, &st.tracks[i].clip_watch);
+		}
+		rmr_catalog_watch(st.catalog, &st.tl_watch);
+		for (int i = 0; i < st.track_count; i++)
+			rmr_catalog_add_track(st.catalog, st.tracks[i].ring_name, st.tracks[i].tag);
+		rmr_catalog_set_busy(st.catalog, catalog_busy, &st);
+		rmr_catalog_set_auto_index(st.catalog, true);
+	}
+	if (st.catalog) {
+		scfg.on_delete = catalog_deleted;
+		scfg.hook_ctx = st.catalog;
+	}
 	st.storage = rmr_storage_create(&scfg);
 	if (!st.storage) {
 		RSS_FATAL("storage init failed");
@@ -1996,6 +2317,10 @@ int main(int argc, char **argv)
 		};
 		if (ccfg.segment_minutes < 1)
 			ccfg.segment_minutes = 1;
+		if (st.catalog) {
+			ccfg.on_delete = catalog_deleted;
+			ccfg.hook_ctx = st.catalog;
+		}
 		st.clip_storage = rmr_storage_create(&ccfg);
 		if (!st.clip_storage)
 			RSS_WARN("clip storage init failed — motion clips disabled");
@@ -2019,6 +2344,11 @@ int main(int argc, char **argv)
 			.hour_dirs = scfg.hour_dirs,
 		};
 		st.lock_after_sec = rss_config_get_int(dctx.cfg, "recording", "lock_after_sec", 0);
+		if (st.catalog) {
+			lcfg.on_delete = catalog_deleted;
+			lcfg.on_move = catalog_moved;
+			lcfg.hook_ctx = st.catalog;
+		}
 		st.lock_storage = rmr_storage_create(&lcfg);
 		if (!st.lock_storage)
 			RSS_WARN("locked storage init failed - locking disabled");
@@ -2036,10 +2366,24 @@ int main(int argc, char **argv)
 			.segment_minutes = 24 * 60,
 			.max_storage_mb = rss_config_get_int(dctx.cfg, "timelapse", "max_mb", 2048),
 		};
+		if (st.catalog) {
+			tcfg.on_delete = catalog_deleted;
+			tcfg.hook_ctx = st.catalog;
+		}
 		st.tl_storage = rmr_storage_create(&tcfg);
 		if (!st.tl_storage)
 			RSS_WARN("timelapse storage init failed — timelapse disabled");
 	}
+
+	/* Where the catalog believes an absolute path: the storages' roots
+	 * when one lies outside its own (a card picked apart) */
+	rmr_catalog_add_root(st.catalog, rmr_storage_path(st.storage));
+	if (st.clip_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.clip_storage));
+	if (st.lock_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.lock_storage));
+	if (st.tl_storage)
+		rmr_catalog_add_root(st.catalog, rmr_storage_path(st.tl_storage));
 
 	/* Start continuous recording for 'continuous' and 'both' modes,
 	 * but never when only the timelapse enabled this daemon. */
@@ -2050,6 +2394,11 @@ int main(int argc, char **argv)
 	else
 		RSS_INFO("mode=motion — waiting for trigger");
 
+	/* Count what has no line, for catalog-status (nothing to do without
+	 * a card: a later status request starts it) */
+	if (st.catalog)
+		rmr_catalog_job_start(st.catalog, RMR_CAT_JOB_SCAN);
+
 	/* Run main loop */
 	record_loop(&st);
 
@@ -2058,6 +2407,7 @@ int main(int argc, char **argv)
 cleanup:
 	if (st.ctrl)
 		rss_ctrl_destroy(st.ctrl);
+	rmr_catalog_job_stop(st.catalog); /* asks st.io: before it goes */
 	close_all_files(&st);
 	if (st.tl_mux)
 		close_timelapse(&st);
@@ -2081,7 +2431,8 @@ cleanup:
 		rss_ring_close(st.tele_ring);
 	if (st.audio_pb)
 		rmr_prebuf_destroy(st.audio_pb);
-	rmr_io_destroy(st.io); /* drains: every queued byte and close runs */
+	rmr_io_destroy(st.io); /* drains: every queued byte, close and catalog row runs */
+	rmr_catalog_close(st.catalog);
 	rss_config_free(dctx.cfg);
 
 	rss_daemon_cleanup("rmr");

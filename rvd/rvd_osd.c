@@ -429,6 +429,19 @@ static void read_shm_and_push(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	push_region(st, s, reg);
 }
 
+/* The producer's buffer is gone: let go of it, and of what it last drew */
+static void drop_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
+{
+	RSS_INFO("osd %d/%s: producer gone, clearing", s, reg->name);
+	rss_osd_close(reg->shm);
+	reg->shm = NULL;
+	reg->no_update_ticks = 0;
+	if (reg->local_buf) {
+		memset(reg->local_buf, 0, reg->width * reg->height * 4);
+		push_region(st, s, reg);
+	}
+}
+
 /*
  * Try to open SHM for a region, or reopen if ROD restarted.
  * Handles SHM dimension changes by reallocating local_buf.
@@ -444,9 +457,7 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	if (reg->shm) {
 		if (!shm_is_stale(reg->shm, s, reg->name))
 			return;
-		RSS_INFO("osd shm %s: producer restarted, reopening", name);
-		rss_osd_close(reg->shm);
-		reg->shm = NULL;
+		drop_shm(st, s, reg);
 	}
 	reg->shm = rss_osd_open(name);
 	if (!reg->shm)
@@ -691,16 +702,8 @@ void rvd_osd_check(rvd_state_t *st)
 			if (!reg->active || !reg->shm)
 				continue;
 
-			if (shm_is_stale(reg->shm, s, reg->name)) {
-				RSS_INFO("osd %d/%s: producer gone, clearing", s, reg->name);
-				rss_osd_close(reg->shm);
-				reg->shm = NULL;
-				reg->no_update_ticks = 0;
-				if (reg->local_buf) {
-					memset(reg->local_buf, 0, reg->width * reg->height * 4);
-					push_region(st, s, reg);
-				}
-			}
+			if (shm_is_stale(reg->shm, s, reg->name))
+				drop_shm(st, s, reg);
 		}
 	}
 

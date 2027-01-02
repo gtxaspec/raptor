@@ -1536,6 +1536,15 @@ TEST ivs_status_works_regardless_of_active(void)
 	ASSERT(strstr(resp, "\"ok\"") != NULL);
 	ASSERT(strstr(resp, "\"active\":false") != NULL);
 	ASSERT(strstr(resp, "\"motion\":true") != NULL);
+	/* only the move algorithm has a strength */
+	ASSERT(strstr(resp, "strength") == NULL);
+	st.ivs_zones = 16;
+	atomic_store(&st.ivs_strength, 25);
+	call("{\"cmd\":\"ivs-status\"}");
+	ASSERT(strstr(resp, "\"strength\":25") != NULL);
+	atomic_store(&st.ivs_motion, false);
+	call("{\"cmd\":\"ivs-status\"}");
+	ASSERT(strstr(resp, "\"strength\":25") != NULL); /* of the last motion */
 	teardown();
 	PASS();
 }

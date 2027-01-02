@@ -32,4 +32,13 @@ static inline bool rvd_ivs_rate_due(rvd_ivs_rate_t *r, int64_t now_us)
 	return true;
 }
 
+/* [motion] algorithm = ring: publish the frame at now_us? Only while a reader
+ * holds the ring (rss_ring_acquire), and then at the interval. The rate is
+ * asked only when there is a reader, so frames skipped for want of one don't
+ * use intervals up: the first frame after a reader arrives goes out at once. */
+static inline bool rvd_ivs_ring_due(rvd_ivs_rate_t *r, uint32_t readers, int64_t now_us)
+{
+	return readers > 0 && rvd_ivs_rate_due(r, now_us);
+}
+
 #endif /* RVD_IVS_RATE_H */

@@ -393,6 +393,143 @@ direct_expect "configured IVDC main, no ISP OSD: the missing main OSD is a warni
 direct_run no-ivdc-osd - on RSS_MOCK_ISP_OSD=1
 direct_absent "no IVDC main: the IPU OSD stays" "using hybrid OSD"
 
+# ── The nn ring on a HAL without an IVS stage ──
+# Infinity6C has no IVS groups; ring mode takes its frames from the
+# framesource and must come up without one.
+sed -e '/^\[motion\]/,/^$/ s/^enabled = false/enabled = true\nalgorithm = ring\ndetect_interval_ms = 100/' \
+    "$CONFIG" > "$LOG_DIR/nn-ring.conf"
+env RSS_MOCK_NO_IVS=1 "$OUT/rvd" -c "$LOG_DIR/nn-ring.conf" -f -d > "$LOG_DIR/rvd-nn-ring.log" 2>&1 &
+nn_pid=$!
+for i in $(seq 1 30); do
+    grep -q "frame ring thread started" "$LOG_DIR/rvd-nn-ring.log" 2>/dev/null && break
+    kill -0 "$nn_pid" 2>/dev/null || break
+    sleep 0.1
+done
+check_contains "nn ring, no IVS stage: rvd reports detection active" '"active":true' \
+    "$OUT/raptorctl" rvd ivs-status
+nn_out=$(timeout 5 "$OUT/ringdump" nn -f -n 3 2>&1) || true
+if printf '%s' "$nn_out" | grep -q "NV12"; then
+    pass "nn ring, no IVS stage: the ring carries NV12"
+else
+    fail "nn ring, no IVS stage: the ring carries NV12" "$nn_out"
+fi
+if printf '%s' "$nn_out" | grep -q "345600"; then
+    pass "nn ring, no IVS stage: a reader gets whole sub stream frames"
+else
+    fail "nn ring, no IVS stage: a reader gets whole sub stream frames" "$nn_out"
+fi
+kill "$nn_pid" 2>/dev/null || true
+wait "$nn_pid" 2>/dev/null || true
+if grep -q "AddressSanitizer\|runtime error" "$LOG_DIR/rvd-nn-ring.log"; then
+    fail "nn ring, no IVS stage: rvd stops cleanly" "see $LOG_DIR/rvd-nn-ring.log"
+else
+    pass "nn ring, no IVS stage: rvd stops cleanly"
+fi
+
+# ── The detection overlay ──
+# Hidden, it has no buffer (it is a whole frame, twice); shown, it draws the
+# boxes of the daemon that detects, here a stand-in rai with one box; and the
+# boxes go when it is hidden or that daemon is gone.
+echo "=== Detection overlay ==="
+# rod's privacy element needs a font to start
+overlay_font=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
+[ -f "$overlay_font" ] || overlay_font=$(find /usr/share/fonts -name '*.ttf' 2>/dev/null | head -1)
+if [ -z "$overlay_font" ]; then
+    skip "overlay: no font on this machine"
+else
+{
+    sed -e '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' \
+        -e "/^\[osd\]/a font = $overlay_font" "$LOG_DIR/nn-ring.conf"
+    printf '\n[osd.detect]\ntype = overlay\nposition = 0,0\nsub_only = true\nvisible = false\n'
+} > "$LOG_DIR/overlay.conf"
+cat > "$LOG_DIR/fake-rai.py" <<'RAI_EOF'
+import json, os, socket, sys
+if os.path.exists(sys.argv[1]):
+    os.unlink(sys.argv[1])
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(5)
+box = {"x0": 100, "y0": 100, "x1": 200, "y1": 200, "confidence": 0.9, "class": 0}
+r = json.dumps({"status": "ok", "active": True, "motion": True, "count": 1,
+                "width": 640, "height": 360, "detections": [box]}).encode()
+while True:
+    c, _ = s.accept()
+    c.recv(4096)
+    c.sendall(len(r).to_bytes(2, "big") + r)
+    c.close()
+RAI_EOF
+overlay_shm=/dev/shm/rss_osd_osd_1_detect
+# whether the buffer rvd reads carries a box, which is opaque green: a page of
+# header (buffer size at 12, active buffer at 16), then the two buffers
+cat > "$LOG_DIR/overlay-drawn.py" <<'DRAWN_EOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+size, active = struct.unpack_from("II", d, 12)
+at = 4096 + (active & 1) * size
+sys.exit(b"\x00\xff\x00\xff" * 8 not in d[at:at + size])
+DRAWN_EOF
+overlay_drawn() {
+    [ -e "$overlay_shm" ] && python3 -I "$LOG_DIR/overlay-drawn.py" "$overlay_shm"
+}
+# overlay_wait <drawn|blank>: up to 5 s for it
+overlay_wait() {
+    for _ in $(seq 1 25); do
+        if overlay_drawn; then now=drawn; else now=blank; fi
+        [ "$now" = "$1" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+python3 -I "$LOG_DIR/fake-rai.py" /run/rss/rai.sock &
+fake_pid=$!
+"$OUT/rod" -c "$LOG_DIR/overlay.conf" -f -d > "$LOG_DIR/rod-overlay.log" 2>&1 &
+rod_pid=$!
+for i in $(seq 1 30); do [ -S /run/rss/rod.sock ] && break; sleep 0.1; done
+if [ ! -e "$overlay_shm" ] && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "overlay: hidden, it has no buffer"
+else
+    fail "overlay: hidden, it has no buffer" "$(tail -3 "$LOG_DIR/rod-overlay.log")"
+fi
+"$OUT/raptorctl" rod show-element detect > /dev/null 2>&1 || true
+if overlay_wait drawn; then pass "overlay: shown, it draws rai's box"
+else fail "overlay: shown, it draws rai's box" "$(tail -3 "$LOG_DIR/rod-overlay.log")"; fi
+"$OUT/raptorctl" rod hide-element detect > /dev/null 2>&1 || true
+sleep 1
+if overlay_wait blank; then pass "overlay: hidden again, it is blank"
+else fail "overlay: hidden again, it is blank" "a box is left"; fi
+"$OUT/raptorctl" rod show-element detect > /dev/null 2>&1 || true
+overlay_wait drawn || true
+kill "$fake_pid" 2>/dev/null || true
+wait "$fake_pid" 2>/dev/null || true
+if [ "$now" = drawn ] && overlay_wait blank; then pass "overlay: rai gone, its boxes go too"
+else fail "overlay: rai gone, its boxes go too" "a box is left"; fi
+# killed with its boxes on, rod leaves the buffer, and rvd keeps the region with it
+python3 -I "$LOG_DIR/fake-rai.py" /run/rss/rai.sock &
+fake_pid=$!
+overlay_wait drawn || true
+kill -9 "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+rm -f /run/rss/rod.sock
+"$OUT/rod" -c "$LOG_DIR/overlay.conf" -f -d >> "$LOG_DIR/rod-overlay.log" 2>&1 &
+rod_pid=$!
+for i in $(seq 1 30); do [ -S /run/rss/rod.sock ] && break; sleep 0.1; done
+if [ "$now" = drawn ] && [ ! -e "$overlay_shm" ] && "$OUT/raptorctl" rod status > /dev/null 2>&1; then
+    pass "overlay: hidden after rod was killed, its old buffer is gone"
+else
+    fail "overlay: hidden after rod was killed, its old buffer is gone" "$(ls -l "$overlay_shm" 2>&1)"
+fi
+kill "$fake_pid" 2>/dev/null || true
+wait "$fake_pid" 2>/dev/null || true
+rm -f /run/rss/rai.sock
+kill "$rod_pid" 2>/dev/null || true
+wait "$rod_pid" 2>/dev/null || true
+if grep -q "AddressSanitizer\|runtime error" "$LOG_DIR/rod-overlay.log"; then
+    fail "overlay: rod stops cleanly" "see $LOG_DIR/rod-overlay.log"
+else
+    pass "overlay: rod stops cleanly"
+fi
+fi
+
 # ── Snapshots on a second sensor ──
 # A sensor's snapshot rings are jpeg0/jpeg1 behind its prefix (s1_jpeg0,
 # s1_jpeg1: 27-multi-sensor.md, and the names rhd opens). Shaped like a T23
@@ -1407,12 +1544,156 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
         fail "recording carries ST 0604 SEI" "none found"
     # One flipped byte inside the first fragment must break the chain
     cp "$REC_FILE" "$LOG_DIR/tampered.mp4"
-    printf '\xff' | dd of="$LOG_DIR/tampered.mp4" bs=1 seek=2000 conv=notrunc 2>/dev/null
+    # found by name: the moov and the sidx ahead of it vary in size
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[b.find(b"moof") + 96] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered.mp4"
     if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered.mp4" \
         > "$LOG_DIR/rverify-tamper.log" 2>&1; then
         fail "tampered recording rejected" "rverify passed a tampered file"
     else
         pass "tampered recording rejected"
+    fi
+    # The sidx's unused reserved slots are signed as written
+    cp "$REC_FILE" "$LOG_DIR/tampered-index.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-index.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-index.mp4" \
+        > "$LOG_DIR/rverify-tamper-index.log" 2>&1; then
+        fail "tampered index reservation rejected" "rverify passed a tampered file"
+    else
+        pass "tampered index reservation rejected"
+    fi
+    # Raising the sidx reference_count must not hide that edit: the count
+    # inside the sidx is patched after the signature.
+    cp "$REC_FILE" "$LOG_DIR/tampered-count.mp4"
+    python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); i = b.find(b"sidx") - 4; b[i + 38] = 0xff; b[i + 39] = 0xff; b[i + int.from_bytes(b[i:i + 4], "big") - 4] ^= 0xff; open(p, "wb").write(b)' \
+        "$LOG_DIR/tampered-count.mp4"
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tampered-count.mp4" \
+        > "$LOG_DIR/rverify-tamper-count.log" 2>&1; then
+        fail "raised sidx count still rejected" "rverify passed a tampered file"
+    else
+        pass "raised sidx count still rejected"
+    fi
+    # A count appended after mfra must not hide a reserved-slot edit.
+    # A clean suffix is rejected. Clearing the final flag, which is not
+    # signed, does not let that suffix through. The edit has to fail as a
+    # span hash mismatch.
+    python3 - "$REC_FILE" "$LOG_DIR" <<'PY'
+import sys
+rec, log = sys.argv[1], sys.argv[2]
+base = bytearray(open(rec, "rb").read())
+extra = bytearray(16)
+extra[3] = 16
+extra[4:8] = b"free"
+extra[8:12] = b"RMR1"
+extra[12] = 0xff
+extra[13] = 0xff
+open(log + "/tailcount-clean.mp4", "wb").write(bytes(base + extra))
+cleared = bytearray(base)
+uuid = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
+              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
+pos = 0
+last = -1
+while pos + 8 <= len(cleared):
+    size = int.from_bytes(cleared[pos:pos + 4], "big")
+    if size < 8 or pos + size > len(cleared):
+        break
+    if (cleared[pos + 4:pos + 8] == b"uuid" and size == 164 and
+            cleared[pos + 8:pos + 24] == uuid):
+        last = pos
+    pos += size
+if last < 0:
+    sys.exit("no signature box")
+cleared[last + 25] &= ~1
+open(log + "/tailcount-cleared.mp4", "wb").write(bytes(cleared + extra))
+i = base.find(b"sidx") - 4
+base[i + int.from_bytes(base[i:i + 4], "big") - 1] ^= 0xA5
+open(log + "/tailcount-dirty.mp4", "wb").write(base + extra)
+PY
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-clean.mp4" \
+        > "$LOG_DIR/rverify-tailcount-clean.log" 2>&1; then
+        fail "trailing count is unsigned" "rverify accepted bytes after mfra"
+    elif grep -q 'span hash mismatch' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        fail "trailing count is unsigned" "a clean suffix broke a span hash"
+    elif grep -q 'unsigned bytes after final box' "$LOG_DIR/rverify-tailcount-clean.log"; then
+        pass "trailing count is unsigned"
+    else
+        fail "trailing count is unsigned" "see rverify-tailcount-clean.log"
+    fi
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-cleared.mp4" \
+        > "$LOG_DIR/rverify-tailcount-cleared.log" 2>&1; then
+        fail "cleared final flag still rejects a suffix" "rverify accepted bytes after mfra"
+    elif grep -q 'unsigned bytes after final box' "$LOG_DIR/rverify-tailcount-cleared.log"; then
+        pass "cleared final flag still rejects a suffix"
+    else
+        fail "cleared final flag still rejects a suffix" "see rverify-tailcount-cleared.log"
+    fi
+    if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/tailcount-dirty.mp4" \
+        > "$LOG_DIR/rverify-tailcount-dirty.log" 2>&1; then
+        fail "trailing count does not hide a reserved slot" "rverify passed a tampered file"
+    elif grep -q 'span hash mismatch' "$LOG_DIR/rverify-tailcount-dirty.log"; then
+        pass "trailing count does not hide a reserved slot"
+    else
+        fail "trailing count does not hide a reserved slot" "not a span hash mismatch"
+    fi
+    # A closed segment with a signed count below its final one: cut right
+    # after that count's signature it verifies, the slots past the count
+    # (patched at close) reported unsigned; with only its mfra removed it is
+    # incomplete, not tampered. Both need such a count, which depends on
+    # where a sync fell: skipped when no segment of the run has one.
+    CNT_FILE=$(python3 - "$LOG_DIR/rec" "$LOG_DIR/cut-count.mp4" "$LOG_DIR/nomfra.mp4" <<'CNTCUT_EOF'
+import os, sys
+UUID = bytes([0xb0, 0x50, 0xbf, 0x07, 0x88, 0x56, 0x45, 0x98,
+              0x86, 0x9e, 0x44, 0xc4, 0xdc, 0x20, 0x8f, 0x26])
+def boxes(d):
+    pos = 0
+    while pos + 8 <= len(d):
+        size = int.from_bytes(d[pos:pos + 4], "big")
+        if size < 8 or pos + size > len(d):
+            return
+        yield pos, size, d[pos + 4:pos + 8]
+        pos += size
+files = []
+for root, _, names in os.walk(sys.argv[1]):
+    if "timelapse" not in root:
+        files += [os.path.join(root, n) for n in names if n.endswith(".mp4")]
+for f in sorted(files):
+    d = open(f, "rb").read()
+    bl = list(boxes(d))
+    sidx = [p for p, s, t in bl if t == b"sidx"]
+    mfra = [p for p, s, t in bl if t == b"mfra"]
+    if not sidx or not mfra:
+        continue
+    refs = int.from_bytes(d[sidx[0] + 38:sidx[0] + 40], "big")
+    for k, (p, s, t) in enumerate(bl):
+        if t == b"free" and d[p + 8:p + 12] == b"RMR1":
+            n = int.from_bytes(d[p + 12:p + 14], "big")
+            nxt = bl[k + 1] if k + 1 < len(bl) else None
+            if (n < refs and nxt and nxt[2] == b"uuid" and nxt[1] == 164 and
+                    d[nxt[0] + 8:nxt[0] + 24] == UUID):
+                open(sys.argv[2], "wb").write(d[:nxt[0] + nxt[1]])
+                open(sys.argv[3], "wb").write(d[:mfra[-1]])
+                print(f)
+                sys.exit(0)
+CNTCUT_EOF
+    )
+    if [ -n "$CNT_FILE" ]; then
+        CNT=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/cut-count.mp4" 2>&1 || true)
+        if echo "$CNT" | grep -q 'sidx slots past the [0-9]* signed references are not signed' &&
+            echo "$CNT" | grep -q 'RESULT: VERIFIED'; then
+            pass "cut after a signed count: slots past it unsigned, verified"
+        else
+            fail "cut after a signed count: slots past it unsigned, verified" "$(echo "$CNT" | tail -1)"
+        fi
+        NOMFRA=$("$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/nomfra.mp4" 2>&1 || true)
+        if echo "$NOMFRA" | grep -q 'RESULT: INCOMPLETE'; then
+            pass "closed recording without its mfra is incomplete"
+        else
+            fail "closed recording without its mfra is incomplete" "$(echo "$NOMFRA" | tail -1)"
+        fi
+    else
+        skip "cut after a signed count: slots past it unsigned, verified" "no segment with a count below its final one"
+        skip "closed recording without its mfra is incomplete" "no segment with a count below its final one"
     fi
 else
     skip "signed recording verification" "no recording or rverify missing"
@@ -1483,6 +1764,37 @@ GPSMOD_EOF
         else
             fail "cut recording is truncated, not tampered" "$(echo "$CUT" | tail -1)"
         fi
+        # Cut from a closed file, the sidx slots past the last count that
+        # survived were filled after it: reported unsigned, not tampered
+        # (the references inside a count are not signed either).
+        # Whether the file names references past the last count left: the
+        # sidx count (patched at close) against the last RMR1 count.
+        PAST=$(python3 - "$LOG_DIR/gps-cut.mp4" <<'CUTCOUNT_EOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+i = d.find(b"sidx") - 4
+refs = int.from_bytes(d[i + 38:i + 40], "big")
+last, pos = -1, 0
+while pos + 8 <= len(d):
+    size = int.from_bytes(d[pos:pos + 4], "big")
+    if size < 8 or pos + size > len(d):
+        break
+    if d[pos + 4:pos + 8] == b"free" and d[pos + 8:pos + 12] == b"RMR1":
+        last = int.from_bytes(d[pos + 12:pos + 14], "big")
+    pos += size
+print("none" if last < 0 else ("yes" if refs > last else "no"))
+CUTCOUNT_EOF
+        )
+        case "$PAST" in
+        yes)
+            if echo "$CUT" | grep -q 'sidx slots past the [0-9]* signed references are not signed'; then
+                pass "cut recording: sidx slots past the signed count reported unsigned"
+            else
+                fail "cut recording: sidx slots past the signed count reported unsigned" "no note"
+            fi
+            ;;
+        *) skip "cut recording: sidx slots past the signed count reported unsigned" "no reference past a count before the cut ($PAST)" ;;
+        esac
     else
         fail "GPS edit legs" "could not build the modified copies"
     fi

@@ -5,10 +5,10 @@
  * boxes. Each box signs the SHA-512 of all file bytes since the
  * previous box (the "span") chained to the previous signature, so
  * removing, reordering, or altering any byte of any span breaks the
- * chain. Spans are: the init segment (genesis box after ftyp+moov),
- * each fragment group (box after moof+mdat), and the mfra tail
- * (final box, flagged, proves clean close). Files cut by power loss
- * verify up to the last complete box.
+ * chain. The final box is written before mfra. Its SHA-512 is the
+ * preceding span concatenated with that mfra, and the flag marks a
+ * clean close. Files cut by power loss verify up to the last complete
+ * box.
  *
  * Box layout (164 bytes):
  *   4  size          8+16+4+8+64+64, big-endian
