@@ -54,6 +54,8 @@ RIC_BIN = os.environ.get("RIC_BIN", "asan-out/ric")
 ADC_PRELOAD = os.environ.get("RIC_ADC_PRELOAD", "")
 POLL_MS = 200
 EXPOSURE_VALID_AE_LUMA = 1 << 2
+SAN_MARKERS = ("ERROR: AddressSanitizer", "WARNING: ThreadSanitizer", "ERROR: ThreadSanitizer",
+               "ERROR: LeakSanitizer", "runtime error:")
 
 PASS = 0
 FAIL = 0
@@ -441,6 +443,7 @@ class Ric:
             f.write("poll_interval_ms = %d\n" % poll_ms)
             f.write(conf_extra)
             f.write("\n[log]\nlevel = debug\n")
+        self.name = name
         self.logpath = "%s/%s.log" % (WORK, name)
         self.log = open(self.logpath, "w")
         env = dict(os.environ)
@@ -480,6 +483,12 @@ class Ric:
             os.unlink(RUN_DIR + "/ric.sock")
         except OSError:
             pass
+        # Here and not at the end of the suite: some scenarios start ric
+        # again under the same name, which begins the log anew.
+        text = self.read_log()
+        found = [i for i in map(text.find, SAN_MARKERS) if i >= 0]
+        if found:
+            result(False, "%s: sanitizer report" % self.name, text[min(found):min(found) + 1500])
 
 
 def wait_for(cond, timeout, step=0.05):

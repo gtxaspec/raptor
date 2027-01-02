@@ -157,6 +157,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# After cleanup: a race or a leak may be reported as late as the exit. Each
+# pass writes logs of its own.
+check_reports() { # check_reports <suffix>
+    for d in rings rvd rsd rhd rwd rsr; do
+        rep="$(grep -m 1 -A 12 "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer\|\(WARNING\|ERROR\): ThreadSanitizer" \
+            "$LOG/$d-$1.log" || true)"
+        if [ -z "$rep" ]; then
+            pass "$d: no sanitizer report"
+        else
+            fail "$d: sanitizer report" "$rep"
+        fi
+    done
+}
+
 start_stack() { # start_stack <suffix> [preload]
     sfx="$1"; preload="$2"
     mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
@@ -206,6 +220,7 @@ else
 fi
 
 cleanup
+check_reports native
 
 echo "=== pass 2: simulated IPv6-less kernel (EAFNOSUPPORT shim) ==="
 start_stack noipv6 "$SHIM"
@@ -232,6 +247,7 @@ check "rsr SRT listening on v4 UDP" "no v4 udp listener" \
 
 cleanup
 trap - EXIT
+check_reports noipv6
 
 echo ""
 echo "net fallback: $PASS pass, $FAIL fail, ${SKIP:-0} skipped"
