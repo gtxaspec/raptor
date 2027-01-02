@@ -623,15 +623,20 @@ static bool is_hour_dir(const char *n)
 }
 
 typedef struct {
-	size_t name_off; /* basename in path; an offset survives realloc and qsort */
-	char path[1024];
+	char *path;
+	const char *name; /* basename in path */
 } day_file_t;
 
-#define DF_NAME(f) ((f)->path + (f)->name_off)
+static void free_day(day_file_t *files, int count)
+{
+	for (int i = 0; i < count; i++)
+		free(files[i].path);
+	free(files);
+}
 
 static int day_file_cmp(const void *a, const void *b)
 {
-	return strcmp(DF_NAME((const day_file_t *)a), DF_NAME((const day_file_t *)b));
+	return strcmp(((const day_file_t *)a)->name, ((const day_file_t *)b)->name);
 }
 
 /* Files of one day, flat or in hour subdirectories, oldest name first.
@@ -666,11 +671,15 @@ static day_file_t *collect_day(const char *day_path, int *count)
 				out = t;
 				cap *= 2;
 			}
+			char path[1024];
 			if (hour)
-				snprintf(out[n].path, sizeof(out[n].path), "%s/%s", sub, names[k]);
+				snprintf(path, sizeof(path), "%s/%s", sub, names[k]);
 			else
-				snprintf(out[n].path, sizeof(out[n].path), "%s", sub);
-			out[n].name_off = (size_t)(strrchr(out[n].path, '/') + 1 - out[n].path);
+				snprintf(path, sizeof(path), "%s", sub);
+			out[n].path = strdup(path);
+			if (!out[n].path)
+				break;
+			out[n].name = strrchr(out[n].path, '/') + 1;
 			n++;
 		}
 		if (names)
@@ -708,10 +717,10 @@ static int64_t dir_mp4_size(const char *dir_path)
 	int64_t total = 0;
 	for (int i = 0; f && i < n; i++) {
 		struct stat st;
-		if (is_rec_mp4(DF_NAME(&f[i])) && stat(f[i].path, &st) == 0)
+		if (is_rec_mp4(f[i].name) && stat(f[i].path, &st) == 0)
 			total += st.st_size;
 	}
-	free(f);
+	free_day(f, n);
 	return total;
 }
 
@@ -1031,13 +1040,13 @@ static int enforce_limit_locked(rmr_storage_t *st)
 			continue;
 		int j = 0;
 		while (j < file_count && c.freed < c.need) {
-			const char *first = DF_NAME(&files[j]);
+			const char *first = files[j].name;
 			size_t key = strcspn(first, "_.");
 			int g = j, seq = -1;
 			int64_t mtime = 0;
 			bool in_use = false;
-			while (g < file_count && strncmp(DF_NAME(&files[g]), first, key) == 0 &&
-			       (DF_NAME(&files[g])[key] == '_' || DF_NAME(&files[g])[key] == '.')) {
+			while (g < file_count && strncmp(files[g].name, first, key) == 0 &&
+			       (files[g].name[key] == '_' || files[g].name[key] == '.')) {
 				struct stat fst; /* one stat per file serves all three */
 				if (stat(files[g].path, &fst) == 0) {
 					in_use = in_use || held_st(held, held_n, &fst);
@@ -1066,7 +1075,7 @@ static int enforce_limit_locked(rmr_storage_t *st)
 			gr->day = i;
 			gr->n = 0;
 			for (int k = j; k < g && gr->n < 4; k++)
-				if (is_rec_mp4(DF_NAME(&files[k])))
+				if (is_rec_mp4(files[k].name))
 					gr->paths[gr->n++] = strdup(files[k].path);
 			if (gr->n) {
 				if (later)
@@ -1076,7 +1085,7 @@ static int enforce_limit_locked(rmr_storage_t *st)
 			}
 			j = g;
 		}
-		free(files);
+		free_day(files, file_count);
 	}
 	clean_flush_window(&c);
 

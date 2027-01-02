@@ -1013,6 +1013,69 @@ TEST storage_cleanup_order_many_mixed(void)
 	PASS();
 }
 
+/* From sanitizer/allocator_interface.h, which gcc does not always install.
+ * ASan and TSan, one of which every build of the suite has, both define them. */
+int __sanitizer_install_malloc_and_free_hooks(void (*on_malloc)(const volatile void *, size_t),
+					      void (*on_free)(const volatile void *));
+size_t __sanitizer_get_allocated_size(const volatile void *p);
+
+/* Heap in use, counted by those hooks: now and at the most */
+static long heap_now, heap_peak;
+
+static void count_alloc(const volatile void *p, size_t size)
+{
+	(void)p;
+	long now = __atomic_add_fetch(&heap_now, (long)size, __ATOMIC_RELAXED);
+	if (now > __atomic_load_n(&heap_peak, __ATOMIC_RELAXED))
+		__atomic_store_n(&heap_peak, now, __ATOMIC_RELAXED);
+}
+
+static void count_free(const volatile void *p)
+{
+	if (p)
+		__atomic_sub_fetch(&heap_now, (long)__sanitizer_get_allocated_size(p),
+				   __ATOMIC_RELAXED);
+}
+
+/* Cleanup runs after every segment, on cameras with a few MB free: what it
+ * holds of a day of one-minute segments is their names, not a buffer each */
+TEST storage_cleanup_memory_by_day(void)
+{
+	enum { DAY_FILES = 24 * 60 };
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir,
+				    .segment_minutes = 1,
+				    .max_storage_mb = DAY_FILES - 1,
+				    .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	char path[64];
+	snprintf(path, sizeof(path), "%s/2026-11-22", dir);
+	ASSERT_EQ(0, mkdir(path, 0755));
+	for (int i = 0; i < DAY_FILES; i++) {
+		char day[32], name[32];
+		snprintf(day, sizeof(day), "2026-11-22/%02d", i / 60);
+		snprintf(name, sizeof(name), "%02d-%02d-00.mp4", i / 60, i % 60);
+		make_file(dir, day, name, 1024 * 1024); /* sparse */
+	}
+
+	ASSERT(__sanitizer_install_malloc_and_free_hooks(count_alloc, count_free) > 0);
+	long before = __atomic_load_n(&heap_now, __ATOMIC_RELAXED);
+	__atomic_store_n(&heap_peak, before, __ATOMIC_RELAXED);
+	int deleted = rmr_storage_enforce_limit(st);
+	long peak = __atomic_load_n(&heap_peak, __ATOMIC_RELAXED) - before;
+
+	char cmd[600];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		FAIL();
+	rmr_storage_destroy(st);
+	ASSERT_EQ(1, deleted);
+	ASSERT_GTm("one cleanup holds over 256 bytes per file", DAY_FILES * 256L, peak);
+	PASS();
+}
+
 /* storage_path spelled with a trailing slash still recognises the open
  * file (the kernel's fd path never has the double slash) */
 TEST storage_cleanup_keeps_open_with_trailing_slash(void)
@@ -1209,6 +1272,7 @@ SUITE(storage_suite)
 	RUN_TEST(storage_cleanup_runs_in_background);
 	RUN_TEST(storage_hour_dirs_layout_and_cleanup);
 	RUN_TEST(storage_cleanup_order_many_mixed);
+	RUN_TEST(storage_cleanup_memory_by_day);
 	RUN_TEST(storage_cleanup_keeps_open_with_trailing_slash);
 	RUN_TEST(storage_cleanup_keeps_this_runs_files_after_tz_change);
 	RUN_TEST(storage_cleanup_this_run_in_write_order);
