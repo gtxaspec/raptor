@@ -1605,6 +1605,109 @@ TEST set_resolution_other_stream_not_refused(void)
 }
 
 /* ══════════════════════════════════════════════════════════════════
+ *  Values no stream can run with: refused before the HAL sees them,
+ *  and neither the state nor the config keeps them
+ * ══════════════════════════════════════════════════════════════════ */
+
+static int rec_enc_set_qp_bounds_per_frame(void *ctx, int chn, int min_i, int max_i, int min_p,
+					   int max_p)
+{
+	(void)ctx;
+	(void)min_i;
+	(void)max_i;
+	rec.last_chn = chn;
+	rec.set_min_qp = min_p;
+	rec.set_max_qp = max_p;
+	rec.call_count++;
+	return rec.return_val;
+}
+
+TEST impossible_encoder_values_are_refused(void)
+{
+	static const char *const bad[] = {
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":-1}",
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":0}",
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":999}",
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":300000001}",
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":99999999999}",
+		"{\"cmd\":\"set-gop\",\"channel\":0,\"value\":-1}",
+		"{\"cmd\":\"set-gop\",\"channel\":0,\"value\":65536}",
+		"{\"cmd\":\"set-fps\",\"channel\":0,\"value\":-1}",
+		"{\"cmd\":\"set-fps\",\"channel\":0,\"value\":0}",
+		"{\"cmd\":\"set-fps\",\"channel\":0,\"value\":121}",
+		"{\"cmd\":\"set-qp-bounds\",\"channel\":0,\"min\":45,\"max\":20}",
+		"{\"cmd\":\"set-qp-bounds\",\"channel\":0,\"min\":-1,\"max\":-1}",
+		"{\"cmd\":\"set-qp-bounds\",\"channel\":0,\"min\":20,\"max\":52}",
+		"{\"cmd\":\"set-qp-bounds-per-frame\",\"channel\":0,\"min_i\":45,"
+		"\"max_i\":20,\"min_p\":20,\"max_p\":45}",
+		"{\"cmd\":\"set-qp-bounds-per-frame\",\"channel\":0,\"min_i\":20,"
+		"\"max_i\":45,\"min_p\":-1,\"max_p\":45}",
+		"{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"nonsense\"}",
+		"{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"vbr\",\"bitrate\":-1}",
+		"{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"vbr\",\"bitrate\":999}",
+	};
+
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		setup();
+		ops.enc_set_qp_bounds_per_frame = rec_enc_set_qp_bounds_per_frame;
+		call(bad[i]);
+		ASSERTm(bad[i], strstr(resp, "\"error\"") != NULL);
+		ASSERT_EQm(bad[i], 0, rec.call_count);
+		ASSERT_EQm(bad[i], 0, rec.publish_count);
+		ASSERT_EQm(bad[i], 2000000, (int)st.streams[0].enc_cfg.bitrate);
+		ASSERT_EQm(bad[i], 50, (int)st.streams[0].enc_cfg.gop_length);
+		ASSERT_EQm(bad[i], 25, (int)st.streams[0].enc_cfg.fps_num);
+		ASSERT_EQm(bad[i], 15, st.streams[0].enc_cfg.min_qp);
+		ASSERT_EQm(bad[i], 45, st.streams[0].enc_cfg.max_qp);
+		ASSERT_EQm(bad[i], RSS_RC_CBR, st.streams[0].enc_cfg.rc_mode);
+		ASSERTm(bad[i], !rss_config_has_dirty(st.cfg));
+		teardown();
+	}
+	PASS();
+}
+
+/* The ends of each range are values like any other. */
+TEST encoder_values_at_the_limits_are_taken(void)
+{
+	static const char *const good[] = {
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":1000}",
+		"{\"cmd\":\"set-bitrate\",\"channel\":0,\"value\":300000000}",
+		"{\"cmd\":\"set-gop\",\"channel\":0,\"value\":0}",
+		"{\"cmd\":\"set-gop\",\"channel\":0,\"value\":65535}",
+		"{\"cmd\":\"set-fps\",\"channel\":0,\"value\":1}",
+		"{\"cmd\":\"set-fps\",\"channel\":0,\"value\":120}",
+		"{\"cmd\":\"set-qp-bounds\",\"channel\":0,\"min\":0,\"max\":51}",
+		"{\"cmd\":\"set-qp-bounds\",\"channel\":0,\"min\":40,\"max\":40}",
+		"{\"cmd\":\"set-qp-bounds-per-frame\",\"channel\":0,\"min_i\":0,"
+		"\"max_i\":51,\"min_p\":30,\"max_p\":30}",
+		"{\"cmd\":\"set-qp-bounds-per-frame\",\"channel\":0,\"min_i\":-1,"
+		"\"max_i\":-1,\"min_p\":20,\"max_p\":45}",
+		"{\"cmd\":\"set-rc-mode\",\"channel\":0,\"mode\":\"VBR\",\"bitrate\":1000}",
+	};
+
+	for (unsigned i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+		setup();
+		ops.enc_set_qp_bounds_per_frame = rec_enc_set_qp_bounds_per_frame;
+		call(good[i]);
+		ASSERTm(good[i], strstr(resp, "\"status\":\"ok\"") != NULL);
+		ASSERT_EQm(good[i], 1, rec.call_count);
+		teardown();
+	}
+	PASS();
+}
+
+/* 0 is how a client with no rate of its own sends the third argument. */
+TEST set_rc_mode_bitrate_0_keeps_the_streams_own(void)
+{
+	setup();
+	call("{\"cmd\":\"set-rc-mode\",\"channel\":1,\"mode\":\"cbr\",\"bitrate\":0}");
+	ASSERT(strstr(resp, "\"status\":\"ok\"") != NULL);
+	ASSERT_EQ(500000, (int)rec.set_rc_bitrate);
+	teardown();
+	PASS();
+}
+
+/* ══════════════════════════════════════════════════════════════════
  *  Dispatch / error paths
  * ══════════════════════════════════════════════════════════════════ */
 
@@ -1759,6 +1862,9 @@ SUITE(ctrl_suite)
 	RUN_TEST(ivs_detections_report_frame_and_time);
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
+	RUN_TEST(impossible_encoder_values_are_refused);
+	RUN_TEST(encoder_values_at_the_limits_are_taken);
+	RUN_TEST(set_rc_mode_bitrate_0_keeps_the_streams_own);
 	RUN_TEST(set_resolution_refused_under_vendor_ivs);
 	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
 	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);

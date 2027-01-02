@@ -526,6 +526,8 @@ check_contains "set-gop" "ok" "$OUT/raptorctl" rvd set-gop 0 60
 check_contains "set-fps" "ok" "$OUT/raptorctl" rvd set-fps 0 30
 check_contains "set-qp-bounds" "ok" "$OUT/raptorctl" rvd set-qp-bounds 0 15 45
 check_contains "set-rc-mode" "ok" "$OUT/raptorctl" rvd set-rc-mode 0 cbr
+check_contains "set-bitrate -1 is refused" "error" "$OUT/raptorctl" rvd set-bitrate 0 -1
+check_contains "the refused bitrate is not kept" "3000000" "$OUT/raptorctl" rvd get-bitrate 0
 check_contains "request-idr" "ok" "$OUT/raptorctl" rvd request-idr
 
 # Pin keyframe truth across the full producer-to-ring path. RSD waits for this

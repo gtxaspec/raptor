@@ -143,6 +143,40 @@ static int rvd_apply_sensor_fps(rvd_state_t *st, uint32_t num, uint32_t den)
 }
 
 /*
+ * The encoder values a stream can be given at run time. The HAL hands them to
+ * the SDK, which takes nearly anything, and rvd keeps them for the next time
+ * the stream is built. On a T31, libimp's encoder thread then loops for ever
+ * on a bitrate of -1, or of 700 Mbit/s in vbr mode: every stream stops, and
+ * the next stream-restart hangs the control thread. A bitrate of 1 and QP
+ * bounds of -1 end the process, and so does stream-restart after a bitrate
+ * under 1000, which is 0 in the SDK's kbit/s.
+ *
+ * A GOP of 0 is a value: the T31 and the T41 make every frame a keyframe, and
+ * the SDKs that have no use for it refuse it themselves.
+ */
+#define RVD_BITRATE_MIN 1000
+#define RVD_BITRATE_MAX 300000000 /* H.264 level 5.2, High profile */
+#define RVD_GOP_MAX	65535	  /* 16 bits in the SDK: 65536 is 0 there */
+#define RVD_FPS_MAX	120	  /* as rvd_apply_sensor_fps() */
+#define RVD_QP_MAX	51
+
+static bool bitrate_valid(int bps)
+{
+	return bps >= RVD_BITRATE_MIN && bps <= RVD_BITRATE_MAX;
+}
+
+static bool qp_bounds_valid(int min, int max)
+{
+	return min >= 0 && max <= RVD_QP_MAX && min <= max;
+}
+
+/* One frame type's bounds: -1 -1 gives it none of its own */
+static bool qp_frame_bounds_valid(int min, int max)
+{
+	return (min == -1 && max == -1) || qp_bounds_valid(min, max);
+}
+
+/*
  * Which config key persists this encoder setting for this stream, or NULL if
  * this stream has nowhere to write it.
  *
@@ -210,16 +244,23 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 				{"capped_vbr", RSS_RC_CAPPED_VBR},
 				{"capped_quality", RSS_RC_CAPPED_QUALITY},
 			};
-			rss_rc_mode_t mode = RSS_RC_CBR;
-			for (unsigned i = 0; i < sizeof(rc_map) / sizeof(rc_map[0]); i++) {
-				if (strcasecmp(rc_map[i].name, mode_str) == 0) {
-					mode = rc_map[i].mode;
-					break;
-				}
-			}
+			const unsigned rc_count = sizeof(rc_map) / sizeof(rc_map[0]);
+			unsigned m = 0;
+			while (m < rc_count && strcasecmp(rc_map[m].name, mode_str) != 0)
+				m++;
+			if (m == rc_count)
+				return rss_ctrl_resp_error(
+					resp, resp_size,
+					"need mode (fixqp, cbr, vbr, smart, capped_vbr, "
+					"capped_quality)");
+			rss_rc_mode_t mode = rc_map[m].mode;
 			uint32_t bitrate = st->streams[chn].enc_cfg.bitrate;
-			int br;
-			if (rss_json_get_int(cmd_json, "bitrate", &br) == 0 && br > 0)
+			int br = 0; /* 0 or not given: the stream's own */
+			rss_json_get_int(cmd_json, "bitrate", &br);
+			if (br != 0 && !bitrate_valid(br))
+				return rss_ctrl_resp_error(resp, resp_size,
+							   "need bitrate (1000-300000000)");
+			if (br != 0)
 				bitrate = (uint32_t)br;
 			int ret = RSS_HAL_CALL(st->ops, enc_set_rc_mode, st->hal_ctx,
 					       st->streams[chn].chn, mode, bitrate);
@@ -243,6 +284,9 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 		if (rss_json_get_int(cmd_json, "channel", &chn) == 0 &&
 		    rss_json_get_int(cmd_json, "value", &val) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
+			if (!bitrate_valid(val))
+				return rss_ctrl_resp_error(resp, resp_size,
+							   "need value (1000-300000000)");
 			int ret = RSS_HAL_CALL(st->ops, enc_set_bitrate, st->hal_ctx,
 					       st->streams[chn].chn, val);
 			const char *key = rvd_persist_key(&st->streams[chn], "bitrate");
@@ -261,6 +305,8 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 		if (rss_json_get_int(cmd_json, "channel", &chn) == 0 &&
 		    rss_json_get_int(cmd_json, "value", &val) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
+			if (val < 0 || val > RVD_GOP_MAX)
+				return rss_ctrl_resp_error(resp, resp_size, "need value (0-65535)");
 			int ret = RSS_HAL_CALL(st->ops, enc_set_gop, st->hal_ctx,
 					       st->streams[chn].chn, val);
 			const char *key = rvd_persist_key(&st->streams[chn], "gop");
@@ -279,6 +325,8 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 		if (rss_json_get_int(cmd_json, "channel", &chn) == 0 &&
 		    rss_json_get_int(cmd_json, "value", &val) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
+			if (val < 1 || val > RVD_FPS_MAX)
+				return rss_ctrl_resp_error(resp, resp_size, "need value (1-120)");
 			int ret = RSS_HAL_CALL(st->ops, enc_set_fps, st->hal_ctx,
 					       st->streams[chn].chn, val, 1);
 			const char *key = rvd_persist_key(&st->streams[chn], "fps");
@@ -304,6 +352,9 @@ static int handle_encoder_cmd(const char *cmd, const char *cmd_json, rvd_state_t
 		    rss_json_get_int(cmd_json, "min", &val) == 0 &&
 		    rss_json_get_int(cmd_json, "max", &val2) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
+			if (!qp_bounds_valid(val, val2))
+				return rss_ctrl_resp_error(resp, resp_size,
+							   "need min and max (0-51, min <= max)");
 			int ret = RSS_HAL_CALL(st->ops, enc_set_qp_bounds, st->hal_ctx,
 					       st->streams[chn].chn, val, val2);
 			const char *min_key = rvd_persist_key(&st->streams[chn], "min_qp");
@@ -694,6 +745,11 @@ static int handle_encoder_advanced_cmd(const char *cmd, const char *cmd_json, rv
 		    rss_json_get_int(cmd_json, "min_p", &min_p) == 0 &&
 		    rss_json_get_int(cmd_json, "max_p", &max_p) == 0 && chn >= 0 &&
 		    chn < st->stream_count) {
+			if (!qp_frame_bounds_valid(min_i, max_i) ||
+			    !qp_frame_bounds_valid(min_p, max_p))
+				return rss_ctrl_resp_error(
+					resp, resp_size,
+					"need each min and max (0-51, min <= max, or -1 -1)");
 			int ret = RSS_HAL_CALL(st->ops, enc_set_qp_bounds_per_frame, st->hal_ctx,
 					       st->streams[chn].chn, min_i, max_i, min_p, max_p);
 			return fmt_hal_result(resp, resp_size, ret);
