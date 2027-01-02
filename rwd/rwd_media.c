@@ -352,9 +352,7 @@ int rwd_media_setup(rwd_client_t *c)
 		c->rtcp_video = Compy_Rtcp_new(c->rtp_video, srtcp_v, "raptor");
 	}
 
-	/* Audio: UDP → SRTP → RTP (no NAL for audio)
-	 * Check audio_ring directly instead of has_audio flag — the flag may
-	 * not be set yet if the audio reader thread is still starting up. */
+	/* Audio: UDP → SRTP → RTP (no NAL for audio) */
 	if (c->offer.has_audio && c->offer.audio_pt >= 0 && srv->audio_ring) {
 		Compy_Transport udp_a = rwd_transport_sendto(srv->udp_fd, &c->addr, c->addr_len);
 		if (udp_a.self) {
@@ -913,8 +911,8 @@ void *rwd_video_reader_thread(void *arg)
 			uint64_t ws = vhdr->write_seq;
 			if (ws > read_seq + 10 && read_seq > 0) {
 				read_seq = ws;
-				rwd_request_idr(srv, s);
 				pthread_mutex_lock(&srv->clients_lock);
+				rwd_request_idr(srv, s);
 				for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
 					rwd_client_t *c = srv->clients[i];
 					if (c && c->sending && c->stream_idx == s)
@@ -927,8 +925,8 @@ void *rwd_video_reader_thread(void *arg)
 					    srv->video_buf_sizes[s], &length, &meta);
 			if (ret == RSS_EOVERFLOW) {
 				srv->video_read_seq[s] = read_seq;
-				rwd_request_idr(srv, s);
 				pthread_mutex_lock(&srv->clients_lock);
+				rwd_request_idr(srv, s);
 				for (int i = 0; i < RWD_MAX_CLIENTS; i++) {
 					rwd_client_t *c = srv->clients[i];
 					if (c && c->sending && c->stream_idx == s)
@@ -1128,6 +1126,17 @@ static int rwd_decode_to_pcm(uint32_t codec, const uint8_t *data, uint32_t len,
 	return pcm_samples;
 }
 
+/* Answers and client setups look at audio_ring on other threads, under
+ * clients_lock. Only the audio reader uses the ring itself. */
+static void rwd_audio_ring_close(rwd_server_t *srv)
+{
+	pthread_mutex_lock(&srv->clients_lock);
+	rss_ring_t *ring = srv->audio_ring;
+	srv->audio_ring = NULL;
+	pthread_mutex_unlock(&srv->clients_lock);
+	rss_ring_close(ring);
+}
+
 void *rwd_audio_reader_thread(void *arg)
 {
 	rwd_server_t *srv = arg;
@@ -1172,13 +1181,13 @@ void *rwd_audio_reader_thread(void *arg)
 
 	while (rss_running(srv->running)) {
 		if (!srv->audio_ring) {
-			srv->audio_ring = rss_ring_open("audio");
-			if (!srv->audio_ring) {
+			rss_ring_t *ring = rss_ring_open("audio");
+			if (!ring) {
 				usleep(200000);
 				continue;
 			}
-			rss_ring_check_version(srv->audio_ring, "audio");
-			const rss_ring_header_t *ahdr = rss_ring_get_header(srv->audio_ring);
+			rss_ring_check_version(ring, "audio");
+			const rss_ring_header_t *ahdr = rss_ring_get_header(ring);
 			audio_codec = ahdr->codec;
 			sample_rate = ahdr->fps_num;
 #ifdef RAPTOR_AAC
@@ -1209,7 +1218,10 @@ void *rwd_audio_reader_thread(void *arg)
 #endif
 			need_transcode = false;
 
-			/* Decide wire codec based on audio_mode */
+			/* Decide wire codec based on audio_mode. Answers and client
+			 * setups must see the ring and its wire fields together. */
+			pthread_mutex_lock(&srv->clients_lock);
+			srv->audio_ring = ring;
 			if (srv->audio_mode == RWD_AUDIO_MODE_AUTO) {
 				switch (audio_codec) {
 				case RWD_CODEC_OPUS:
@@ -1271,6 +1283,7 @@ void *rwd_audio_reader_thread(void *arg)
 				need_transcode = (audio_codec != RWD_CODEC_PCMU);
 #endif
 			}
+			pthread_mutex_unlock(&srv->clients_lock);
 
 #ifdef RAPTOR_OPUS
 			if (need_transcode && srv->wire_codec == RWD_CODEC_OPUS) {
@@ -1330,10 +1343,6 @@ void *rwd_audio_reader_thread(void *arg)
 			}
 #endif
 
-			/* Set has_audio last — signaling thread reads it to
-			 * gate SDP audio, must see wire fields first. */
-			srv->has_audio = true;
-
 			const char *codec_name = audio_codec == RWD_CODEC_PCMU	 ? "PCMU"
 						 : audio_codec == RWD_CODEC_PCMA ? "PCMA"
 						 : audio_codec == RWD_CODEC_L16	 ? "L16"
@@ -1382,8 +1391,7 @@ void *rwd_audio_reader_thread(void *arg)
 
 			if (idle_count >= 20) {
 				RSS_DEBUG("media: audio ring idle, closing");
-				rss_ring_close(srv->audio_ring);
-				srv->audio_ring = NULL;
+				rwd_audio_ring_close(srv);
 				idle_count = 0;
 			}
 			continue;
